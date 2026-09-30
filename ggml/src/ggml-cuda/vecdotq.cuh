@@ -13,6 +13,7 @@
 // PROBE SWITCHES (sed 0->1); both break results, valid only on fixed-work benchmarks
 #define P100_NOY     0
 #define P100_MEMONLY 0
+#define P100_NOUNPACK 0
 
 
 #include <cstdint>
