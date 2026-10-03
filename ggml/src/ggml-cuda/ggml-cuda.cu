@@ -71,6 +71,7 @@
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/mmvq-f16.cuh"
+#include "ggml-cuda/tile-q6k.cuh"
 #include "ggml.h"
 
 #include <algorithm>
