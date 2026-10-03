@@ -74,6 +74,7 @@
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/mmvq-f16.cuh"
+#include "ggml-cuda/tile-q6k.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -2327,6 +2328,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
+    }
+    // Pascal has no MMQ: q6_K batches of 9..80 columns (verify batches) take the fused tile kernel instead of dequant + hgemm
+    if (ggml_cuda_tile_q6_K_try(ctx, src0, src1, dst)) {
+        return false;
     }
     if (src0->type == GGML_TYPE_F8_E4M3 && ggml_prec_get_acc(dst) != GGML_PREC_F32) {
         const ggml_tensor * w_scale      = ggml_get_src_scale(dst, 0);
