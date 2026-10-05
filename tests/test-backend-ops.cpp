@@ -17663,6 +17663,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // BF16 experts (a BF16 MUL_MAT_ID result), with and without the expert scale
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, false, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_moe_reduce(2048, 8, 128, false, true,  false, GGML_TYPE_BF16));
+    // p100-series: one token (decode) takes the one-block kernel that stages weights / expert scales before writing
+    test_cases.emplace_back(new test_moe_reduce(2816, 8, 1));
+    test_cases.emplace_back(new test_moe_reduce(2816, 8, 1, false, true));
+    test_cases.emplace_back(new test_moe_reduce(63,   2, 1, true,  true, true));
+    test_cases.emplace_back(new test_moe_reduce(4096, 15, 1, false, true));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     // BF16 q, k, v: one token at a time and the chunked kernel (both with a strided v), KDA, replay (KDA too) with both
