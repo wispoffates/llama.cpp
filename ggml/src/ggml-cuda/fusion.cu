@@ -1084,7 +1084,15 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
             const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
             int out_nodes[] = { node_idx + 2 };
-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
+            // p100-series: with quantized dense weights the fused launch is MMVQ (integer path) or the Pascal h1 / hybrid kernels, which
+            // read a q8_1 / fp16 copy of the shared activation made by an earlier kernel, never src1 itself -> the GLU output may reuse
+            // src1's buffer (the allocator does exactly that once gate/up are its last readers). #34089's src1_quantized does not cover
+            // it: ggml_cuda_should_fuse_mul_mat_vec_q() refuses q4_0 / q8_0 on Pascal (h1 GLU path), so gemma4's dense GEGLU FFN was
+            // rejected again (Q53 census: mmvq_h1_q_glu gone, +34k mmvq_h1_q + 17k gelu launches)
+            const bool p100_dense_q = is_equal(mul_mat_glu_ops, ops) && ggml_is_quantized(ffn_up->src[0]->type) &&
+                                      ffn_up->src[1] == ffn_gate->src[1];
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1,
+                                                        src1_quantized || p100_dense_q ? ffn_up->src[1] : nullptr);
         }
     }
 
