@@ -572,6 +572,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 }
             }
             return true;
+        case GGML_OP_LRU_DECIDE:
+        case GGML_OP_LRU_FILL:
+            return false; // only implemented in the CUDA backend
         default:
             return true;
     }
