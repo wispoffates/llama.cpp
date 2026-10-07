@@ -716,6 +716,21 @@ llama_context::llama_context(
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
+        if (model.moe_lru_slots() > 0) {
+            if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+                LLAMA_LOG_WARN("llama_moe_lru: -sm tensor is not supported yet, running without pools\n");
+            } else {
+                std::vector<ggml_backend_t> lru_backends;
+                for (const auto & b : backends) {
+                    ggml_backend_dev_t d = ggml_backend_get_device(b.get());
+                    if (d && llama_moe_lru::backend_supports(d)) {
+                        lru_backends.push_back(b.get());
+                    }
+                }
+                lru = model.create_moe_lru(lru_backends);
+            }
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -737,6 +752,10 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    if (lru) {
+        lru->log_final_stats();
+    }
+
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -3137,6 +3156,9 @@ uint32_t llama_context::graph_max_nodes() const {
         res *= 4;
     }
 
+    if (lru) {
+        res += lru->n_pooled() * llama_moe_lru::NODES_PER_LAYER;
+    }
     return res;
 }
 
@@ -3304,6 +3326,7 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.lru         =*/ lru.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
