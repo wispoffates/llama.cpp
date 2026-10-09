@@ -343,12 +343,6 @@ static bool llama_moe_cache_same_layout(const std::vector<ggml_tensor *> & a, co
     return true;
 }
 
-static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
-    return t->buffer != nullptr &&
-        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-        ggml_backend_buffer_is_host(t->buffer);
-}
-
 // memory the page cache of the model files can use: MemAvailable, or less under a cgroup memory limit, 0 if unknown
 static size_t llama_moe_cache_mem_available() {
 #if defined(__linux__)
@@ -1018,7 +1012,7 @@ struct llama_moe_cache::impl {
         for (size_t il = 0; il < model.layers.size(); ++il) {
             std::vector<llama_moe_cache_scales> scales;
             auto experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
-            if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+            if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_tensor_is_host_weight)) {
                 continue;
             }
             std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows(experts.size(), { 0, 0 });
