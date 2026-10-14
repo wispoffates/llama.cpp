@@ -311,9 +311,11 @@ static void launch_mask_to_sparse_indices(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, const int32_t n_queries, const int32_t ncols1, const int32_t n_kv_max,
         const int64_t s31, const int64_t s33, const dim3 blocks_num, cudaStream_t stream) {
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, dim3(nthreads, 1, 1), 0, stream);
-    const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false, aligned, nthreads> :
-                        n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true,  aligned, nthreads> :
-                                             flash_attn_mask_to_sparse_indices<8, false, aligned, nthreads>;
+    const bool oob = n_queries % ncols1 != 0;
+    const auto kernel = ncols1 == 1 ? flash_attn_mask_to_sparse_indices<1, false, aligned, nthreads> :
+                        ncols1 == 2 ? (oob ? flash_attn_mask_to_sparse_indices<2, true,  aligned, nthreads> : flash_attn_mask_to_sparse_indices<2, false, aligned, nthreads>) :
+                        ncols1 == 4 ? (oob ? flash_attn_mask_to_sparse_indices<4, true,  aligned, nthreads> : flash_attn_mask_to_sparse_indices<4, false, aligned, nthreads>) :
+                                      (oob ? flash_attn_mask_to_sparse_indices<8, true,  aligned, nthreads> : flash_attn_mask_to_sparse_indices<8, false, aligned, nthreads>);
     ggml_cuda_kernel_launch(kernel, launch_params,
         (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
     CUDA_CHECK(cudaGetLastError());
@@ -345,7 +347,8 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     const int64_t s33 = mask->nb[3] / sizeof(half);
     const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
     // the last group of queries is partial only if ncols1 does not divide n_queries
-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+    // p100-series: 2 and 4 for the tile kernel's small query tiles (MTP verify)
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 2 || ncols1 == 4 || ncols1 == 8);
 
     if (mask->ne[0] % 8 == 0 && s31 % 8 == 0 && s33 % 8 == 0 && (uintptr_t) mask->data % 16 == 0) {
         launch_mask_to_sparse_indices<true>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
