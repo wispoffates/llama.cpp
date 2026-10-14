@@ -10,12 +10,6 @@
 #define P100_NOUNPACK 0
 
 
-// PROBE SWITCHES (sed 0->1); both break results, valid only on fixed-work benchmarks
-#define P100_NOY     0
-#define P100_MEMONLY 0
-#define P100_NOUNPACK 0
-
-
 #include <cstdint>
 
 #if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ == 600
