@@ -298,7 +298,8 @@ public:
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
+        bool token_split = true);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -364,6 +365,7 @@ private:
 
     llama_cparams cparams;
     bool kv_rows_active = false;
+    std::vector<int64_t> d2t_host; // reduced-vocabulary draft head: draft row -> target token id (host copy of model.d2t)
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
@@ -551,6 +553,11 @@ private:
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
+    // pinned host staging for host-side sequence state save / restore (context checkpoints): the per-tensor copies of all GPUs are
+    // issued as one batch into / out of this buffer, then one memcpy to / from the caller's memory (LLAMA_STATE_STAGING=0: off)
+    ggml_backend_buffer_ptr state_stage;
+    uint8_t * state_stage_get(size_t size);
+
     bool has_evaluated_once = false;
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
@@ -562,6 +569,9 @@ private:
     // the compute buffers fit the worst-case graph of sched_reserve, reserved with this number of sequences [TAG_PIPELINE_RESERVE]
     bool     worst_case_reserved = false;
     uint32_t n_seqs_worst_case   = 1;
+
+    // > 0 while the compute buffers are planned for a token-split graph = the batch size from which graphs are split [TAG_TOKEN_SPLIT_RESERVE]
+    uint32_t token_split_planned = 0;
 
     // perf
     mutable int64_t t_start_us  = 0;
