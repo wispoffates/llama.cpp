@@ -206,6 +206,18 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+    // p100-series LRU fill overlap (GGML_CUDA_LRU_OVERLAP=1): the decode fill runs on a high-priority side stream; the expert
+    // matvec computes the resident entries first, waits for lru_ovl_fill_event, then the filled ones
+    cudaStream_t lru_ovl_stream = nullptr;
+    cudaEvent_t  lru_ovl_dec_event = nullptr;
+    cudaEvent_t  lru_ovl_fill_event = nullptr;
+    bool         lru_ovl_active = false;
+    const int32_t * lru_ovl_fill = nullptr;
+    int          lru_ovl_nslot = 0;
+    int          lru_ovl_npools = 0;
+    const char * lru_ovl_pool[3] = {};
+    size_t       lru_ovl_pool_bytes[3] = {};
+
     // p100-series: LRU_ASSEMBLE runs on a side stream (prefill copy/compute overlap); the side stream first waits for the main
     // stream's position (the allocator may reuse memory of earlier nodes), a consumer waits for the assembly's event. Pending
     // assemblies are drained into the main stream at the end of every graph evaluation.
