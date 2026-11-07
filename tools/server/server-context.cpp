@@ -276,6 +276,9 @@ struct server_slot {
     // again (~150 MiB for Qwen3.8 under -sm tensor, ~0.2 s), so create_checkpoint keeps the existing one.
     // LLAMA_CKPT_SKIP_CURRENT=0 copies it again.
     int64_t ckpt_current = -1;
+    // the kept current checkpoint, claimed by this task (checkpoints are shared and immutable since #30137, so the claim lives here)
+    const common_prompt_checkpoint * ckpt_claimed      = nullptr;
+    int                              ckpt_claimed_task = -1;
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
@@ -2721,9 +2724,10 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
-        // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
-        // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
-        {
+        // #34101: the checkpoints of the current task, of the last min-step tokens and the oldest one are kept; before the last
+        // min-step tokens, only the newest checkpoint of every min-step span is kept. p100-series: the checkpoint this task claimed
+        // (restored and still current) counts as its own, and thinning runs only when the list is full (short prompts keep all)
+        if (slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints) {
             const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
 
             int64_t next = n_tokens_new;
@@ -2731,8 +2735,9 @@ private:
                 --it;
                 const auto & cur = **it;
 
+                const bool own = cur.id_task == id_task || (&cur == slot.ckpt_claimed && slot.ckpt_claimed_task == id_task);
                 const bool keep =
-                    cur.id_task == id_task ||
+                    own ||
                     it == slot.prompt.checkpoints.begin() ||
                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
                     cur.n_tokens + params_base.checkpoint_min_step <= next;
@@ -2766,9 +2771,10 @@ private:
             const int64_t current = slot.ckpt_current;
             slot.ckpt_current = -1;
             if (skip_current && current == n_tokens_new) {
-                for (auto & ck : slot.prompt.checkpoints) {
-                    if (ck.n_tokens == n_tokens_new) {
-                        ck.id_task = id_task;
+                for (const auto & ck : slot.prompt.checkpoints) {
+                    if (ck->n_tokens == n_tokens_new) {
+                        slot.ckpt_claimed      = ck.get();
+                        slot.ckpt_claimed_task = id_task;
                         SLT_TRC(slot, "context checkpoint at n_tokens = %" PRId64 " is current (just restored), kept\n", n_tokens_new);
                         return;
                     }
