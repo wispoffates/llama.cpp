@@ -1655,7 +1655,8 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         // the mul operand is a norm weight, which model files store as F32;
         // the add operand is an F32 bias or a residual with the type of x
         const ggml_type type = rms_norm->type;
-        if ((type != GGML_TYPE_F32 && type != GGML_TYPE_BF16) || rms_norm->src[0]->type != type) {
+        // p100-series: our rms_norm kernels (norm.cu) are F32 only
+        if (type != GGML_TYPE_F32 || rms_norm->src[0]->type != type) {
             return false;
         }
 
