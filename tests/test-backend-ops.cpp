@@ -13894,6 +13894,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // p100-series (exp/norm-up): RMS_NORM * w at our models' widths (qwen36 / ornith 2048, Flash-Next 2560, gemma4 2816, Swift 5120)
+    // for 1 / 4 / 512 tokens (#29720 float4 port), and the fused q/k RMS_NORM * w + ROPE at our head shapes per GPU (#32500 port):
+    // qwen35 family IMROPE head 256 (64 rotated), 12 q / 2 k heads; gemma4 NEOX head 256 x 8 and head 512 x 4
+    for (int64_t n : {2048, 2560, 2816, 5120}) {
+        for (int64_t t : {1, 4, 512}) {
+            test_cases.emplace_back(new test_rms_norm_mul_rope({n, t, 1, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NORMAL, true, false));
+        }
+    }
+    for (int64_t t : {1, 4, 512}) {
+        for (int64_t h : {12, 2}) {
+            test_cases.emplace_back(new test_rms_norm_mul_rope({256, h, t, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, true, true,
+                                                               GGML_TYPE_F16, false, true, GGML_TYPE_F32, 64));
+        }
+        test_cases.emplace_back(new test_rms_norm_mul_rope({256, 8, t, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NEOX, true, true));
+        test_cases.emplace_back(new test_rms_norm_mul_rope({512, 4, t, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NEOX, true, true));
+    }
+
     // p100-series: vision-encoder LayerNorm * w + b at our mmproj shapes (whole-graph eval: nvprof sees the fused vs unfused kernels;
     // perf mode only times the graph's last node)
     for (auto sh : std::vector<std::pair<int64_t, int64_t>>{{1152, 1024}, {1152, 2304}, {1536, 4096}, {1280, 1024}}) {
