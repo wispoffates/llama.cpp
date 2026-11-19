@@ -3000,6 +3000,59 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
 };
 
+// p100-series (phase CVT): fp16 copy of a contiguous F32 src1 for the cuBLAS fp16 path, kept for the rest of the graph evaluation
+// so the next matmuls reading the same activation (q / k / v, qkv / z, gate / up) skip their conversion. Entries are valid only for
+// the graph_epoch they were made in; keys are the view base at offset 0 (a reshape of the norm output finds it). Same conversion
+// kernel, so bit-identical. GGML_CUDA_CUBLAS_SRC1_CACHE=0 off.
+struct cublas_f16_entry {
+    const ggml_tensor * key  = nullptr;
+    const void *        data = nullptr;
+    int64_t             n    = 0;
+    uint64_t            epoch = 0;
+    void *              buf  = nullptr;
+    size_t              cap  = 0;
+};
+struct cublas_f16_cache {
+    cublas_f16_entry e[3];
+    int              next   = 0;
+    int              device = -1;
+};
+static const half * ggml_cuda_cublas_src1_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_CUBLAS_SRC1_CACHE"); return !e || atoi(e) != 0; }();
+    if (!on || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {
+        return nullptr;
+    }
+    if (ctx.cublas_f16_cache == nullptr) {
+        ctx.cublas_f16_cache = new cublas_f16_cache();
+    }
+    cublas_f16_cache & c = *(cublas_f16_cache *) ctx.cublas_f16_cache;
+    if (c.device != ctx.device) {   // one context per device; never seen to change, but buffers belong to their device
+        c = cublas_f16_cache();
+        c.device = ctx.device;
+    }
+    const ggml_tensor * key = src1->view_src != nullptr && src1->view_offs == 0 ? src1->view_src : src1;
+    const int64_t n = ggml_nelements(src1);
+    for (cublas_f16_entry & e : c.e) {
+        if (e.key == key && e.data == src1->data && e.n == n && e.epoch == ctx.graph_epoch) {
+            return (const half *) e.buf;
+        }
+    }
+    cublas_f16_entry & e = c.e[c.next];
+    c.next = (c.next + 1) % 3;
+    const size_t need = (size_t) n*sizeof(half);
+    if (e.cap < need) {
+        if (e.buf) {
+            CUDA_CHECK(cudaFree(e.buf));   // synchronizes; only when the buffer grows
+        }
+        CUDA_CHECK(cudaMalloc(&e.buf, need));
+        e.cap = need;
+    }
+    const to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(GGML_TYPE_F32);
+    to_fp16(src1->data, (half *) e.buf, n, ctx.stream());
+    e.key = key; e.data = src1->data; e.n = n; e.epoch = ctx.graph_epoch;
+    return (const half *) e.buf;
+}
+
 template<ggml_type compute_type>
 static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     using traits = batched_mul_mat_traits<compute_type>;
@@ -3082,8 +3135,14 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         src0_ptr = src0_alloc.get();
     }
 
+    const cuda_t * src1_cached = nullptr;
+    if constexpr (compute_type == GGML_TYPE_F16) {
+        src1_cached = (const cuda_t *) ggml_cuda_cublas_src1_f16(ctx, src1);   // contiguous: element strides unchanged
+    }
     if (src1->type == compute_type) {
         src1_ptr = (const cuda_t *) src1->data;
+    } else if (src1_cached != nullptr) {
+        src1_ptr = src1_cached;
     } else {
         src1_alloc.alloc(ggml_nelements(src1));
 
@@ -3137,7 +3196,29 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         if constexpr (compute_type == GGML_TYPE_F32) {
             dst_ptr = (char *) dst_ddf;  // Direct F32 output
         } else {
-            dst_ptr = (char *) dst_temp.alloc(ne_dst);
+            // p100-series (phase CVT): a fused consumer (gate / up -> SWIGLU) reads this fp16 result itself
+            int k_def = -1;
+            if constexpr (compute_type == GGML_TYPE_F16) {
+                for (int k = 0; k < 2; ++k) {
+                    if (ctx.cublas_defer[k] == dst && ggml_is_contiguous(dst)) {
+                        k_def = k;
+                    }
+                }
+            }
+            if (k_def >= 0) {
+                const size_t need = (size_t) ne_dst*sizeof(cuda_t);
+                if (ctx.cublas_defer_cap[k_def] < need) {
+                    if (ctx.cublas_defer_buf[k_def]) {
+                        CUDA_CHECK(cudaFree(ctx.cublas_defer_buf[k_def]));
+                    }
+                    CUDA_CHECK(cudaMalloc(&ctx.cublas_defer_buf[k_def], need));
+                    ctx.cublas_defer_cap[k_def] = need;
+                }
+                dst_ptr = (char *) ctx.cublas_defer_buf[k_def];
+                ctx.cublas_deferred[k_def] = true;
+            } else {
+                dst_ptr = (char *) dst_temp.alloc(ne_dst);
+            }
             nbd2 /= sizeof(float) / sizeof(cuda_t);
             nbd3 /= sizeof(float) / sizeof(cuda_t);
         }
@@ -3245,8 +3326,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
                 CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     }
 
-    // Convert output back to F32 if needed
-    if (cu_data_type != CUDA_R_32F) {
+    // Convert output back to F32 if needed (not when a fused consumer took the fp16 result)
+    if (cu_data_type != CUDA_R_32F && dst_ptr == (char *) dst_temp.get()) {
         const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
         to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
     }
