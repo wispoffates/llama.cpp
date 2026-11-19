@@ -14449,6 +14449,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rms_norm_mul_rope({256, 8, 5, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_IMROPE, true, true, GGML_TYPE_F16,  false, true, GGML_TYPE_BF16, 64, "contiguous", GGML_OP_NONE, GGML_TYPE_F32));
     test_cases.emplace_back(new test_rms_norm_mul_rope({128, 8, 1, 1}, 1e-6f, false, false, true, GGML_ROPE_TYPE_NEOX,   true, true, GGML_TYPE_F16,  false, true, GGML_TYPE_BF16, 0,  "contiguous", GGML_OP_NONE, GGML_TYPE_F16));
 
+    // p100-series: vision-encoder LayerNorm * w + b at our mmproj shapes (whole-graph eval: nvprof sees the fused vs unfused kernels;
+    // perf mode only times the graph's last node)
+    for (auto sh : std::vector<std::pair<int64_t, int64_t>>{{1152, 1024}, {1152, 2304}, {1536, 4096}, {1280, 1024}}) {
+        test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, {sh.first, sh.second, 1, 1}, 1e-6f, false, true, true));
+    }
+
     // Qwen3.5/3.6 attention: 256-wide heads, partial rotation (64 dims), q without and k with the KV cache write
     for (int mode : {GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_IMROPE}) {
         for (int64_t n_head : {2, 16}) {
