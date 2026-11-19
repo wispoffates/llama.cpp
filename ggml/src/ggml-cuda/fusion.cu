@@ -2660,6 +2660,66 @@ static int ggml_cuda_shexp_gate_try(ggml_backend_cuda_context & ctx, const ggml_
     return 4;
 }
 
+// p100-series (phase CVT): see the caller. Runs both matmuls through the normal dispatch with their output conversion deferred; when
+// both GEMMs left fp16 results, one kernel computes SWIGLU from them, else the deferred one is converted and SWIGLU runs as usual.
+// GGML_CUDA_CUBLAS_GLU_F16=0 off.
+static __global__ void swiglu_f16in_f32(const half * gate, const half * up, float * dst, const int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = ggml_cuda_op_silu_single(__half2float(gate[i])) * __half2float(up[i]);   // = the unfused unary_gated_op_kernel
+    }
+}
+
+static bool ggml_cuda_cublas_glu_try(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_CUBLAS_GLU_F16"); return !e || atoi(e) != 0; }();
+    if (!on || i + 2 >= cgraph->n_nodes || !ctx.stream_context().concurrent_events.empty()) {
+        return false;
+    }
+    ggml_tensor * m0  = cgraph->nodes[i];
+    ggml_tensor * m1  = cgraph->nodes[i + 1];
+    ggml_tensor * glu = cgraph->nodes[i + 2];
+    if (m1->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU ||
+            ggml_get_op_params_i32(glu, 1) != 0 || glu->src[1] == nullptr) {
+        return false;
+    }
+    ggml_tensor * g = glu->src[0];   // silu(g) * u
+    ggml_tensor * u = glu->src[1];
+    if (!((g == m0 && u == m1) || (g == m1 && u == m0))) {
+        return false;
+    }
+    for (const ggml_tensor * t : { (const ggml_tensor *) m0, (const ggml_tensor *) m1, (const ggml_tensor *) glu }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, glu) || !(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            return false;
+        }
+    }
+    if (m0->src[1]->ne[1] < 32 || (m0->flags & GGML_TENSOR_FLAG_OUTPUT) || (m1->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            ggml_node_get_use_count(cgraph, i) != 1 || ggml_node_get_use_count(cgraph, i + 1) != 1) {
+        return false;   // decode / verify batches stay with the matvec fusions; the GEMM results must have no other reader
+    }
+    ctx.cublas_defer[0] = g;  ctx.cublas_defer[1] = u;
+    ctx.cublas_deferred[0] = ctx.cublas_deferred[1] = false;
+    const bool ok0 = ggml_cuda_compute_forward(ctx, m0);
+    const bool ok1 = ggml_cuda_compute_forward(ctx, m1);
+    ctx.cublas_defer[0] = ctx.cublas_defer[1] = nullptr;
+    GGML_ASSERT(ok0 && ok1);
+    const int64_t n = ggml_nelements(glu);
+    if (ctx.cublas_deferred[0] && ctx.cublas_deferred[1]) {
+        swiglu_f16in_f32<<<(unsigned) ((n + 255)/256), 256, 0, ctx.stream()>>>(
+            (const half *) ctx.cublas_defer_buf[0], (const half *) ctx.cublas_defer_buf[1], (float *) glu->data, n);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        const to_fp32_cuda_t to_fp32 = ggml_get_to_fp32_cuda(GGML_TYPE_F16);
+        for (int k = 0; k < 2; ++k) {
+            if (ctx.cublas_deferred[k]) {
+                to_fp32(ctx.cublas_defer_buf[k], (float *) (k == 0 ? g : u)->data, n, ctx.stream());
+            }
+        }
+        GGML_ASSERT(ggml_cuda_compute_forward(ctx, glu));
+    }
+    ctx.cublas_deferred[0] = ctx.cublas_deferred[1] = false;
+    return true;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -3355,6 +3415,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
+        return 2;
+    }
+
+    // p100-series (phase CVT): prompt-size MUL_MAT(gate) + MUL_MAT(up) -> SWIGLU that nothing above fused: if both GEMMs take the
+    // cuBLAS fp16 path, SWIGLU reads their fp16 results (no fp16 -> f32 conversion launches; exact, so bit-identical)
+    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_cublas_glu_try(*cuda_ctx, cgraph, i)) {
         return 2;
     }
 
