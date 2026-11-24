@@ -17493,6 +17493,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_conv_replay_fusion(256, n_t, 4, 3, /*row=*/0, /*head=*/0, false, /*x_strided=*/true));
     }
     test_cases.emplace_back(new test_conv_replay_fusion(10240, 4, 4, 2, 1, 1));
+    // Swift's ngram-mod entry: n_rs_seq 63 -> n_pend 64, long replays and long kept windows (per-GPU heads 8 / 24, channels 5120)
+    for (int64_t n_t : { 1, 2, 4, 8, 16 }) {
+        for (int n_rep : { 0, 5, 33, 63, 64 }) {
+            test_cases.emplace_back(new test_gdn_replay_fusion(8, 24, n_t, 64, n_rep, /*row=*/1, /*head=*/1));
+        }
+        test_cases.emplace_back(new test_gdn_replay_fusion(8, 24, n_t, 64, 40, /*row=*/2, /*head=*/0, /*rs_like=*/true));
+        for (int kept : { 0, 17, 40, 61 }) {
+            test_cases.emplace_back(new test_conv_replay_fusion(5120, n_t, 64, kept, /*row=*/1, /*head=*/1));
+        }
+        test_cases.emplace_back(new test_conv_replay_fusion(5120, n_t, 64, 33, /*row=*/2, /*head=*/0, /*cont_first=*/true));
+    }
     test_cases.emplace_back(new test_conv_replay_fusion(256, 2, 2, 1, 1, 1));
     for (std::array<int64_t, 4> ne : { std::array<int64_t, 4>{128, 12, 1, 1}, {128, 48, 7, 1}, {64, 16, 3, 2}, {256, 4, 2, 1}, {1000, 3, 1, 1}, {128, 32, 512, 1} }) {
         test_cases.emplace_back(new test_rms_norm_mul_gated(ne));
