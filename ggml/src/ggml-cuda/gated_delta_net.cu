@@ -7,22 +7,34 @@
 
 constexpr int gdn_cols_per_warp = 4;
 
-// l2 norm of one 128-wide head in the S_v = 128 layout (a lane holds the columns r * 8 + lane_in_col), bit-exact with
-// rms_norm_f32<256> + scale of build_gdn_l2_norm: there a warp sums 32 columns with xor 16, 8, 4, 2, 1 (here r ^ 2, r ^ 1
-// and the lanes) and the block adds the 4 warp sums as (w0 + w2) + (w1 + w3).
+// l2 norm of one 128-wide head in the S_v = 128 layout (a lane holds the columns r * 8 + lane_in_col), bit-exact with the
+// unfused rms_norm + scale of build_gdn_l2_norm. The p100-series norm block-size fit gives a 128-column row one warp with one
+// float4 per thread (rms_norm_f32<32, .., do_scale, 1> below 1024 rows, rms_norm_f32_rows<1, ..> from 1024; same arithmetic):
+// thread t squares columns 4t..4t+3 as fma(x, x, y*y), + z*z, + w*w (SASS), and the warp sums with xor 16, 8, 4, 2, 1.
+// Here thread t = 2r + q (r = register, q = lane quad lane_in_col / 4): the quad's 4 lanes hold its 4 columns, xor 16 / 8 / 4 / 2
+// pair registers r ^ 8 / 4 / 2 / 1 and xor 1 pairs the two quads (lane ^ 4). GGML_CUDA_NORM_BS=0 (upstream's table) is not matched.
 template <int rows_per_lane, int lanes_per_col>
 static __device__ __forceinline__ void gdn_l2_norm_128(float * x, const float eps, const float scale_out, const int ncols) {
     static_assert(rows_per_lane == 16 && lanes_per_col == 8, "S_v = 128 with 32-wide warps only");
-    float w[4];
+    const int q0 = threadIdx.x & 4;   // first lane of this lane's quad (lane_in_col = lane % 8)
+    float p[rows_per_lane];
 #pragma unroll
-    for (int j = 0; j < 4; j++) {
-        const float a0 = __fadd_rn(__fmul_rn(x[4*j + 0], x[4*j + 0]), __fmul_rn(x[4*j + 2], x[4*j + 2]));
-        const float a1 = __fadd_rn(__fmul_rn(x[4*j + 1], x[4*j + 1]), __fmul_rn(x[4*j + 3], x[4*j + 3]));
-        w[j] = warp_reduce_sum<lanes_per_col>(__fadd_rn(a0, a1));
+    for (int r = 0; r < rows_per_lane; r++) {
+        const float c0 = __shfl_sync(0xffffffff, x[r], q0 + 0, lanes_per_col);
+        const float c1 = __shfl_sync(0xffffffff, x[r], q0 + 1, lanes_per_col);
+        const float c2 = __shfl_sync(0xffffffff, x[r], q0 + 2, lanes_per_col);
+        const float c3 = __shfl_sync(0xffffffff, x[r], q0 + 3, lanes_per_col);
+        p[r] = __fmaf_rn(c3, c3, __fmaf_rn(c2, c2, __fmaf_rn(c0, c0, __fmul_rn(c1, c1))));
     }
-    const float sum   = __fadd_rn(__fadd_rn(w[0], w[2]), __fadd_rn(w[1], w[3]));
-    const float mean  = sum / ncols;
-    const float scale = rsqrtf(mean + eps);
+#pragma unroll
+    for (int h = rows_per_lane/2; h >= 1; h /= 2) {
+#pragma unroll
+        for (int r = 0; r < h; r++) {
+            p[r] = __fadd_rn(p[r], p[r + h]);
+        }
+    }
+    const float sum   = __fadd_rn(p[0], __shfl_xor_sync(0xffffffff, p[0], 4, lanes_per_col));
+    const float scale = rsqrtf(sum / ncols + eps);
 #pragma unroll
     for (int r = 0; r < rows_per_lane; r++) {
         x[r] = scale_out * (scale * x[r]);
