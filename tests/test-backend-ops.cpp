@@ -6755,6 +6755,7 @@ struct test_gdn_replay_fusion : public test_case {
     const int     n_rep;
     const int     row;
     const int     head;
+    const bool    rs_like;   // every gather as llm_graph_context::build_rs emits it (fill, views, empty extra-state cpy)
 
     ggml_tensor * state_cpy = nullptr;
     std::vector<ggml_tensor *> stores;
@@ -6776,12 +6777,12 @@ struct test_gdn_replay_fusion : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR7(H_k, H_v, n_t, n_pend, n_rep, row, head);
+        return VARS_TO_STR8(H_k, H_v, n_t, n_pend, n_rep, row, head, rs_like);
     }
 
     test_gdn_replay_fusion(int64_t H_k = 4, int64_t H_v = 12, int64_t n_t = 1, int64_t n_pend = 4, int n_rep = 0, int row = 1,
-            int head = 1)
-        : H_k(H_k), H_v(H_v), n_t(n_t), n_pend(n_pend), n_rep(n_rep), row(row), head(head) {}
+            int head = 1, bool rs_like = false)
+        : H_k(H_k), H_v(H_v), n_t(n_t), n_pend(n_pend), n_rep(n_rep), row(row), head(head), rs_like(rs_like) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const float eps = 1e-6f;
@@ -6817,13 +6818,35 @@ struct test_gdn_replay_fusion : public test_case {
             ggml_build_forward_expand(gf, beta);
         }
 
-        ggml_tensor * s   = ggml_reshape_4d(ctx, ggml_get_rows(ctx, ssm, ids), S, S, H_v, n_seqs);
+        // build_rs: reshape, an empty zero-fill, the gather, its output view and the empty copy of the extra states; these ~9 view /
+        // empty nodes per gather spread the real nodes of a replay layer over ~40 graph positions
+        const auto gather = [&](ggml_tensor * c) -> ggml_tensor * {
+            if (!rs_like) {
+                return ggml_get_rows(ctx, c, ids);
+            }
+            ggml_tensor * st = ggml_reshape_2d(ctx, c, c->ne[0], c->ne[1]);
+            ggml_tensor * fz = ggml_fill_inplace(ctx, ggml_view_1d(ctx, st, 0, 0), 0.0f);
+            ggml_tensor * all = ggml_get_rows(ctx, st, ids);
+            ggml_tensor * outv = ggml_view_2d(ctx, all, c->ne[0], n_seqs, all->nb[1], 0);
+            ggml_tensor * extra = ggml_view_2d(ctx, all, c->ne[0], 0, all->nb[1], n_seqs*all->nb[1]);
+            ggml_tensor * ecpy = ggml_cpy(ctx, extra, ggml_view_2d(ctx, st, c->ne[0], 0, st->nb[1], (head + n_seqs)*st->nb[1]));
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, fz);
+                ggml_build_forward_expand(gf, outv);
+                ggml_build_forward_expand(gf, ecpy);
+            }
+            return outv;
+        };
+        ggml_tensor * s   = ggml_reshape_4d(ctx, gather(ssm), S, S, H_v, n_seqs);
         ggml_tensor * ck  = ggml_reshape_4d(ctx, spk,  S, H_k, n_pend,   n_cells);
         ggml_tensor * cv  = ggml_reshape_4d(ctx, spv,  S, H_v, n_pend,   n_cells);
         ggml_tensor * cgb = ggml_reshape_4d(ctx, spgb, 1, H_v, 2*n_pend, n_cells);
-        ggml_tensor * pk  = ggml_reshape_4d(ctx, ggml_get_rows(ctx, spk,  ids), S, H_k, n_pend,   n_seqs);
-        ggml_tensor * pv  = ggml_reshape_4d(ctx, ggml_get_rows(ctx, spv,  ids), S, H_v, n_pend,   n_seqs);
-        ggml_tensor * pgb = ggml_reshape_4d(ctx, ggml_get_rows(ctx, spgb, ids), 1, H_v, 2*n_pend, n_seqs);
+        if (rs_like && mode == MODE_TEST) {
+            ggml_build_forward_expand(gf, s);
+        }
+        ggml_tensor * pk  = ggml_reshape_4d(ctx, gather(spk),  S, H_k, n_pend,   n_seqs);
+        ggml_tensor * pv  = ggml_reshape_4d(ctx, gather(spv),  S, H_v, n_pend,   n_seqs);
+        ggml_tensor * pgb = ggml_reshape_4d(ctx, gather(spgb), 1, H_v, 2*n_pend, n_seqs);
 
         const bool keep = n_t >= 2 && n_t <= n_pend;
         ggml_tensor * gdn = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, s, pk, pv, pgb, nrep, keep);
@@ -16366,6 +16389,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gdn_replay_fusion(8, 24, n_t, 4, 2, /*row=*/2, /*head=*/0));
     }
     test_cases.emplace_back(new test_gdn_replay_fusion(16, 48, 3, 4, 3, 0, 2));
+    // the same layer with build_rs's view / empty nodes around every gather (the real graph: the matchers must look past them)
+    for (int n_t : { 1, 2, 4 }) {
+        test_cases.emplace_back(new test_gdn_replay_fusion(4, 12, n_t, 4, 1, /*row=*/1, /*head=*/1, /*rs_like=*/true));
+        test_cases.emplace_back(new test_gdn_replay_fusion(8, 24, n_t, 4, 3, /*row=*/2, /*head=*/0, /*rs_like=*/true));
+    }
     // rs_replay conv window: decode (store the last n_conv columns), verify batches (store every column), every kept count,
     // the history row read is the written row (row == head) or another one, both node orders, a strided x (qwen4exp)
     for (int64_t n_t : { 1, 2, 3, 4, 5, 8 }) {
