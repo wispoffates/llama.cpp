@@ -1232,7 +1232,13 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
     for (int c = 9; c < gi; ++c) {
         ggml_cuda_compute_forward(*cuda_ctx, cgraph->nodes[idx[c]]);
     }
-    ggml_cuda_gdn_set_state_rows(cache, rows);
+    // GGML_CUDA_GDN_FUSE_MASK bit 32 (bisect aid): keep the pre-ops in the kernel but gather the state with its own get_rows
+    static const bool preop_rows_copy = [] { const char * e = getenv("GGML_CUDA_GDN_FUSE_MASK"); return e && (atoi(e) & 32); }();
+    if (preop_rows_copy) {
+        ggml_cuda_compute_forward(*cuda_ctx, cgraph->nodes[idx[8]]);
+    } else {
+        ggml_cuda_gdn_set_state_rows(cache, rows);
+    }
     cache.q        = q;
     cache.k        = k;
     cache.alpha    = alpha;
@@ -2945,23 +2951,26 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // GGML_CUDA_PASS_AB=gdnfuse turns them off in arm B
     static const bool gdn_fuse    = [] { const char * e = getenv("GGML_CUDA_GDN_FUSE"); return !e || atoi(e) != 0; }();
     static const bool gdn_fuse_ab = ggml_cuda_ab_listed("gdnfuse");
+    // GGML_CUDA_GDN_FUSE_MASK (bisect aid, default all): 1 GDN pre-op, 2 gated norm, 4 conv state, 8 conv replay, 16 GDN state,
+    // 32 = the pre-op fusion reads its state through the get_rows copy (not from the cache)
+    static const int  gdn_mask    = [] { const char * e = getenv("GGML_CUDA_GDN_FUSE_MASK"); return e ? atoi(e) : 31; }();
 
     if (gdn_fuse && (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_GET_ROWS) && gdn_fuse_ab && ggml_cuda_ab_arm() == 1) {
         // arm B: unfused
     } else if (gdn_fuse && node->op == GGML_OP_RMS_NORM) {
-        int nodes_to_skip = ggml_cuda_try_gdn_fusion(cuda_ctx, cgraph, i);
-        if (nodes_to_skip == 0) {
+        int nodes_to_skip = (gdn_mask & 1) ? ggml_cuda_try_gdn_fusion(cuda_ctx, cgraph, i) : 0;
+        if (nodes_to_skip == 0 && (gdn_mask & 2)) {
             nodes_to_skip = ggml_cuda_try_rms_norm_mul_gated_fusion(cuda_ctx, cgraph, i);
         }
         if (nodes_to_skip > 0) {
             return nodes_to_skip;
         }
     } else if (gdn_fuse && node->op == GGML_OP_GET_ROWS) {
-        int nodes_to_skip = ggml_cuda_try_ssm_conv_state_fusion(cuda_ctx, cgraph, i);
-        if (nodes_to_skip == 0) {
+        int nodes_to_skip = (gdn_mask & 4) ? ggml_cuda_try_ssm_conv_state_fusion(cuda_ctx, cgraph, i) : 0;
+        if (nodes_to_skip == 0 && (gdn_mask & 8)) {
             nodes_to_skip = ggml_cuda_try_ssm_conv_replay_fusion(cuda_ctx, cgraph, i);
         }
-        if (nodes_to_skip == 0) {
+        if (nodes_to_skip == 0 && (gdn_mask & 16)) {
             nodes_to_skip = ggml_cuda_try_gdn_state_fusion(cuda_ctx, cgraph, i);
         }
         if (nodes_to_skip > 0) {
