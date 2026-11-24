@@ -1066,6 +1066,17 @@ static void ggml_cuda_gdn_set_state_rows(ggml_cuda_gated_delta_net_fused_cache &
     cache.state_row_stride = rows->src[0]->nb[1] / sizeof(float);
 }
 
+// p100-series diagnostic: GGML_CUDA_GDN_DEBUG=<n> logs (stderr) the first n refusals / hits of the GDN decode matchers with <= 8 tokens
+static bool ggml_cuda_gdn_dbg(const char * what, int line, const ggml_tensor * gdn) {
+    static const int lim = [] { const char * e = getenv("GGML_CUDA_GDN_DEBUG"); return e ? atoi(e) : 0; }();
+    static std::atomic<int> n{0};
+    if (lim > 0 && gdn != nullptr && gdn->src[2]->ne[2] <= 8 && n.fetch_add(1) < lim) {
+        fprintf(stderr, "GDN_DEBUG %s line %d n_tokens %lld gdn %s\n", what, line, (long long) gdn->src[2]->ne[2], gdn->name);
+    }
+    return false;
+}
+#define GDN_REFUSE(gdn) do { ggml_cuda_gdn_dbg("refuse", __LINE__, (gdn)); return 0; } while (0)
+
 // get_rows(recurrent state) [-> the 3 rs_replay pending get_rows] -> gated_delta_net
 static int ggml_cuda_try_gdn_state_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     int nx[4];
@@ -1086,15 +1097,15 @@ static int ggml_cuda_try_gdn_state_fusion(ggml_backend_cuda_context * cuda_ctx, 
     const int g_idx = nx[gi];
     ggml_tensor * gdn = cgraph->nodes[g_idx];
     if (!ggml_cuda_gdn_state_rows_ok(cgraph->nodes[i], gdn)) {
-        return 0;
+        GDN_REFUSE(gdn);
     }
     const bool replay = gdn->src[6] != nullptr;
     if (replay != (gi == 3) || (replay && !ggml_cuda_gdn_pending_rows_ok(cgraph, nx, cgraph->nodes[i], gdn))) {
-        return 0;
+        GDN_REFUSE(gdn);
     }
     for (int j = i; j < g_idx; ++j) {
         if (!ggml_cuda_uses_within(cgraph, j, i + 1, g_idx)) {
-            return 0;
+            GDN_REFUSE(gdn);
         }
     }
 
@@ -1103,6 +1114,7 @@ static int ggml_cuda_try_gdn_state_fusion(ggml_backend_cuda_context * cuda_ctx, 
     for (int c = 0; c < gi; ++c) {
         ggml_cuda_compute_forward(*cuda_ctx, cgraph->nodes[nx[c]]);
     }
+    ggml_cuda_gdn_dbg(cache.in_dst[0] ? "state-hit(in_dst)" : "state-hit(no in_dst)", __LINE__, gdn);
     ggml_cuda_gdn_set_state_rows(cache, cgraph->nodes[i]);
     ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, gdn, cache);
     return g_idx - i + skip;
@@ -1123,6 +1135,17 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
     // rs_replay: the 3 pending get_rows sit between the state get_rows and the gdn
     const int gi = cgraph->nodes[idx[9]]->op == GGML_OP_GATED_DELTA_NET ? 9 : 12;
     if (gi == 12 && (n_next < 12 || cgraph->nodes[idx[12]]->op != GGML_OP_GATED_DELTA_NET)) {
+        for (int c = 1; c <= n_next; ++c) {
+            if (cgraph->nodes[idx[c]]->op == GGML_OP_GATED_DELTA_NET) {   // a gdn in reach, not where the matcher expects it
+                char ops[512] = "";
+                for (int d = 0; d <= n_next; ++d) {
+                    const size_t l = strlen(ops);
+                    snprintf(ops + l, sizeof(ops) - l, "%s%s(%s)", d ? " " : "", ggml_op_desc(cgraph->nodes[idx[d]]), cgraph->nodes[idx[d]]->name);
+                }
+                ggml_cuda_gdn_dbg(ops, __LINE__, cgraph->nodes[idx[c]]);
+                break;
+            }
+        }
         return 0;
     }
     const ggml_tensor * rq   = cgraph->nodes[idx[0]];
@@ -1137,11 +1160,11 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
     ggml_tensor *       gdn  = cgraph->nodes[idx[gi]];
 
     if (!ggml_cuda_gdn_state_rows_ok(rows, gdn) || gdn->src[2]->ne[0] != 128 || gdn->src[3]->ne[0] != 1) {
-        return 0;
+        GDN_REFUSE(gdn);
     }
     const bool replay = gdn->src[6] != nullptr;
     if (replay != (gi == 12) || (replay && !ggml_cuda_gdn_pending_rows_ok(cgraph, idx + 9, rows, gdn))) {
-        return 0;
+        GDN_REFUSE(gdn);
     }
 
     // q and k: scale(rms_norm(x), 1/sqrt(128)) over 128 columns, same eps and scale
@@ -1155,7 +1178,7 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
         ggml_get_op_params_f32(rq, 0) != ggml_get_op_params_f32(rk, 0) ||
         ggml_get_op_params_f32(sq, 0) != ggml_get_op_params_f32(sk, 0) ||
         ggml_get_op_params_f32(sq, 1) != 0.0f || ggml_get_op_params_f32(sk, 1) != 0.0f) {
-        return 0;
+        GDN_REFUSE(gdn);
     }
 
     // g = softplus(alpha + dt) * A with dt and A per head; alpha and b may be strided views (qwen4exp's merged beta|alpha matmul)
@@ -1171,7 +1194,7 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
         ggml_nrows(alpha) != gdn->src[2]->ne[2] * gdn->src[2]->ne[3] || ggml_nelements(alpha) != ggml_nelements(gdn->src[3]) ||
         !ggml_is_contiguous(dt) || ggml_nelements(dt) != H || !ggml_is_contiguous(A) || ggml_nelements(A) != H ||
         !ggml_are_same_shape(alpha, add) || !ggml_are_same_shape(alpha, mul)) {
-        return 0;
+        GDN_REFUSE(gdn);
     }
 
     // beta = sigmoid(b)
@@ -1179,7 +1202,7 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
     if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || gdn->src[4] != sig ||
         sig->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || b->nb[0] != sizeof(float) ||
         !ggml_are_same_shape(b, sig)) {
-        return 0;
+        GDN_REFUSE(gdn);
     }
 
     ggml_cuda_gated_delta_net_fused_cache cache;
@@ -1187,12 +1210,12 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
     // rs_replay: k, g and beta also feed the pending-input stores after the gdn; only when the kernel writes them (the stores
     // are fused: in_dst) may the pre-ops vanish, and then those stores count as uses inside the fused span
     if (replay && cache.in_dst[0] == nullptr) {
-        return 0;
+        GDN_REFUSE(gdn);
     }
     const int hi = replay ? idx[gi] + skip : idx[gi];
     for (int j = i; j < idx[gi]; ++j) {
         if (!ggml_cuda_uses_within(cgraph, j, i + 1, hi)) {
-            return 0;
+            GDN_REFUSE(gdn);
         }
     }
 
@@ -1208,6 +1231,7 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
     cache.A        = (const float *) A->data;
     cache.l2_eps   = ggml_get_op_params_f32(rq, 0);
     cache.l2_scale = ggml_get_op_params_f32(sq, 0);
+    ggml_cuda_gdn_dbg("preop-hit", __LINE__, gdn);
     ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, gdn, cache);
     return idx[gi] - i + skip;
 }
@@ -2977,6 +3001,30 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         const int n_fused = ggml_cuda_shexp_gate_try(*cuda_ctx, cgraph, i);
         if (n_fused > 0) {
             return n_fused - 1;
+        }
+    }
+
+    // p100-series diagnostic: GGML_CUDA_GDN_DEBUG=<n> prints the nodes around the first n gated_delta_net nodes that reach this
+    // point unfused with <= 8 tokens (the fusions consume a matched gdn before it gets here): the node order the matchers get
+    {
+        static const int gdn_debug = [] { const char * e = getenv("GGML_CUDA_GDN_DEBUG"); return e ? atoi(e) : 0; }();
+        static int gdn_debug_n = 0;
+        if (gdn_debug > 0 && node->op == GGML_OP_GATED_DELTA_NET && node->src[2]->ne[2] <= 8 && gdn_debug_n < gdn_debug) {
+            gdn_debug_n++;
+            GGML_LOG_INFO("GDN_DEBUG dev %d graph %p n_nodes %d: unfused gdn at node %d (n_tokens %lld)\n", cuda_ctx->device, (void *) cgraph,
+                    cgraph->n_nodes, i, (long long) node->src[2]->ne[2]);
+            for (int j = std::max(0, i - 24); j < std::min(cgraph->n_nodes, i + 8); ++j) {
+                const ggml_tensor * t = cgraph->nodes[j];
+                char srcs[256] = "";
+                for (int k = 0; k < GGML_MAX_SRC && t->src[k]; ++k) {
+                    const size_t l = strlen(srcs);
+                    snprintf(srcs + l, sizeof(srcs) - l, "%s%s", k ? "," : "", t->src[k]->name);
+                }
+                GGML_LOG_INFO("GDN_DEBUG %c%5d %-14s %s%-36s ne=[%lld,%lld,%lld,%lld] nb1=%zu uses=%d vsrc=%s offs=%zu flags=%d data=%p srcs=%s\n",
+                        j == i ? '>' : ' ', j, ggml_op_desc(t), ggml_is_empty(t) ? "(empty) " : "", t->name,
+                        (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], t->nb[1],
+                        ggml_node_get_use_count(cgraph, j), t->view_src ? t->view_src->name : "-", t->view_offs, t->flags, t->data, srcs);
+            }
         }
     }
 
