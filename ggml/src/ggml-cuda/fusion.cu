@@ -911,6 +911,115 @@ static int ggml_cuda_try_ssm_conv_state_fusion(ggml_backend_cuda_context * cuda_
     return last_idx - i;
 }
 
+// rs_replay (#31669) conv window of one sequence, delta_net_base::build_conv_state_replay:
+//   rows = get_rows(conv cache, ids) (one row: the history [channels, n_hist], window then pending columns)
+//   win  = get_rows(view of rows [channels, n_hist, 1], win_cols)   (the n_conv = d_conv - 1 window columns)
+//   cols = concat(win, x, dim 1)                                     [channels, n_conv + n_t, 1]
+//   cpy(view of the last n_dst columns of cols, history columns 0 .. n_dst - 1 of the cache row at head)
+//   cont(transpose(cols)) -> ssm_conv(w) -> silu                     (the cpy and the cont in either order)
+// runs as one kernel (ggml_cuda_op_ssm_conv_replay) that reads the window from the cache and writes the tail back.
+static int ggml_cuda_try_ssm_conv_replay_fusion(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * rows = cgraph->nodes[i];
+    if (rows->op != GGML_OP_GET_ROWS || rows->type != GGML_TYPE_F32 || rows->src[0]->type != GGML_TYPE_F32 ||
+        rows->src[1]->type != GGML_TYPE_I32 || ggml_nrows(rows) != 1 || rows->src[0]->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    int idx[6];
+    if (ggml_cuda_next_real_nodes(cgraph, i, idx, 6) != 6) {
+        return 0;
+    }
+    const ggml_tensor * win    = cgraph->nodes[idx[0]];
+    const ggml_tensor * concat = cgraph->nodes[idx[1]];
+    if (win->op != GGML_OP_GET_ROWS || concat->op != GGML_OP_CONCAT) {
+        return 0;
+    }
+    const ggml_tensor * hist     = win->src[0];
+    const ggml_tensor * win_cols = win->src[1];
+    const int64_t nr     = hist->ne[0];
+    const int64_t n_conv = win->ne[1];
+    // the history: a view of the gathered row, channels first, one sequence
+    if (hist->view_src != rows || hist->type != GGML_TYPE_F32 || hist->nb[0] != sizeof(float) || hist->ne[2] != 1 || hist->ne[3] != 1 ||
+        hist->nb[1] < (size_t) nr * sizeof(float) || hist->view_offs + (hist->ne[1] - 1) * hist->nb[1] + nr * sizeof(float) > ggml_nbytes(rows) ||
+        win_cols->type != GGML_TYPE_I32 || win_cols->ne[0] != n_conv || win_cols->nb[0] != sizeof(int32_t) ||
+        win->type != GGML_TYPE_F32 || !ggml_is_contiguous(win) || win->ne[0] != nr || win->ne[2] != 1 || n_conv != 3 || nr % 128 != 0) {
+        return 0;
+    }
+    // concat(win, x, 1)
+    const ggml_tensor * x = concat->src[1];
+    const int64_t n_t = x->ne[1];
+    if (concat->src[0] != win || ggml_get_op_params_i32(concat, 0) != 1 || concat->type != GGML_TYPE_F32 || !ggml_is_contiguous(concat) ||
+        x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->ne[0] != nr || x->ne[2] != 1 || x->ne[3] != 1 || n_t < 1 || n_t > 32) {
+        return 0;
+    }
+    // the tail store and the conv input, in either order
+    const ggml_tensor * cpy  = cgraph->nodes[idx[2]];
+    const ggml_tensor * cont = cgraph->nodes[idx[3]];
+    if (cpy->op == GGML_OP_CONT && cont->op == GGML_OP_CPY) {
+        std::swap(cpy, cont);
+    }
+    if (cpy->op != GGML_OP_CPY || cont->op != GGML_OP_CONT) {
+        return 0;
+    }
+    const ggml_tensor * tail     = cpy->src[0];
+    const ggml_tensor * hist_dst = cpy->src[1];
+    const ggml_tensor * cache    = rows->src[0]->view_src ? rows->src[0]->view_src : rows->src[0];
+    const int64_t       n_dst    = tail->ne[1];
+    if (tail->view_src != concat || tail->ne[0] != nr || tail->ne[2] != 1 || tail->nb[0] != sizeof(float) || tail->nb[1] != concat->nb[1] ||
+        n_dst < 1 || n_dst > n_conv + n_t || tail->view_offs != (size_t) (n_conv + n_t - n_dst) * concat->nb[1] ||
+        hist_dst->type != GGML_TYPE_F32 || hist_dst->view_src != cache || hist_dst->nb[0] != sizeof(float) ||
+        hist_dst->ne[0] != nr || hist_dst->ne[1] != n_dst || hist_dst->ne[2] != 1 || hist_dst->nb[1] % sizeof(float) != 0 ||
+        (n_dst > 1 && hist_dst->nb[1] < (size_t) nr * sizeof(float))) {
+        return 0;
+    }
+    const ggml_tensor * tr = cont->src[0];
+    if (tr->op != GGML_OP_TRANSPOSE || tr->src[0] != concat || cont->type != GGML_TYPE_F32 ||
+        cont->ne[0] != n_conv + n_t || cont->ne[1] != nr || cont->ne[2] != 1) {
+        return 0;
+    }
+    // ssm_conv(cont, w) -> silu
+    const ggml_tensor * conv = cgraph->nodes[idx[4]];
+    ggml_tensor *       silu = cgraph->nodes[idx[5]];
+    const ggml_tensor * w    = conv->src[1];
+    if (conv->op != GGML_OP_SSM_CONV || conv->src[0] != cont || w->type != GGML_TYPE_F32 || w->ne[0] != n_conv + 1 || w->ne[1] != nr ||
+        w->nb[0] != sizeof(float) ||
+        silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != conv || silu->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(silu) || silu->ne[0] != nr || silu->ne[1] != n_t || silu->ne[2] != 1) {
+        return 0;
+    }
+    // the kernel reads x[t] before it writes dst[t] for the same element: in place only with the same layout
+    if (!ggml_cuda_same_or_disjoint(x, silu) || (x->data == silu->data && !ggml_is_contiguous(x))) {
+        return 0;
+    }
+    const int last_idx = idx[5];
+    // the matched nodes and the views of them must not be used outside of the window (the cpy writes the cache and has no
+    // users). Other views and empty nodes in the window compute nothing (e.g. the window-column view that the first conv
+    // layer adds for every layer, build_rs's empty extra-state copy).
+    const ggml_tensor * own[6] = { rows, win, concat, cont, conv, silu };
+    for (int jj = i; jj < last_idx; ++jj) {
+        const ggml_tensor * n = cgraph->nodes[jj];
+        if (n == cpy) {
+            continue;
+        }
+        bool mine = false;
+        for (const ggml_tensor * o : own) {
+            mine = mine || n == o || (ggml_cuda_is_view_or_noop(n) && !ggml_is_empty(n) && n->view_src == o);
+        }
+        if (!mine) {
+            if (!ggml_cuda_is_view_or_noop(n)) {
+                return 0;
+            }
+            continue;
+        }
+        if (!ggml_cuda_uses_within(cgraph, jj, i + 1, last_idx)) {
+            return 0;
+        }
+    }
+
+    ggml_cuda_op_ssm_conv_replay(*cuda_ctx, x, w, rows->src[0], rows->src[1], hist->view_offs, hist->nb[1], win_cols,
+            (float *) hist_dst->data, hist_dst->nb[1], (int) n_dst, silu);
+    return last_idx - i;
+}
+
 // get_rows of one recurrent state row that only feeds the state of a single-sequence gated_delta_net decode step;
 // the plain recurrence then reads the row from the cache itself (the chunked prefill form needs n_tokens >= 64)
 static bool ggml_cuda_gdn_state_rows_ok(const ggml_tensor * rows, const ggml_tensor * gdn) {
@@ -2819,6 +2928,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     } else if (gdn_fuse && node->op == GGML_OP_GET_ROWS) {
         int nodes_to_skip = ggml_cuda_try_ssm_conv_state_fusion(cuda_ctx, cgraph, i);
+        if (nodes_to_skip == 0) {
+            nodes_to_skip = ggml_cuda_try_ssm_conv_replay_fusion(cuda_ctx, cgraph, i);
+        }
         if (nodes_to_skip == 0) {
             nodes_to_skip = ggml_cuda_try_gdn_state_fusion(cuda_ctx, cgraph, i);
         }
