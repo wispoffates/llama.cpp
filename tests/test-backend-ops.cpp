@@ -6205,6 +6205,99 @@ struct test_gdn_replay_fusion : public test_case {
     }
 };
 
+// rs_replay (#31669) conv window of one sequence, as delta_net_base::build_conv_state_replay builds it: gather the history row
+// [channels, n_conv + n_pend], take the n_conv window columns that follow the kept pending tokens, append the new tokens, store
+// the tail (all columns when the ubatch stays pending, else the last n_conv), conv + silu. The CUDA backend fuses the chain.
+struct test_conv_replay_fusion : public test_case {
+    const int64_t nr;
+    const int64_t n_t;
+    const int64_t n_pend;
+    const int     kept;      // pending columns kept by the last rollback: the window starts at history column kept
+    const int     row;
+    const int     head;
+    const bool    cont_first;
+    const bool    x_strided;
+
+    ggml_tensor * cpy = nullptr;
+    ggml_tensor * out = nullptr;
+
+    static constexpr int64_t n_conv  = 3;
+    static constexpr int64_t n_cells = 3;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONV_REPLAY_FUSION";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { out, cpy }; }
+
+    std::string vars() override {
+        return VARS_TO_STR8(nr, n_t, n_pend, kept, row, head, cont_first, x_strided);
+    }
+
+    test_conv_replay_fusion(int64_t nr = 256, int64_t n_t = 1, int64_t n_pend = 4, int kept = 0, int row = 1, int head = 1,
+            bool cont_first = false, bool x_strided = false)
+        : nr(nr), n_t(n_t), n_pend(n_pend), kept(kept), row(row), head(head), cont_first(cont_first), x_strided(x_strided) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_hist = n_conv + n_pend;
+
+        ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nr*n_hist, n_cells);
+        ggml_tensor * ids   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_tensor * wc    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_conv, 1);
+        ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv + 1, nr);
+        ggml_set_name(cache, "cache"); ggml_set_name(ids, "ids"); ggml_set_name(wc, "wc"); ggml_set_name(w, "w");
+
+        ggml_tensor * x;
+        if (x_strided) {
+            // a view of a wider matmul output (qwen4exp's merged qkv|z)
+            ggml_tensor * xz = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nr + 128, n_t, 1);
+            ggml_set_name(xz, "xz");
+            x = ggml_view_3d(ctx, xz, nr, n_t, 1, xz->nb[1], xz->nb[2], 0);
+        } else {
+            x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nr, n_t, 1);
+            ggml_set_name(x, "x");
+        }
+
+        ggml_tensor * hist = ggml_reshape_3d(ctx, ggml_get_rows(ctx, cache, ids), nr, n_hist, 1);
+        ggml_tensor * cols = ggml_concat(ctx, ggml_get_rows(ctx, hist, wc), x, 1);
+        ggml_tensor * conv_input = ggml_cont(ctx, ggml_transpose(ctx, cols));
+        if (cont_first && mode == MODE_TEST) {
+            ggml_build_forward_expand(gf, conv_input);
+        }
+
+        const bool    keep  = n_t >= 2 && n_t <= n_pend;
+        const int64_t n_dst = keep ? n_conv + n_t : n_conv;
+        ggml_tensor * tail     = ggml_view_3d(ctx, cols, nr, n_dst, 1, cols->nb[1], cols->nb[2], (n_conv + n_t - n_dst)*cols->nb[1]);
+        ggml_tensor * hist_all = ggml_reshape_3d(ctx, cache, nr, n_hist, n_cells);
+        ggml_tensor * hist_dst = ggml_view_3d(ctx, hist_all, nr, n_dst, 1, hist_all->nb[1], hist_all->nb[2], head*hist_all->nb[2]);
+        cpy = ggml_cpy(ctx, tail, hist_dst);
+        if (mode == MODE_TEST) {
+            ggml_build_forward_expand(gf, cpy);
+        }
+
+        out = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_input, w));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "ids") == 0) {
+                const int32_t r = row;
+                ggml_backend_tensor_set(t, &r, 0, sizeof(r));
+            } else if (strcmp(t->name, "wc") == 0) {
+                const int32_t c[n_conv] = { kept, kept + 1, kept + 2 };
+                ggml_backend_tensor_set(t, c, 0, sizeof(c));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // rms_norm(x) * w * silu(z), the gated norm after the delta net
 struct test_rms_norm_mul_gated : public test_case {
     const std::array<int64_t, 4> ne;
@@ -15060,6 +15153,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gdn_replay_fusion(8, 24, n_t, 4, 2, /*row=*/2, /*head=*/0));
     }
     test_cases.emplace_back(new test_gdn_replay_fusion(16, 48, 3, 4, 3, 0, 2));
+    // rs_replay conv window: decode (store the last n_conv columns), verify batches (store every column), every kept count,
+    // the history row read is the written row (row == head) or another one, both node orders, a strided x (qwen4exp)
+    for (int64_t n_t : { 1, 2, 3, 4, 5, 8 }) {
+        for (int kept : { 0, 2, 4 }) {
+            test_cases.emplace_back(new test_conv_replay_fusion(256, n_t, 4, kept, /*row=*/1, /*head=*/1));
+        }
+        test_cases.emplace_back(new test_conv_replay_fusion(384, n_t, 4, 1, /*row=*/2, /*head=*/0, /*cont_first=*/true));
+        test_cases.emplace_back(new test_conv_replay_fusion(256, n_t, 4, 3, /*row=*/0, /*head=*/0, false, /*x_strided=*/true));
+    }
+    test_cases.emplace_back(new test_conv_replay_fusion(10240, 4, 4, 2, 1, 1));
+    test_cases.emplace_back(new test_conv_replay_fusion(256, 2, 2, 1, 1, 1));
     for (std::array<int64_t, 4> ne : { std::array<int64_t, 4>{128, 12, 1, 1}, {128, 48, 7, 1}, {64, 16, 3, 2}, {256, 4, 2, 1}, {1000, 3, 1, 1}, {128, 32, 512, 1} }) {
         test_cases.emplace_back(new test_rms_norm_mul_gated(ne));
     }
