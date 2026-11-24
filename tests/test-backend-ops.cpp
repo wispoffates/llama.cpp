@@ -86,8 +86,14 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
         // parallel initialization
         static const size_t n_threads = std::max<size_t>(1, std::min<size_t>(nels/1024, std::min<size_t>(4, N_THREADS/2)));
 
+        // GGML_TEST_SEED=<n>: deterministic inputs (per call and chunk), so two runs (e.g. a fusion on / off) see the same data
+        static const char * seed_env = getenv("GGML_TEST_SEED");
+        static std::atomic<uint64_t> n_calls{0};
+        const uint64_t call = n_calls.fetch_add(1);
         auto init_thread = [&](size_t start, size_t end) {
-            thread_local std::default_random_engine gen(std::random_device{}());
+            thread_local std::default_random_engine gen_rd(std::random_device{}());
+            std::default_random_engine gen_seeded((unsigned) (strtoull(seed_env ? seed_env : "0", nullptr, 10)*1000003ull + call*7919ull + start));
+            std::default_random_engine & gen = seed_env ? gen_seeded : gen_rd;
             std::uniform_real_distribution<float> distribution(min, max);
             for (size_t i = start; i < end; i++) {
                 data[i] = distribution(gen);
@@ -1584,6 +1590,10 @@ struct test_case {
             }
 
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
+            static const bool print_err = [] { const char * e = getenv("GGML_TEST_PRINT_ERR"); return e && atoi(e) != 0; }();
+            if (print_err) {
+                printf("[%s %s] err %.6e ", ggml_op_desc(t1), t1->name, err);
+            }
             if (err > ud->tc->max_err(ud->backend1)) {
                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
                 //for (int i = 0; i < (int) f1.size(); i++) {
