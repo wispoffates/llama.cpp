@@ -683,16 +683,26 @@ static bool ggml_cuda_uses_within(const ggml_cgraph * cgraph, int idx, int lo, i
     return n == ggml_node_get_use_count(cgraph, idx);
 }
 
-// indices of the next n nodes after node_idx that are not views/no-ops (in a small window)
-static int ggml_cuda_next_real_nodes(const ggml_cgraph * cgraph, int node_idx, int * idx, int n) {
+// indices of the next n nodes after node_idx that are not views/no-ops (within `window` positions)
+static int ggml_cuda_next_real_nodes(const ggml_cgraph * cgraph, int node_idx, int * idx, int n, int window = 32) {
     int found = 0;
-    for (int j = node_idx + 1; j < cgraph->n_nodes && j <= node_idx + 32 && found < n; ++j) {
+    for (int j = node_idx + 1; j < cgraph->n_nodes && j <= node_idx + window && found < n; ++j) {
         if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
             idx[found++] = j;
         }
     }
     return found;
 }
+
+// rs_replay (#31669): build_rs wraps every gather in ~9 view / empty nodes (states reshape, zero-fill view + its empty fill, output
+// view, extra-state view + destination view + empty cpy, reshape_4d), so the state gather, the 3 pending gathers and the gdn span
+// ~40 graph positions; the matchers still check every real node they skip
+// (GGML_CUDA_GDN_WINDOW=<positions> overrides it, e.g. 32 = the generic window, for an A/B)
+static int ggml_cuda_gdn_window() {
+    static const int w = [] { const char * e = getenv("GGML_CUDA_GDN_WINDOW"); return e ? std::max(1, atoi(e)) : 128; }();
+    return w;
+}
+#define GGML_CUDA_GDN_WINDOW ggml_cuda_gdn_window()
 
 // a and b are the same tensor memory or do not overlap
 static bool ggml_cuda_same_or_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
@@ -925,7 +935,7 @@ static int ggml_cuda_try_ssm_conv_replay_fusion(ggml_backend_cuda_context * cuda
         return 0;
     }
     int idx[6];
-    if (ggml_cuda_next_real_nodes(cgraph, i, idx, 6) != 6) {
+    if (ggml_cuda_next_real_nodes(cgraph, i, idx, 6, GGML_CUDA_GDN_WINDOW) != 6) {
         return 0;
     }
     const ggml_tensor * win    = cgraph->nodes[idx[0]];
@@ -1083,7 +1093,7 @@ static int ggml_cuda_try_gdn_state_fusion(ggml_backend_cuda_context * cuda_ctx, 
     if (cgraph->nodes[i]->op != GGML_OP_GET_ROWS) {
         return 0;
     }
-    const int n = ggml_cuda_next_real_nodes(cgraph, i, nx, 4);
+    const int n = ggml_cuda_next_real_nodes(cgraph, i, nx, 4, GGML_CUDA_GDN_WINDOW);
     int gi = 0;
     if (n < 1) {
         return 0;
@@ -1128,7 +1138,7 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
     }
     int idx[13];
     idx[0] = i;
-    const int n_next = ggml_cuda_next_real_nodes(cgraph, i, idx + 1, 12);
+    const int n_next = ggml_cuda_next_real_nodes(cgraph, i, idx + 1, 12, GGML_CUDA_GDN_WINDOW);
     if (n_next < 9) {
         return 0;
     }
