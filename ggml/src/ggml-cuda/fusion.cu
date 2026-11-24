@@ -932,20 +932,65 @@ static bool ggml_cuda_gdn_state_rows_ok(const ggml_tensor * rows, const ggml_ten
         gdn->src[2]->ne[2] <= 32;
 }
 
+// rs_replay (#31669): the gdn also reads the pending k, v and gate|beta of its cells (src[6..8]), gathered by three get_rows
+// with the state's row ids right before it. The fused paths run those gathers as they are (the kernel stores the new tokens'
+// inputs into the same cache rows in the same launch, so reading the rows directly would race) and only fold the rest.
+static bool ggml_cuda_gdn_pending_rows_ok(const ggml_cgraph * cgraph, const int * idx, const ggml_tensor * rows, const ggml_tensor * gdn) {
+    if (gdn->src[6] == nullptr || gdn->src[7] == nullptr || gdn->src[8] == nullptr) {
+        return false;
+    }
+    bool seen[3] = {};
+    for (int c = 0; c < 3; ++c) {
+        const ggml_tensor * pr = cgraph->nodes[idx[c]];
+        if (pr->op != GGML_OP_GET_ROWS || pr->type != GGML_TYPE_F32 || pr->src[1]->type != GGML_TYPE_I32 ||
+            pr->src[1]->data != rows->src[1]->data || !ggml_are_same_shape(pr->src[1], rows->src[1])) {
+            return false;
+        }
+        int which = -1;
+        for (int k = 0; k < 3; ++k) {
+            const ggml_tensor * p = gdn->src[6 + k];
+            if (p == pr || p->view_src == pr) {
+                which = k;
+            }
+        }
+        if (which < 0 || seen[which]) {
+            return false;
+        }
+        seen[which] = true;
+    }
+    return true;
+}
+
 static void ggml_cuda_gdn_set_state_rows(ggml_cuda_gated_delta_net_fused_cache & cache, const ggml_tensor * rows) {
     cache.state_src        = (const float *) rows->src[0]->data;
     cache.state_ids        = (const int *) rows->src[1]->data;
     cache.state_row_stride = rows->src[0]->nb[1] / sizeof(float);
 }
 
-// get_rows(recurrent state) -> gated_delta_net
+// get_rows(recurrent state) [-> the 3 rs_replay pending get_rows] -> gated_delta_net
 static int ggml_cuda_try_gdn_state_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    int g_idx;
-    if (cgraph->nodes[i]->op != GGML_OP_GET_ROWS || ggml_cuda_next_real_nodes(cgraph, i, &g_idx, 1) != 1) {
+    int nx[4];
+    if (cgraph->nodes[i]->op != GGML_OP_GET_ROWS) {
         return 0;
     }
+    const int n = ggml_cuda_next_real_nodes(cgraph, i, nx, 4);
+    int gi = 0;
+    if (n < 1) {
+        return 0;
+    }
+    if (cgraph->nodes[nx[0]]->op != GGML_OP_GATED_DELTA_NET) {
+        if (n < 4 || cgraph->nodes[nx[3]]->op != GGML_OP_GATED_DELTA_NET) {
+            return 0;
+        }
+        gi = 3;
+    }
+    const int g_idx = nx[gi];
     ggml_tensor * gdn = cgraph->nodes[g_idx];
     if (!ggml_cuda_gdn_state_rows_ok(cgraph->nodes[i], gdn)) {
+        return 0;
+    }
+    const bool replay = gdn->src[6] != nullptr;
+    if (replay != (gi == 3) || (replay && !ggml_cuda_gdn_pending_rows_ok(cgraph, nx, cgraph->nodes[i], gdn))) {
         return 0;
     }
     for (int j = i; j < g_idx; ++j) {
@@ -956,6 +1001,9 @@ static int ggml_cuda_try_gdn_state_fusion(ggml_backend_cuda_context * cuda_ctx, 
 
     ggml_cuda_gated_delta_net_fused_cache cache;
     const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, g_idx, cache);
+    for (int c = 0; c < gi; ++c) {
+        ggml_cuda_compute_forward(*cuda_ctx, cgraph->nodes[nx[c]]);
+    }
     ggml_cuda_gdn_set_state_rows(cache, cgraph->nodes[i]);
     ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, gdn, cache);
     return g_idx - i + skip;
@@ -967,9 +1015,15 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
     if (cgraph->nodes[i]->op != GGML_OP_RMS_NORM || ggml_cuda_info().devices[cuda_ctx->device].warp_size != 32) {
         return 0;
     }
-    int idx[10];
+    int idx[13];
     idx[0] = i;
-    if (ggml_cuda_next_real_nodes(cgraph, i, idx + 1, 9) != 9) {
+    const int n_next = ggml_cuda_next_real_nodes(cgraph, i, idx + 1, 12);
+    if (n_next < 9) {
+        return 0;
+    }
+    // rs_replay: the 3 pending get_rows sit between the state get_rows and the gdn
+    const int gi = cgraph->nodes[idx[9]]->op == GGML_OP_GATED_DELTA_NET ? 9 : 12;
+    if (gi == 12 && (n_next < 12 || cgraph->nodes[idx[12]]->op != GGML_OP_GATED_DELTA_NET)) {
         return 0;
     }
     const ggml_tensor * rq   = cgraph->nodes[idx[0]];
@@ -981,9 +1035,13 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
     const ggml_tensor * mul  = cgraph->nodes[idx[6]];
     const ggml_tensor * sig  = cgraph->nodes[idx[7]];
     const ggml_tensor * rows = cgraph->nodes[idx[8]];
-    ggml_tensor *       gdn  = cgraph->nodes[idx[9]];
+    ggml_tensor *       gdn  = cgraph->nodes[idx[gi]];
 
     if (!ggml_cuda_gdn_state_rows_ok(rows, gdn) || gdn->src[2]->ne[0] != 128 || gdn->src[3]->ne[0] != 1) {
+        return 0;
+    }
+    const bool replay = gdn->src[6] != nullptr;
+    if (replay != (gi == 12) || (replay && !ggml_cuda_gdn_pending_rows_ok(cgraph, idx + 9, rows, gdn))) {
         return 0;
     }
 
@@ -1025,14 +1083,23 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
         return 0;
     }
 
-    for (int j = i; j < idx[9]; ++j) {
-        if (!ggml_cuda_uses_within(cgraph, j, i + 1, idx[9])) {
+    ggml_cuda_gated_delta_net_fused_cache cache;
+    const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, idx[gi], cache);
+    // rs_replay: k, g and beta also feed the pending-input stores after the gdn; only when the kernel writes them (the stores
+    // are fused: in_dst) may the pre-ops vanish, and then those stores count as uses inside the fused span
+    if (replay && cache.in_dst[0] == nullptr) {
+        return 0;
+    }
+    const int hi = replay ? idx[gi] + skip : idx[gi];
+    for (int j = i; j < idx[gi]; ++j) {
+        if (!ggml_cuda_uses_within(cgraph, j, i + 1, hi)) {
             return 0;
         }
     }
 
-    ggml_cuda_gated_delta_net_fused_cache cache;
-    const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, idx[9], cache);
+    for (int c = 9; c < gi; ++c) {
+        ggml_cuda_compute_forward(*cuda_ctx, cgraph->nodes[idx[c]]);
+    }
     ggml_cuda_gdn_set_state_rows(cache, rows);
     cache.q        = q;
     cache.k        = k;
@@ -1043,7 +1110,7 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
     cache.l2_eps   = ggml_get_op_params_f32(rq, 0);
     cache.l2_scale = ggml_get_op_params_f32(sq, 0);
     ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, gdn, cache);
-    return idx[9] - i + skip;
+    return idx[gi] - i + skip;
 }
 
 // rms_norm -> mul(w) -> silu(z) * (gated norm, build_norm_gated); one thread reads x[i], z[i] before it writes dst[i].
