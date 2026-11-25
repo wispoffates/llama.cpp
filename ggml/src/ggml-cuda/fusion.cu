@@ -1229,6 +1229,48 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
         }
     }
 
+    // the nodes this fusion still runs (the pending gathers, the state gather under mask bit 32, and the gdn's own output) write buffers
+    // the allocator may have planned over inputs that are dead in the unfused order (alpha after the add, b after the sigmoid, q / k
+    // after their norms; GRB3: b on nearly every Swift layer). Such an input is copied to pool scratch before those nodes run and the
+    // kernel reads the copy (same bytes -> bit-exact). GGML_CUDA_GDN_DEBUG logs "preop-stash"; GGML_CUDA_GDN_FUSE_MASK bit 64 refuses
+    // the fusion instead (A/B aid), bit 128 stashes every input (op-test aid).
+    ggml_tensor stash_t[4];
+    const ggml_tensor * ins[4] = { q, k, alpha, b };
+    ggml_cuda_pool_alloc<char> stash_buf[4];  // allocated in index order, freed in reverse (LIFO for the VMM pool)
+    {
+        static const int ovl_mask = [] { const char * e = getenv("GGML_CUDA_GDN_FUSE_MASK"); return e ? atoi(e) : 31; }();
+        auto overl = [](const ggml_tensor * a, const ggml_tensor * t) {
+            const char * a0 = (const char *) a->data;
+            const char * t0 = (const char *) t->data;
+            return a0 < t0 + ggml_nbytes(t) && t0 < a0 + ggml_nbytes(a);
+        };
+        bool hit[4] = { false, false, false, false };
+        for (int c = 8; c <= gi; ++c) {
+            if (c == 8 && !(ovl_mask & 32)) {
+                continue;
+            }
+            for (int n = 0; n < 4; ++n) {
+                hit[n] = hit[n] || (ovl_mask & 128) || overl(cgraph->nodes[idx[c]], ins[n]);
+            }
+        }
+        static const char * names[4] = { "preop-stash(q)", "preop-stash(k)", "preop-stash(alpha)", "preop-stash(b)" };
+        for (int n = 0; n < 4; ++n) {
+            if (!hit[n]) {
+                continue;
+            }
+            ggml_cuda_gdn_dbg(names[n], __LINE__, gdn);
+            if (ovl_mask & 64) {
+                return 0;
+            }
+            const size_t nb = ggml_nbytes(ins[n]);
+            stash_buf[n].alloc(cuda_ctx->pool(), nb);
+            CUDA_CHECK(cudaMemcpyAsync(stash_buf[n].get(), ins[n]->data, nb, cudaMemcpyDeviceToDevice, cuda_ctx->stream()));
+            stash_t[n]      = *ins[n];
+            stash_t[n].data = stash_buf[n].get();
+            ins[n]          = &stash_t[n];
+        }
+    }
+
     for (int c = 9; c < gi; ++c) {
         ggml_cuda_compute_forward(*cuda_ctx, cgraph->nodes[idx[c]]);
     }
@@ -1239,10 +1281,10 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
     } else {
         ggml_cuda_gdn_set_state_rows(cache, rows);
     }
-    cache.q        = q;
-    cache.k        = k;
-    cache.alpha    = alpha;
-    cache.b        = b;
+    cache.q        = ins[0];
+    cache.k        = ins[1];
+    cache.alpha    = ins[2];
+    cache.b        = ins[3];
     cache.dt       = (const float *) dt->data;
     cache.A        = (const float *) A->data;
     cache.l2_eps   = ggml_get_op_params_f32(rq, 0);
@@ -2962,7 +3004,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     static const bool gdn_fuse    = [] { const char * e = getenv("GGML_CUDA_GDN_FUSE"); return !e || atoi(e) != 0; }();
     static const bool gdn_fuse_ab = ggml_cuda_ab_listed("gdnfuse");
     // GGML_CUDA_GDN_FUSE_MASK (bisect aid, default all): 1 GDN pre-op, 2 gated norm, 4 conv state, 8 conv replay, 16 GDN state,
-    // 32 = the pre-op fusion reads its state through the get_rows copy (not from the cache)
+    // 32 = the pre-op fusion reads its state through the get_rows copy (not from the cache), 64 = it refuses (instead of stashing
+    // the input) when a node it still runs (gathers, its own output) overlaps its inputs (allocator reuse), 128 = it stashes all
+    // four inputs even without an overlap (test aid: op tests never overlap)
     static const int  gdn_mask    = [] { const char * e = getenv("GGML_CUDA_GDN_FUSE_MASK"); return e ? atoi(e) : 31; }();
 
     if (gdn_fuse && (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_GET_ROWS) && gdn_fuse_ab && ggml_cuda_ab_arm() == 1) {
