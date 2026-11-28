@@ -1659,6 +1659,83 @@ static void ggml_backend_meta_buffer_memset_tensor(
     }
 }
 
+// [P100] Segmented split copies. A packed tensor split by segments (the rs_replay conv history / pending k, v, gates, qkv-packed
+// rows) is copied one piece per (segment, repeat, device). For a 1-row checkpoint read that is sum(nr) x n_bufs tiny copies per
+// tensor (v5.46 Swift MTP: ~3,750 DtoH per device per state save vs ~400 before #31669). For a fixed segment and device the nr[s]
+// repeats are contiguous in the simple tensor and evenly strided (by the segment's full width) in the meta layout -> one 2D copy
+// over the repeats per row whenever the repeats outnumber the rows. Same bytes to the same places. GGML_META_SEG_2D=0 = per repeat.
+static bool ggml_backend_meta_seg_2d() {
+    static const bool on = [] { const char * e = getenv("GGML_META_SEG_2D"); return !e || atoi(e) != 0; }();
+    return on;
+}
+
+template <bool is_set>
+static void ggml_backend_meta_segmented_copy(ggml_tensor * tensor, char * data, const ggml_backend_meta_split_state & ss,
+        size_t n_bufs, size_t offset, size_t size) {
+    GGML_ASSERT(ss.axis == GGML_BACKEND_SPLIT_AXIS_0 || ss.axis == GGML_BACKEND_SPLIT_AXIS_1);
+    const int rd = ss.axis == GGML_BACKEND_SPLIT_AXIS_0 ? 1 : 2; // the dimension that indexes "rows"
+    if (rd == 1) {
+        GGML_ASSERT(tensor->ne[2] == 1);
+    }
+    const size_t row_stride = tensor->nb[rd];
+    GGML_ASSERT(offset % row_stride == 0);
+    GGML_ASSERT(size   % row_stride == 0);
+    const int64_t row_start = offset / row_stride;
+    const int64_t row_count = size   / row_stride;
+    GGML_ASSERT(row_start + row_count <= tensor->ne[rd]);
+
+    const int64_t blck_size = ggml_blck_size(tensor->type);
+    auto piece = [&](size_t s, size_t j) -> size_t {
+        if (rd == 1) {
+            GGML_ASSERT(ss.ne[s*n_bufs + j] % blck_size == 0);
+            return ss.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
+        }
+        return ss.ne[s*n_bufs + j] * tensor->nb[1];
+    };
+    auto xfer = [&](ggml_tensor * st, size_t data_off, size_t st_off, size_t nbytes, size_t n, size_t st_stride, size_t data_stride) {
+        if constexpr (is_set) {
+            ggml_backend_tensor_set_2d(st, data + data_off, st_off, nbytes, n, st_stride, data_stride);
+        } else {
+            ggml_backend_tensor_get_2d(st, data + data_off, st_off, nbytes, n, st_stride, data_stride);
+        }
+    };
+
+    const bool seg_2d = ggml_backend_meta_seg_2d();
+    size_t offset_data = 0;
+    std::vector<size_t> simple_offsets(n_bufs, 0);
+    for (size_t s = 0; s < ss.n_segments; s++) {
+        const size_t nr = ss.nr[s];
+        if (seg_2d && nr > 1 && row_count < (int64_t) nr) {
+            size_t seg_full = 0;
+            for (size_t j = 0; j < n_bufs; j++) {
+                seg_full += piece(s, j);
+            }
+            size_t od = offset_data;
+            for (size_t j = 0; j < n_bufs; j++) {
+                ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+                const size_t nbytes = piece(s, j);
+                for (int64_t row = 0; row < row_count; row++) {
+                    xfer(st, od + row*row_stride, simple_offsets[j] + (row_start + row)*st->nb[rd], nbytes, nr, nbytes, seg_full);
+                }
+                od                += nbytes;
+                simple_offsets[j] += nr*nbytes;
+            }
+            offset_data += nr*seg_full;
+            continue;
+        }
+        for (size_t r = 0; r < nr; r++) {
+            for (size_t j = 0; j < n_bufs; j++) {
+                ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+                const size_t nbytes = piece(s, j);
+                xfer(st, offset_data, simple_offsets[j] + row_start*st->nb[rd], nbytes, row_count, st->nb[rd], row_stride);
+                offset_data       += nbytes;
+                simple_offsets[j] += nbytes;
+            }
+        }
+    }
+    GGML_ASSERT(offset_data*row_count == size);
+}
+
 static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(buffer);
     const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
@@ -1669,59 +1746,7 @@ static void ggml_backend_meta_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
         GGML_ASSERT(split_state.nr[0] != 0);
         GGML_ASSERT(tensor->ne[3] == 1);
 
-        size_t offset_data = 0;
-        std::vector<size_t> simple_offsets(n_bufs, 0);
-        if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0) {
-            GGML_ASSERT(tensor->ne[2] == 1);
-
-            const size_t row_stride = tensor->nb[1];
-            GGML_ASSERT(offset % row_stride == 0);
-            GGML_ASSERT(size   % row_stride == 0);
-            const int64_t row_start = offset / row_stride;
-            const int64_t row_count = size   / row_stride;
-            GGML_ASSERT(row_start + row_count <= tensor->ne[1]);
-
-            const int64_t blck_size = ggml_blck_size(tensor->type);
-            for (size_t s = 0; s < split_state.n_segments; s++) {
-                for (size_t r = 0; r < split_state.nr[s]; r++) {
-                    for (size_t j = 0; j < n_bufs; j++) {
-                        ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                        GGML_ASSERT(split_state.ne[s*n_bufs + j] % blck_size == 0);
-                        const size_t nbytes = split_state.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
-                        ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_data,
-                            simple_offsets[j] + row_start * simple_tensor->nb[1], nbytes,
-                            row_count, simple_tensor->nb[1], tensor->nb[1]);
-                        offset_data       += nbytes;
-                        simple_offsets[j] += nbytes;
-                    }
-                }
-            }
-            GGML_ASSERT(offset_data*row_count == size);
-            return;
-        }
-        GGML_ASSERT(split_state.axis == GGML_BACKEND_SPLIT_AXIS_1);
-
-        const size_t row_stride = tensor->nb[2];
-        GGML_ASSERT(offset % row_stride == 0);
-        GGML_ASSERT(size   % row_stride == 0);
-        const int64_t row_start = offset / row_stride;
-        const int64_t row_count = size   / row_stride;
-        GGML_ASSERT(row_start + row_count <= tensor->ne[2]);
-
-        for (size_t s = 0; s < split_state.n_segments; s++) {
-            for (size_t r = 0; r < split_state.nr[s]; r++) {
-                for (size_t j = 0; j < n_bufs; j++) {
-                    ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                    const size_t nbytes = split_state.ne[s*n_bufs + j] * tensor->nb[1];
-                    ggml_backend_tensor_set_2d(simple_tensor, (const char *) data + offset_data,
-                        simple_offsets[j] + row_start * simple_tensor->nb[2], nbytes,
-                        row_count, simple_tensor->nb[2], tensor->nb[2]);
-                    offset_data       += nbytes;
-                    simple_offsets[j] += nbytes;
-                }
-            }
-        }
-        GGML_ASSERT(offset_data*row_count == size);
+        ggml_backend_meta_segmented_copy<true>(tensor, (char *) const_cast<void *>(data), split_state, n_bufs, offset, size);
         return;
     }
 
@@ -1805,59 +1830,7 @@ static void ggml_backend_meta_buffer_get_tensor(ggml_backend_buffer_t buffer, co
         GGML_ASSERT(split_state.nr[0] != 0);
         GGML_ASSERT(tensor->ne[3] == 1);
 
-        size_t offset_data = 0;
-        std::vector<size_t> simple_offsets(n_bufs, 0);
-        if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_0) {
-            GGML_ASSERT(tensor->ne[2] == 1);
-
-            const size_t row_stride = tensor->nb[1];
-            GGML_ASSERT(offset % row_stride == 0);
-            GGML_ASSERT(size   % row_stride == 0);
-            const int64_t row_start = offset / row_stride;
-            const int64_t row_count = size   / row_stride;
-            GGML_ASSERT(row_start + row_count <= tensor->ne[1]);
-
-            const int64_t blck_size = ggml_blck_size(tensor->type);
-            for (size_t s = 0; s < split_state.n_segments; s++) {
-                for (size_t r = 0; r < split_state.nr[s]; r++) {
-                    for (size_t j = 0; j < n_bufs; j++) {
-                        const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                        GGML_ASSERT(split_state.ne[s*n_bufs + j] % blck_size == 0);
-                        const size_t nbytes = split_state.ne[s*n_bufs + j]/blck_size * tensor->nb[0];
-                        ggml_backend_tensor_get_2d(simple_tensor, (char *) data + offset_data,
-                            simple_offsets[j] + row_start * simple_tensor->nb[1], nbytes,
-                            row_count, simple_tensor->nb[1], tensor->nb[1]);
-                        offset_data       += nbytes;
-                        simple_offsets[j] += nbytes;
-                    }
-                }
-            }
-            GGML_ASSERT(offset_data*row_count == size);
-            return;
-        }
-        GGML_ASSERT(split_state.axis == GGML_BACKEND_SPLIT_AXIS_1);
-
-        const size_t row_stride = tensor->nb[2];
-        GGML_ASSERT(offset % row_stride == 0);
-        GGML_ASSERT(size   % row_stride == 0);
-        const int64_t row_start = offset / row_stride;
-        const int64_t row_count = size   / row_stride;
-        GGML_ASSERT(row_start + row_count <= tensor->ne[2]);
-
-        for (size_t s = 0; s < split_state.n_segments; s++) {
-            for (size_t r = 0; r < split_state.nr[s]; r++) {
-                for (size_t j = 0; j < n_bufs; j++) {
-                    const ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
-                    const size_t nbytes = split_state.ne[s*n_bufs + j] * tensor->nb[1];
-                    ggml_backend_tensor_get_2d(simple_tensor, (char *) data + offset_data,
-                        simple_offsets[j] + row_start * simple_tensor->nb[2], nbytes,
-                        row_count, simple_tensor->nb[2], tensor->nb[2]);
-                    offset_data       += nbytes;
-                    simple_offsets[j] += nbytes;
-                }
-            }
-        }
-        GGML_ASSERT(offset_data*row_count == size);
+        ggml_backend_meta_segmented_copy<false>(const_cast<ggml_tensor *>(tensor), (char *) data, split_state, n_bufs, offset, size);
         return;
     }
 
