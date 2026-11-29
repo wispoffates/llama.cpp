@@ -31,6 +31,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
 // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+// p100-series: the hc_post fold's allocation dependencies only (also reached from the meta backend via ggml_backend_graph_alloc_deps)
+void ggml_cuda_hc_fold_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
 
 // [TAG_CONVERT_SCRATCH] reserve the converted copy of producer outputs read by quantized matmuls (called from graph_optimize)
 void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
@@ -40,3 +42,7 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
 
 // move MUL_MATs on one src1 together for MMVQ groups, return whether groups exist (called from graph_optimize)
 bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph);
+
+// p100-series: ggml-cuda.cu functions the series' fusions call (they were static there before #33087 moved the fusion code out)
+bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst);
+bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst);  // true = weight scale applied in-kernel
