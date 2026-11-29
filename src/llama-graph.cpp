@@ -2622,8 +2622,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         GGML_ASSERT(gate_up_exps == nullptr && up_exps_b == nullptr && gate_exps_b == nullptr &&
                     down_exps_b == nullptr && gate_up_exps_b == nullptr &&
                     // #32669: ".scale" tensors now come from the model (build_lora_mm_id applies them); the pooled path has none
-                    model.get_w_scale(up_exps) == nullptr && model.get_w_scale(gate_exps) == nullptr &&
-                    model.get_w_scale(down_exps) == nullptr);
+                    get_weight_scale(up_exps) == nullptr && get_weight_scale(gate_exps) == nullptr &&
+                    get_weight_scale(down_exps) == nullptr);
         // LLAMA_MOE_LRU_TAIL_SKIP=R (Strata's route-tail skip, 1-based rank): a missing expert that every token of the batch ranks R or
         // lower is neither filled nor computed and its routing weight is dropped (no renormalisation). 0 / unset = off.
         static const int tail_rank = [] { const char * e = getenv("LLAMA_MOE_LRU_TAIL_SKIP"); return e ? atoi(e) : 0; }();
