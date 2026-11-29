@@ -18,6 +18,14 @@
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
+// p100-series fusions
+#include "convert.cuh"
+#include "mmvq-f16.cuh"
+#include "mmvq-h1.cuh"
+#include "pass-timer.cuh"
+#include "tile-mm.cuh"
+
+#include <atomic>
 
 #include <cstring>
 #include <initializer_list>
