@@ -97,6 +97,20 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
     VRAM +90..100 MiB. MTP acceptance 0.57 -> 0.55 because 2048-token chunks round differently.
   - Prompt reads still wait on disk when n-gram rows of the lazily read table are not in the page cache (production had this before
     too); capping a prompt's first chunk at 512 tokens was tried and dropped (no net gain, R46).
+- Since v5.46 (upstream `af5c58347`): drafting qwen35-family servers (all Swift entries and Flash-Next MTP) keep their recurrent
+  state with upstream's GDN replay (#31669, no opt-out) instead of per-draft snapshots; recurrent-state memory drops about 70 %.
+  - **Fusions re-matched on the replay graph:** the GDN decode fusions take the replay's pending gathers, and the replay conv window
+    (gathers + concat + transpose + conv + silu) runs as one kernel. `GGML_CUDA_GDN_FUSE=0` switches them off; outputs are the same
+    either way. `GGML_CUDA_GDN_FUSE_MASK` and `GGML_CUDA_GDN_DEBUG` are bisect / diagnostic knobs.
+  - **Rounding:** the GDN kernel's in-kernel q/k norm is now bit-exact with the separate norm, so fused == unfused. v5.45's fused
+    path rounded differently, so qwen36 / ornith / Swift decode outputs change: KL divergence vs F32 equal or better (qwen36 decode
+    0.00154 -> 0.00129, ornith 0.0131 -> 0.0100), prefill identical; Flash-Next MTP acceptance 0.55 -> 0.59.
+  - **Segmented state copies batched:** under `-sm tensor`, reading or writing a split tensor stored in segments (state saves /
+    restores, the fused qkv weights at load) is one 2D copy per segment and device instead of one per repeat -- about 12x fewer
+    host copies per Swift state save, same bytes (save files byte-identical). Opt-out: `GGML_META_SEG_2D=0`.
+  - **Gates G46 / G46B:** gemma4, nemotron and glimmer bit-identical to v5.45; every fused path equal to unfused; the batched copies
+    equal to the old loop bit for bit. Swift serving decode -2..-5 % vs v5.45 from the replay's extra work (no opt-out upstream);
+    the copy batching wins back the multi-turn prompt time (follow-up prompt median 709 -> 677 ms; v5.45 670).
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
