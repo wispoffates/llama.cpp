@@ -1116,7 +1116,7 @@ static __global__ void flash_attn_tile(
     // p100-series: skip KV tiles that are fully masked for this block's queries (exact, see flash_attn_tile_masked_out).
     // Only for long KV views: the check costs a dependent load + barrier per tile, which short views (decode at small depth,
     // one or two tiles per block) cannot win back (llama-bench tg128 -1.2 % unconditional).
-    const bool skip_masked = !sparse && maskh && ne11 >= 2048;
+    const bool skip_masked = !sparse && !indexed_bias && !use_kv_rows && maskh && ne11 >= 2048; // the -inf test reads the plain mask
     auto masked_out = [&](const int k_VKQ_0) {
         return skip_masked && flash_attn_tile_masked_out<warp_size, nwarps*warp_size, ncols1, nbatch_fa>(
             maskh, stride_mask, col_Q_0, ne01, k_VKQ_0, k_VKQ_max);
@@ -1126,7 +1126,7 @@ static __global__ void flash_attn_tile(
         int k_VKQ_0 = blockIdx.y*nbatch_fa;
         while (k_VKQ_0 < k_VKQ_max - nbatch_fa) {
             constexpr bool oob_check = false;
-            if (indexed_bias || use_kv_rows || !masked_out(k_VKQ_0)) {
+            if (!masked_out(k_VKQ_0)) {
                 flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, indexed_bias, sparse>
                     (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
                     stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, VKQ_f, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows, sidx);
