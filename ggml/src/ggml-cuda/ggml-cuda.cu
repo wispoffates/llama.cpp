@@ -3403,7 +3403,7 @@ static void ggml_cuda_lru_ovl_guard(ggml_backend_cuda_context & ctx, const ggml_
     }
 }
 
-static void ggml_cuda_lru_fill_n(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n) {
+void ggml_cuda_lru_fill_n(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n) {
     const ggml_tensor * fill_list = nodes[0]->src[0];
     const int n_slot = (int) ((fill_list->ne[0] - 1) / 3);
     const int n_ids  = ggml_get_op_params_i32(nodes[0], 2);   // at most this many fills (0: unknown -> n_slot)
@@ -3675,7 +3675,7 @@ static void ggml_cuda_lru_drain(ggml_backend_cuda_context & ctx) {
 }
 
 
-static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
