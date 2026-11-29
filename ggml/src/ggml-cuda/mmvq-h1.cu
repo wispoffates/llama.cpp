@@ -1084,11 +1084,16 @@ static bool mmvq_h1_rms_norm_mul_try_impl(ggml_backend_cuda_context & ctx, const
 
 // out[:, e, t] = res[:, e, t] * scale[ids[e, t]]: the per-expert weight scale of a MUL_MAT_ID (llama-graph's reshape -> repeat ->
 // get_rows -> mul, 3 launches) in one, read straight from the scale tensor. Same single multiply, so bit-identical.
-static __global__ void mmid_slot_scale(const float * __restrict__ res, const float * __restrict__ scale, const int32_t * __restrict__ ids,
-                                       float * __restrict__ out, const int M, const int64_t res_s1, const int64_t res_s2,
+// (res may be out: in place for the scaled MUL_MAT_ID epilogue, so res / out are not __restrict__)
+static __global__ void mmid_slot_scale(const float * res, const float * __restrict__ scale, const int32_t * __restrict__ ids,
+                                       float * out, const int M, const int64_t res_s1, const int64_t res_s2,
                                        const int64_t out_s1, const int64_t out_s2, const int64_t ids_s1) {
     const int e = blockIdx.x, t = blockIdx.y;
-    const float s = scale[ids[t*ids_s1 + e]];
+    const int32_t id = ids[t*ids_s1 + e];
+    if (id < 0) { // skipped expert slot (#26631): left as computed, as upstream's mul_mat_scale_id does
+        return;
+    }
+    const float s = scale[id];
     const float * r = res + t*res_s2 + e*res_s1;
     float       * o = out + t*out_s2 + e*out_s1;
     for (int i = threadIdx.x; i < M; i += blockDim.x) {

@@ -4455,6 +4455,13 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
     const bool per_channel_expert = is_id && scale->ne[0] == ne0 && scale->ne[1] == dst->src[0]->ne[2];
     const bool per_expert = is_id && (ggml_nelements(scale) == dst->src[0]->ne[2] || per_channel_expert);
 
+    // p100-series: a per-expert scalar scale goes through the row kernel (one block per expert slot and token: no 64-bit
+    // index divisions per element; same single multiply -> bit-identical). gemma4 prefill: 390 -> ~110 ms in the Q47B census.
+    if (per_expert && !per_channel_expert && ne3 == 1 && scale->nb[0] == sizeof(float) &&
+        dst->src[2]->nb[0] == sizeof(int32_t) && ne1 <= 65535 && ne2 <= 65535) {
+        ggml_cuda_mmid_slot_scale(ctx, dst, scale, dst->src[2], dst);
+        return;
+    }
     if (is_id) {
         const ggml_tensor * ids = dst->src[2];
         const int64_t total  = ne0*ne1*ne2;
