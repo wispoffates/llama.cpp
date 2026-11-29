@@ -2196,6 +2196,7 @@ void ggml_cuda_mul_mat_vec_q(
     // of all quantize_q8_1 launches. The key covers everything the quantization depends on, and
     // the cache is invalidated at the start of each graph evaluation.
     const int dev = ggml_cuda_get_device();
+    const void * src1_d = src1->data;   // F32 or BF16 (#32533); the quantizer takes the type
 
     const bool q8_1_hit = ctx.mmvq_q8_1_src1[dev] == src1 &&
                           ctx.mmvq_q8_1_data[dev] == src1_d &&
