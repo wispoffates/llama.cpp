@@ -505,6 +505,18 @@ static __device__ __forceinline__ void flash_attn_tile_load_tile(
     ggml_cuda_unroll<5>{}(load);
 }
 
+#ifdef GGML_USE_HIP
+// The sparse launch pins ncols1 == 1, so the ncols2 parameter is the total number of Q columns per block.
+static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
+        const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
+    return DKQ > 64 && ncols2 > 1 && !use_logit_softcap &&
+           ggml_cuda_fattn_tile_get_config_amd(DKQ, DV, ncols2) != 0 &&
+           ggml_cuda_fattn_tile_get_config_amd_rdna(DKQ, DV, ncols2) != 0;
+}
+
+bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
+#endif // GGML_USE_HIP
+
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool sparse, typename T_vec_dot, typename T_K>
@@ -1116,7 +1128,7 @@ static __global__ void flash_attn_tile(
     // p100-series: skip KV tiles that are fully masked for this block's queries (exact, see flash_attn_tile_masked_out).
     // Only for long KV views: the check costs a dependent load + barrier per tile, which short views (decode at small depth,
     // one or two tiles per block) cannot win back (llama-bench tg128 -1.2 % unconditional).
-    const bool skip_masked = !sparse && maskh && ne11 >= 2048;
+    const bool skip_masked = !sparse && !bias_indexed && !use_kv_rows && maskh && ne11 >= 2048; // the -inf test reads the plain mask
     auto masked_out = [&](const int k_VKQ_0) {
         return skip_masked && flash_attn_tile_masked_out<warp_size, nwarps*warp_size, ncols1, nbatch_fa>(
             maskh, stride_mask, col_Q_0, ne01, k_VKQ_0, k_VKQ_max);
@@ -1126,7 +1138,7 @@ static __global__ void flash_attn_tile(
         int k_VKQ_0 = blockIdx.y*nbatch_fa;
         while (k_VKQ_0 < k_VKQ_max - nbatch_fa) {
             constexpr bool oob_check = false;
-            if (bias_indexed || use_kv_rows || !masked_out(k_VKQ_0)) {
+            if (!masked_out(k_VKQ_0)) {
                 flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, sparse>
                     (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
                     stride_K2, stride_V2, stride_mask, KQ_max, KQ_sum, VKQ, VKQ_f, k_VKQ_0, k_VKQ_max, col_Q_0, head_bias, rows, sidx);
@@ -1379,6 +1391,18 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     const int warp_size = 32;
 
 #ifdef GGML_USE_HIP
+    // upstream #30370 (GCN sparse FA) launches the series' sparse tile kernel (same template position, same index lists)
+    if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(DKQ, DV, ncols2, use_logit_softcap)) {
+        if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
+            const int nwarps = ggml_cuda_fattn_tile_get_nthreads(DKQ, DV, ncols2, cc) / warp_size;
+            const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, ncols2, cc);
+            fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, 1, ncols2, use_logit_softcap, false, type_K, type_V, false, true>;
+            launch_fattn<DV, 1, ncols2, T_K, T_V>
+                (ctx, dst, fattn_kernel, nwarps, 0, nbatch_fa, true, true, false, true, warp_size);
+            return;
+        }
+    }
+
     // Limit indexed bias tile widths to avoid spilling registers on AMD.
     // TODO: select the tile width in one function.
     constexpr int max_cols = !bias_indexed ? 64 : DKQ == 64 ? 32 : use_kv_rows ? 16 : 8;
