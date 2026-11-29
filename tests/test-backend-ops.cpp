@@ -6600,6 +6600,22 @@ struct test_gated_delta_net_cache_fusion : public test_case {
 // outputs read through strided views, the conv slot copies as cont + cpy with slot 0 first (qwen35: slot K-1 first), sigmoid gate;
 // sr = 1: delta_net_base's store since #30878: one set_rows of min(n_t + 1, K) overlapping windows through rs_s_slot_rev;
 // sr = 2: build_conv_state_store since #31660 (every rollback arch): min(n_t, K) windows, slot order built in the graph
+// p100-series: llm_graph_context::build_rs since #30139 (from_cache: no rollback snapshots) -- the readers get a view of the cache rows
+// at head, behind a gather with no rows and a move cpy with no rows (states in place). Returns that view ([ne0, n_seqs]).
+static ggml_tensor * test_rs_in_place(ggml_context * ctx, ggml_cgraph * gf, bool expand, ggml_tensor * cache, ggml_tensor * ids,
+        int64_t n_seqs, int head) {
+    ggml_tensor * st   = ggml_reshape_2d(ctx, cache, cache->ne[0], cache->ne[1]);
+    ggml_tensor * all  = ggml_get_rows(ctx, st, ggml_view_1d(ctx, ids, 0, 0));
+    ggml_tensor * move = ggml_cpy(ctx, ggml_view_2d(ctx, all, st->ne[0], 0, all->nb[1], 0),
+            ggml_view_2d(ctx, st, st->ne[0], 0, st->nb[1], head*st->nb[1]));
+    ggml_tensor * outv = ggml_view_2d(ctx, st, st->ne[0], n_seqs, st->nb[1], head*st->nb[1]);
+    if (expand) {
+        ggml_build_forward_expand(gf, move);
+        ggml_build_forward_expand(gf, outv);
+    }
+    return outv;
+}
+
 struct test_gdn_decode_fusion : public test_case {
     const int64_t H_k;
     const int64_t H_v;
@@ -6611,6 +6627,7 @@ struct test_gdn_decode_fusion : public test_case {
     const int     K;
     const bool    q4;
     const int     sr;
+    const bool    ip;   // #30139 in-place reads (conv + ssm state from cache views at head; row must equal head)
 
     std::vector<ggml_tensor *> conv_cpys;
     ggml_tensor * state_cpy = nullptr;
@@ -6632,12 +6649,12 @@ struct test_gdn_decode_fusion : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR10(H_k, H_v, S, n_t, n_seqs, row, head, K, q4, sr);
+        return VARS_TO_STR11(H_k, H_v, S, n_t, n_seqs, row, head, K, q4, sr, ip);
     }
 
     test_gdn_decode_fusion(int64_t H_k = 4, int64_t H_v = 12, int64_t S = 128, int64_t n_t = 1, int64_t n_seqs = 1,
-            int row = 1, int head = 1, int K = 1, bool q4 = false, int sr = 0)
-        : H_k(H_k), H_v(H_v), S(S), n_t(n_t), n_seqs(n_seqs), row(row), head(head), K(K), q4(q4), sr(sr) {}
+            int row = 1, int head = 1, int K = 1, bool q4 = false, int sr = 0, bool ip = false)
+        : H_k(H_k), H_v(H_v), S(S), n_t(n_t), n_seqs(n_seqs), row(row), head(head), K(K), q4(q4), sr(sr), ip(ip) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t nr = 2*H_k*S + H_v*S; // conv channels
@@ -6683,7 +6700,9 @@ struct test_gdn_decode_fusion : public test_case {
         ggml_set_name(norm_w, "norm_w");
 
         // conv state: gather, append the new tokens, store d_conv - 1 columns per rollback slot, conv + silu
-        ggml_tensor * conv_states = ggml_reshape_3d(ctx, ggml_get_rows(ctx, conv_cache, ids), d_conv - 1, nr, n_seqs);
+        ggml_tensor * conv_rows   = ip ? test_rs_in_place(ctx, gf, mode == MODE_TEST, conv_cache, ids, n_seqs, head)
+                                       : ggml_get_rows(ctx, conv_cache, ids);
+        ggml_tensor * conv_states = ggml_reshape_3d(ctx, conv_rows, d_conv - 1, nr, n_seqs);
         ggml_tensor * conv_input  = ggml_concat(ctx, conv_states, ggml_transpose(ctx, x), 0);
         if (sr) {
             const int64_t Kw = std::min<int64_t>(sr == 2 ? n_t : n_t + 1, K);
@@ -6750,7 +6769,9 @@ struct test_gdn_decode_fusion : public test_case {
         // state read right before the delta net, new state (min(n_t, K) snapshots) stored back
         const int64_t D         = S*S*H_v;
         const int64_t n_written = std::min<int64_t>(n_t, K);
-        ggml_tensor * s   = ggml_reshape_4d(ctx, ggml_get_rows(ctx, ssm_cache, ids), S, S, H_v, n_seqs);
+        ggml_tensor * s_rows = ip ? test_rs_in_place(ctx, gf, mode == MODE_TEST, ssm_cache, ids, n_seqs, head)
+                                  : ggml_get_rows(ctx, ssm_cache, ids);
+        ggml_tensor * s   = ggml_reshape_4d(ctx, s_rows, S, S, H_v, n_seqs);
         ggml_tensor * gdn = ggml_gated_delta_net(ctx, q, k, v, g, beta, s, K);
         ggml_tensor * o   = ggml_view_4d(ctx, gdn, S, H_v, n_t, n_seqs, ggml_row_size(gdn->type, S),
                 ggml_row_size(gdn->type, S*H_v), ggml_row_size(gdn->type, S*H_v*n_t), 0);
@@ -6808,6 +6829,7 @@ struct test_gdn_replay_fusion : public test_case {
     const int     row;
     const int     head;
     const bool    rs_like;   // every gather as llm_graph_context::build_rs emits it (fill, views, empty extra-state cpy)
+    const bool    ip;        // #30139: the state from a cache view at head (the pending inputs stay gathered); row must equal head
 
     ggml_tensor * state_cpy = nullptr;
     std::vector<ggml_tensor *> stores;
@@ -6829,12 +6851,12 @@ struct test_gdn_replay_fusion : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR8(H_k, H_v, n_t, n_pend, n_rep, row, head, rs_like);
+        return VARS_TO_STR9(H_k, H_v, n_t, n_pend, n_rep, row, head, rs_like, ip);
     }
 
     test_gdn_replay_fusion(int64_t H_k = 4, int64_t H_v = 12, int64_t n_t = 1, int64_t n_pend = 4, int n_rep = 0, int row = 1,
-            int head = 1, bool rs_like = false)
-        : H_k(H_k), H_v(H_v), n_t(n_t), n_pend(n_pend), n_rep(n_rep), row(row), head(head), rs_like(rs_like) {}
+            int head = 1, bool rs_like = false, bool ip = false)
+        : H_k(H_k), H_v(H_v), n_t(n_t), n_pend(n_pend), n_rep(n_rep), row(row), head(head), rs_like(rs_like), ip(ip) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const float eps = 1e-6f;
@@ -6889,7 +6911,8 @@ struct test_gdn_replay_fusion : public test_case {
             }
             return outv;
         };
-        ggml_tensor * s   = ggml_reshape_4d(ctx, gather(ssm), S, S, H_v, n_seqs);
+        ggml_tensor * s   = ggml_reshape_4d(ctx, ip ? test_rs_in_place(ctx, gf, mode == MODE_TEST, ssm, ids, n_seqs, head) : gather(ssm),
+                S, S, H_v, n_seqs);
         ggml_tensor * ck  = ggml_reshape_4d(ctx, spk,  S, H_k, n_pend,   n_cells);
         ggml_tensor * cv  = ggml_reshape_4d(ctx, spv,  S, H_v, n_pend,   n_cells);
         ggml_tensor * cgb = ggml_reshape_4d(ctx, spgb, 1, H_v, 2*n_pend, n_cells);
@@ -6976,6 +6999,7 @@ struct test_conv_replay_fusion : public test_case {
     const int     head;
     const bool    cont_first;
     const bool    x_strided;
+    const bool    ip;        // #30139: the history from a cache view at head; row must equal head
 
     ggml_tensor * cpy = nullptr;
     ggml_tensor * out = nullptr;
@@ -6992,12 +7016,12 @@ struct test_conv_replay_fusion : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { out, cpy }; }
 
     std::string vars() override {
-        return VARS_TO_STR8(nr, n_t, n_pend, kept, row, head, cont_first, x_strided);
+        return VARS_TO_STR9(nr, n_t, n_pend, kept, row, head, cont_first, x_strided, ip);
     }
 
     test_conv_replay_fusion(int64_t nr = 256, int64_t n_t = 1, int64_t n_pend = 4, int kept = 0, int row = 1, int head = 1,
-            bool cont_first = false, bool x_strided = false)
-        : nr(nr), n_t(n_t), n_pend(n_pend), kept(kept), row(row), head(head), cont_first(cont_first), x_strided(x_strided) {}
+            bool cont_first = false, bool x_strided = false, bool ip = false)
+        : nr(nr), n_t(n_t), n_pend(n_pend), kept(kept), row(row), head(head), cont_first(cont_first), x_strided(x_strided), ip(ip) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_hist = n_conv + n_pend;
@@ -7019,7 +7043,8 @@ struct test_conv_replay_fusion : public test_case {
             ggml_set_name(x, "x");
         }
 
-        ggml_tensor * hist = ggml_reshape_3d(ctx, ggml_get_rows(ctx, cache, ids), nr, n_hist, 1);
+        ggml_tensor * hist = ggml_reshape_3d(ctx, ip ? test_rs_in_place(ctx, gf, mode == MODE_TEST, cache, ids, 1, head)
+                                                     : ggml_get_rows(ctx, cache, ids), nr, n_hist, 1);
         ggml_tensor * cols = ggml_concat(ctx, ggml_get_rows(ctx, hist, wc), x, 1);
         ggml_tensor * conv_input = ggml_cont(ctx, ggml_transpose(ctx, cols));
         if (cont_first && mode == MODE_TEST) {
@@ -16969,6 +16994,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_gdn_decode_fusion(16, 48, 128, 4, 1, 2, 1, 4, false, 2));
     test_cases.emplace_back(new test_gdn_decode_fusion(4, 12, 128, 2, /*n_seqs=*/2, 1, 0, 4, false, 2));
+    // #30139: states read in place from the cache (row == head), plain decode / verify batches, qwen4exp layout, slot stores
+    for (int64_t n_t : { 1, 2, 4, 8 }) {
+        test_cases.emplace_back(new test_gdn_decode_fusion(4, 12, 128, n_t, 1, /*row=*/1, /*head=*/1, 1, false, 0, /*ip=*/true));
+        test_cases.emplace_back(new test_gdn_decode_fusion(8, 24, 128, n_t, 1, /*row=*/2, /*head=*/2, 1, /*q4=*/true, 0, true));
+        test_cases.emplace_back(new test_gdn_decode_fusion(4, 12, 128, n_t, 1, /*row=*/0, /*head=*/0, 4, false, 2, true));
+    }
+    test_cases.emplace_back(new test_gdn_decode_fusion(16, 48, 128, 1, 1, 1, 1, 1, false, 0, true));
+    test_cases.emplace_back(new test_gdn_decode_fusion(4, 12, 128, 1, /*n_seqs=*/2, 0, 0, 1, false, 0, true));
     // rs_replay (#31669, speculative serving): n_pend = n_rs_seq + 1 (Swift MTP 4), replay 0..n_pend pending tokens, decode (1),
     // verify batches (2..4 = keep) and a longer batch (no keep); qwen4exp's per-GPU layout (8 / 24 heads), rows read != written
     for (int n_t : { 1, 2, 4, 6 }) {
@@ -16978,6 +17011,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_gdn_replay_fusion(8, 24, n_t, 4, 2, /*row=*/2, /*head=*/0));
     }
     test_cases.emplace_back(new test_gdn_replay_fusion(16, 48, 3, 4, 3, 0, 2));
+    // #30139: the state read in place from the cache (row == head), with and without build_rs's nodes around the pending gathers
+    for (int n_t : { 1, 2, 4, 6 }) {
+        test_cases.emplace_back(new test_gdn_replay_fusion(4, 12, n_t, 4, 1, /*row=*/1, /*head=*/1, false, /*ip=*/true));
+        test_cases.emplace_back(new test_gdn_replay_fusion(8, 24, n_t, 4, 3, /*row=*/2, /*head=*/2, /*rs_like=*/true, true));
+        test_cases.emplace_back(new test_gdn_replay_fusion(8, 24, n_t, 64, 40, /*row=*/0, /*head=*/0, true, true));
+    }
     // the same layer with build_rs's view / empty nodes around every gather (the real graph: the matchers must look past them)
     for (int n_t : { 1, 2, 4 }) {
         test_cases.emplace_back(new test_gdn_replay_fusion(4, 12, n_t, 4, 1, /*row=*/1, /*head=*/1, /*rs_like=*/true));
@@ -16993,6 +17032,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_conv_replay_fusion(256, n_t, 4, 3, /*row=*/0, /*head=*/0, false, /*x_strided=*/true));
     }
     test_cases.emplace_back(new test_conv_replay_fusion(10240, 4, 4, 2, 1, 1));
+    // #30139: the history read in place from the cache (row == head)
+    for (int64_t n_t : { 1, 2, 4, 8 }) {
+        for (int kept : { 0, 2, 4 }) {
+            test_cases.emplace_back(new test_conv_replay_fusion(256, n_t, 4, kept, /*row=*/1, /*head=*/1, false, false, /*ip=*/true));
+        }
+        test_cases.emplace_back(new test_conv_replay_fusion(384, n_t, 4, 1, 2, 2, /*cont_first=*/true, false, true));
+        test_cases.emplace_back(new test_conv_replay_fusion(256, n_t, 4, 3, 0, 0, false, /*x_strided=*/true, true));
+        test_cases.emplace_back(new test_conv_replay_fusion(5120, n_t, 64, 33, 1, 1, false, false, true));
+    }
     // Swift's ngram-mod entry: n_rs_seq 63 -> n_pend 64, long replays and long kept windows (per-GPU heads 8 / 24, channels 5120)
     for (int64_t n_t : { 1, 2, 4, 8, 16 }) {
         for (int n_rep : { 0, 5, 33, 63, 64 }) {
