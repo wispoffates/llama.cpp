@@ -892,7 +892,8 @@ void launch_mul_mat_vec_f_cuda(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
-    if constexpr (ncols_dst <= 8 && !is_multi_token_id && std::is_same_v<type_acc, float>) {
+    // p100-series short-K / long-K / split-K kernels read F32 activations (#32533 BF16 src1 takes the generic kernel)
+    if constexpr (ncols_dst <= 8 && !is_multi_token_id && std::is_same_v<type_acc, float> && std::is_same_v<T_y, float>) {
         const bool nc_ok = ncols_dst == 1 || (ggml_cuda_mmvf_shortk_nc_enabled() && stride_col_y % 2 == 0);
         if (ids == nullptr && !has_fusion && warp_size == 32 && ncols <= 1024 && nrows >= 1024 && nc_ok && ggml_cuda_mmvf_shortk_enabled()) {
             // GGML_CUDA_MMVF_SHORTK2=0: the warp-per-row kernel below for every short-K shape
