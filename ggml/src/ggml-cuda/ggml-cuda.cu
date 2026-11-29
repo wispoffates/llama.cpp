@@ -3692,7 +3692,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
                 ggml_cuda_mul_mat_vec_q(ctx, src0, &src1_c, nullptr, &dst_c);
                 c0 += n;
             }
-            return;
+            return false;
         }
     }
     // Pascal has no MMQ: quantized batches of 9..127 columns (verify batches, short prompts, follow-up chat turns) take the fused tile kernel (tile-mm.cu)
