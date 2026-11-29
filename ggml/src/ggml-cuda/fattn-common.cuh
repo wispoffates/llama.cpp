@@ -439,7 +439,7 @@ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_che
 struct flash_attn_load_tile_dequant {
     static __device__ __forceinline__ void load(
             const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
-            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices, const int j_0 = 0) {
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices, const int j_0 = 0, const int n_mask_rows) {
         constexpr int cpy_nb = 16;
         constexpr int cpy_ne = cpy_nb / 4;
         constexpr int cpy_nv = std::is_same_v<T_dst, half2> ? 2*cpy_ne : cpy_ne; // values per copy
@@ -465,8 +465,13 @@ struct flash_attn_load_tile_dequant {
                 return;
             }
 
+        // p100-series: the last tile may have fewer than ncols1 mask rows (n_tokens % ncols1 != 0) -> rows past the mask count as
+        // masked, so the scan stays on for every prompt length (#33063 switched it off for partial last tiles instead)
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
+            if (jt*ncols1 + j >= n_mask_rows) {
+                break;
+            }
                 const int i = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
 
                 if (i0 + nwarps*stride_i > I && i >= I) {
@@ -973,7 +978,8 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    // p100-series: the scan kernel bounds its rows by mask->ne[1], so a partial last tile keeps the scan (upstream: mask->ne[1]/ncols1 >= ntiles_x)
+    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -988,7 +994,7 @@ void launch_fattn(
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         launch_fattn_mask_to_KV_max<ncols1>(launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
+            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33, (int) mask->ne[1]);
         CUDA_CHECK(cudaGetLastError());
     }
 
