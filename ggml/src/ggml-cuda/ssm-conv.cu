@@ -81,7 +81,7 @@ static __global__ void ssm_conv_state_f32(const float * x, const float * w_ptr, 
     float wr[d_conv] = { 0.0f };
 
     ggml_cuda_pdl_sync();
-    const float * s_row = state_src + ids[0] * state_stride + ch * (d_conv - 1);
+    const float * s_row = state_src + (ids ? ids[0] * state_stride : 0) + ch * (d_conv - 1); // ids nullptr: row 0 (in place, #30139)
 #pragma unroll
     for (size_t j = 0; j < d_conv; j++) {
         wr[j] = w[ch * stride_w + j];
@@ -150,7 +150,7 @@ static __global__ void ssm_conv_replay_f32(const float * x, const float * w_ptr,
     }
 
     ggml_cuda_pdl_sync();
-    const float * h = hist_src + ids[0] * row_stride + ch;
+    const float * h = hist_src + (ids ? ids[0] * row_stride : 0) + ch; // ids nullptr: row 0 (in place, #30139)
     // window column c sits in xr[c % d_conv]; columns 0 .. d_conv - 2 are the history window
 #pragma unroll
     for (size_t j = 0; j < d_conv - 1; j++) {
@@ -341,7 +341,7 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_ten
     const int64_t n_t = x->ne[1];
 
     GGML_ASSERT(x->type == GGML_TYPE_F32 && conv_w->type == GGML_TYPE_F32 && states->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && (ids == nullptr || ids->type == GGML_TYPE_I32));
     GGML_ASSERT(x->nb[0] == sizeof(float) && conv_w->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
     GGML_ASSERT(conv_w->ne[1] == nr && dst->ne[0] == nr && dst->ne[1] == n_t);
     GGML_ASSERT(x->ne[2] == 1 && dst->ne[2] == 1 && n_t <= 32 && nc == 4 && K >= 1);
@@ -352,7 +352,7 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_ten
     const float * x_d  = (const float *) x->data;
     const float * w_d  = (const float *) conv_w->data;
     const float * s_d  = (const float *) states->data;
-    const int32_t * id = (const int32_t *) ids->data;
+    const int32_t * id = ids ? (const int32_t *) ids->data : nullptr;
     float * dst_d      = (float *) dst->data;
     const int64_t s_stride = states->nb[1] / sizeof(float);
 
@@ -370,7 +370,7 @@ void ggml_cuda_op_ssm_conv_replay(ggml_backend_cuda_context & ctx, const ggml_te
     const int64_t n_t = x->ne[1];
 
     GGML_ASSERT(x->type == GGML_TYPE_F32 && conv_w->type == GGML_TYPE_F32 && states->type == GGML_TYPE_F32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && win_cols->type == GGML_TYPE_I32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && (ids == nullptr || ids->type == GGML_TYPE_I32) && win_cols->type == GGML_TYPE_I32);
     GGML_ASSERT(x->nb[0] == sizeof(float) && conv_w->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
     GGML_ASSERT(conv_w->ne[1] == nr && dst->ne[0] == nr && dst->ne[1] == n_t && ggml_nelements(win_cols) >= nc - 1);
     GGML_ASSERT(x->ne[2] == 1 && dst->ne[2] == 1 && n_t <= 32 && nc == 4 && n_dst >= 1 && n_dst <= nc - 1 + n_t);
@@ -385,7 +385,7 @@ void ggml_cuda_op_ssm_conv_replay(ggml_backend_cuda_context & ctx, const ggml_te
     const dim3 blocks(1, nr / threads, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
     ggml_cuda_kernel_launch(ssm_conv_replay_f32<threads, 4>, launch_params, (const float *) x->data, (const float *) conv_w->data,
-        s_d, (const int32_t *) ids->data, (int64_t) (states->nb[1] / sizeof(float)),
+        s_d, ids ? (const int32_t *) ids->data : nullptr, (int64_t) (states->nb[1] / sizeof(float)),
         (const int32_t *) win_cols->data, (int64_t) (hist_nb1 / sizeof(float)),
         hist_dst, (int64_t) (hist_dst_nb1 / sizeof(float)), n_dst,
         (float *) dst->data, (int) x->nb[1], (int) conv_w->nb[1], (int) dst->nb[1], n_t);
