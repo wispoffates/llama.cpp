@@ -401,7 +401,7 @@ extern "C" {
     // Meta backend
     //
 
-#define GGML_BACKEND_META_MAX_DEVICES 16
+#define GGML_BACKEND_META_MAX_DEVICES 8 // p100-series: 8 (was 16): a split state is 16*MAX*8 bytes and is copied per lookup; 8 covers the 8-card box
 
     enum ggml_backend_meta_split_axis {
         // tensor split by tensor dimensions:
