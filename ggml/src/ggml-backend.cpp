@@ -2474,6 +2474,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->hv_tensor_backend_ids   = (int *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
     sched->hv_tensor_copies        = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
     sched->hv_tensor_requires_copy = (bool *) malloc(sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
+    // p100-series: initialised once here; ggml_backend_sched_reset then restores only the entries the last graph used (every
+    // write goes through hash_id = ggml_hash_find_or_insert, which marks the entry in hash_set.used)
+    memset(sched->hv_tensor_backend_ids,  -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
+    memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+    memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
 
     const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
     const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
@@ -2556,10 +2561,39 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     // reset state for the next run
     if (!sched->is_reset) {
+        // p100-series (after sbendhiba/llama-cpp-pascal-patches 21): the tables are sized from the graph size (tens of
+        // thousands of entries) while one graph touches a few thousand -> restore only the entries marked used instead of
+        // memsetting all three tables per graph. Unused entries are (-1, NULL, false) since ggml_backend_sched_new.
+        // GGML_SCHED_RESET_FULL=1 restores the full memset.
+        static const bool full = [] { const char * e = getenv("GGML_SCHED_RESET_FULL"); return e && atoi(e) != 0; }();
+        if (full) {
+            memset(sched->hv_tensor_backend_ids,  -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
+            memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+            memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
+        } else {
+            const size_t n_words = ggml_bitset_size(sched->hash_set.size);
+            const size_t stride  = (size_t) sched->n_backends * sched->n_copies;
+            for (size_t w = 0; w < n_words; ++w) {
+                const ggml_bitset_t bits = sched->hash_set.used[w];
+                if (bits == 0) {
+                    continue;
+                }
+                const size_t base = w << BITSET_SHR;
+                for (size_t bit = 0; bit < sizeof(ggml_bitset_t)*8; ++bit) {
+                    if ((bits & (((ggml_bitset_t) 1) << bit)) == 0) {
+                        continue;
+                    }
+                    const size_t i = base + bit;
+                    if (i >= sched->hash_set.size) {
+                        break;
+                    }
+                    sched->hv_tensor_backend_ids[i]   = -1;
+                    memset(&sched->hv_tensor_copies[i*stride], 0, stride*sizeof(struct ggml_tensor *));
+                    sched->hv_tensor_requires_copy[i] = false;
+                }
+            }
+        }
         ggml_hash_set_reset(&sched->hash_set);
-        memset(sched->hv_tensor_backend_ids,  -1, sched->hash_set.size * sizeof(sched->hv_tensor_backend_ids[0]));
-        memset(sched->hv_tensor_copies,        0, sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
-        memset(sched->hv_tensor_requires_copy, 0, sched->hash_set.size * sizeof(sched->hv_tensor_requires_copy[0]));
         sched->is_reset = true;
     }
     sched->is_alloc = false;
