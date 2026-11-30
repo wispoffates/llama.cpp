@@ -2304,8 +2304,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             verify_h[seq_id].resize((size_t) h_rows * n_embd);
 
+            // p100-series (after AlexSkellington/llama.cpp-pascal 0126): one synchronize for the rows of this batch -- every
+            // synchronize waits on all schedulers and both GPUs, once per row was ~1000 stream syncs per 1024-token ubatch
             for (int32_t i = 0; i < h_rows; ++i) {
-                const float * h = llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i);
+                const float * h = i == 0 ? llama_get_embeddings_nextn_ith(ctx_tgt, h_offset + i)
+                                         : llama_get_embeddings_nextn_ith_nosync(ctx_tgt, h_offset + i);
                 std::memcpy(verify_h[seq_id].data() + (size_t) i * n_embd, h, row_bytes);
             }
 
