@@ -19,11 +19,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -424,7 +426,7 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(
 // Container to hold the tensor slices per simple ggml backend buffer.
 struct ggml_backend_meta_simple_tensor_container {
     std::vector<ggml_context_ptr> ctxs;
-    std::map<const ggml_tensor *, std::vector<ggml_tensor *>> simple_tensors;
+    std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> simple_tensors; // only find / operator[] (no iteration)
 
     ggml_backend_meta_simple_tensor_container(const ggml_init_params & params, const int n_simple) {
         ctxs.reserve(n_simple);
@@ -453,7 +455,14 @@ struct ggml_backend_meta_buffer_context {
     // The size of the split state cache is unbounded and can theoretically grow infinitely large.
     // However, it is also expensive to build and clearing it on every rebuild in ggml_backend_meta_graph_compute is too expensive.
     static constexpr size_t nbtc = GGML_TENSOR_SIZE - sizeof(ggml_tensor::padding);
-    std::map<std::pair<const ggml_tensor *, bool>, std::pair<ggml_backend_meta_split_state, char[nbtc]>> split_state_cache;
+    // p100-series: hashed (only find / try_emplace / clear, never iterated); a graph rebuild looks up ~10k split states
+    struct split_state_key_hash {
+        size_t operator()(const std::pair<const ggml_tensor *, bool> & k) const noexcept {
+            return std::hash<const void *>()(k.first) ^ (size_t) k.second; // tensors are aligned: bit 0 is free
+        }
+    };
+    std::unordered_map<std::pair<const ggml_tensor *, bool>, std::pair<ggml_backend_meta_split_state, char[nbtc]>, split_state_key_hash>
+        split_state_cache;
 
     int debug;
 
@@ -976,9 +985,26 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             return ret;
         }
 
-        std::vector<ggml_backend_meta_split_state> src_ss(GGML_MAX_SRC, {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1});
+        // p100-series: one source-state vector per recursion depth, reused (a state is ~2 KiB, GGML_MAX_SRC of them were
+        // value-initialised and heap-allocated per call). A deque: growing it for a deeper call keeps the shallower vectors in place.
+        static thread_local std::deque<std::vector<ggml_backend_meta_split_state>> src_ss_pool;
+        static thread_local size_t src_ss_depth = 0;
+        if (src_ss_pool.size() <= src_ss_depth) {
+            src_ss_pool.emplace_back(GGML_MAX_SRC, ggml_backend_meta_split_state{GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1});
+        }
+        std::vector<ggml_backend_meta_split_state> & src_ss = src_ss_pool[src_ss_depth];
+        struct depth_guard {
+            size_t & d;
+            explicit depth_guard(size_t & d) : d(d) { d++; }
+            ~depth_guard() { d--; }
+        } src_ss_guard(src_ss_depth);
         for (size_t i = 0; i < GGML_MAX_SRC; i++) {
             if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
+                // the state a fresh vector held: UNKNOWN, one segment, nr[0] = 1, ne of segment 0 zero
+                src_ss[i].axis       = GGML_BACKEND_SPLIT_AXIS_UNKNOWN;
+                src_ss[i].n_segments = 1;
+                src_ss[i].nr[0]      = 1;
+                std::fill(src_ss[i].ne, src_ss[i].ne + n_bufs, int64_t(0));
                 continue;
             }
             src_ss[i] = ggml_backend_meta_get_split_state(stc, tensor->src[i], /*assume_sync =*/ true);
@@ -1305,13 +1331,39 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     const std::pair key = std::make_pair(tensor, assume_sync);
     auto it = buf_ctx->split_state_cache.find(key);
     if (it != buf_ctx->split_state_cache.end() && memcmp(it->second.second, (const char *) tensor, sizeof(it->second.second)) != 0) {
-        buf_ctx->split_state_cache.clear();
-        it = buf_ctx->split_state_cache.end();
+        // p100-series (after AlexSkellington/llama.cpp-pascal 0007): a tensor whose header changed (the MTP draft input: 1 token
+        // drafting, n verifying; a new ubatch shape) wiped the WHOLE cache, so every split state was rebuilt about twice per
+        // decode step. Recompute just this entry: every other entry is a function of its own header bytes (checked on its own
+        // lookup) and its sources' states, so if this state comes out exactly the same, the rest stays valid. Otherwise -- or
+        // if the recursion dropped the entry -- clear everything as before. GGML_META_SS_REFRESH=0 restores the full wipe.
+        static const bool refresh = [] { const char * e = getenv("GGML_META_SS_REFRESH"); return !e || atoi(e) != 0; }();
+        bool same = false;
+        if (refresh) {
+            const ggml_backend_meta_split_state ss_old = it->second.first;
+            const ggml_backend_meta_split_state ss_new = calculate_split_state();
+            it   = buf_ctx->split_state_cache.find(key); // the recursion may insert (rehash) or clear
+            same = it != buf_ctx->split_state_cache.end() && ss_new.axis == ss_old.axis && ss_new.n_segments == ss_old.n_segments;
+            for (uint32_t sg = 0; same && sg < ss_new.n_segments; sg++) {
+                same = ss_new.nr[sg] == ss_old.nr[sg];
+                for (size_t j = 0; same && j < n_bufs; j++) {
+                    same = ss_new.ne[sg*n_bufs + j] == ss_old.ne[sg*n_bufs + j];
+                }
+            }
+        }
+        if (same) {
+            memcpy(it->second.second, (const char *) tensor, sizeof(it->second.second));
+        } else {
+            buf_ctx->split_state_cache.clear();
+            it = buf_ctx->split_state_cache.end();
+        }
     }
 
     if (it == buf_ctx->split_state_cache.end()) {
-        buf_ctx->split_state_cache[key].first = calculate_split_state();
-        memcpy(buf_ctx->split_state_cache[key].second, tensor, sizeof(buf_ctx->split_state_cache[key].second));
+        // computed before the entry is created: the recursion into the sources inserts into (and may clear) this cache
+        const ggml_backend_meta_split_state ss_calc = calculate_split_state();
+        auto & entry = buf_ctx->split_state_cache[key]; // a reference to a node stays valid across rehashes
+        entry.first = ss_calc;
+        memcpy(entry.second, tensor, sizeof(entry.second));
         if (buf_ctx->debug > 0) {
             std::string srcs_info;
             for (size_t i = 0; i < GGML_MAX_SRC; i++) {
