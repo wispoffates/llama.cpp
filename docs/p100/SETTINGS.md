@@ -111,6 +111,19 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Gates G46 / G46B:** gemma4, nemotron and glimmer bit-identical to v5.45; every fused path equal to unfused; the batched copies
     equal to the old loop bit for bit. Swift serving decode -2..-5 % vs v5.45 from the replay's extra work (no opt-out upstream);
     the copy batching wins back the multi-turn prompt time (follow-up prompt median 709 -> 677 ms; v5.45 670).
+- Since v5.47 (upstream `918fe468d`): recurrent states are read in place from the cache when they already sit at the cache head
+  (#30139, no opt-out); nemotron launches about 3 % fewer kernels.
+  - **Fusions follow the in-place reads:** the GDN decode / replay and conv fusions match the new graph (state read from the cache
+    view, no gather). `GGML_CUDA_GDN_FUSE=0` still switches them off; outputs are the same either way.
+  - **FA mask scan:** upstream's indexed-bias FA (#33063) disabled the KV range scan for partial last tiles; the series bounds the scan
+    by the mask's rows instead, so gemma4 prompt edits keep their prefill speed.
+  - **Per-expert weight scales** (#28898) run through the series' row kernel on Pascal (upstream's kernel is about 3.6x slower on
+    sm_60); bit-identical.
+  - **Rounding:** upstream's FA changes (#32901 / #33063 / #32626) move the last digits of 2-token batches and of 8K-context sets
+    (gemma4 2-token KLD vs F32 0.000371 -> 0.000418 on 1K, inside its error bars; 0.000256 -> 0.000245 at 8K). Every 1-, 4- and
+    8-token 1K set is identical to v5.46.
+  - **Gates Q47 / Q47B / Q47C / G47 + bisect P47:** Flash-Next MTP decode +5 %, gemma4 batched +1..4 %, qwen36 / ornith / Swift serving
+    +1..3 %; llama-bench decode at empty context qwen36 -1.8 % / ornith -1.1 % (host side; GPU time -2.25 %).
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
