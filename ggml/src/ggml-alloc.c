@@ -475,7 +475,21 @@ struct leaf_alloc {
 struct node_alloc {
     struct tensor_alloc dst;
     struct tensor_alloc src[GGML_MAX_SRC];
+    // p100-series (sacroferno's patch 01): the output flags the plan was made with. The planner never frees an output (nor a view of
+    // one), so a node that becomes an output after planning would keep a plan that hands its memory to a later node -- the counts and
+    // sizes that ggml_gallocr_needs_realloc checks do not see that. Input flags are not compared: a token batch and an image-embedding
+    // batch swap a computed first node for an input with the same consumers and lifetime, and re-planning there only costs time (G48).
+    uint8_t dst_flags;
+    uint8_t src_flags[GGML_MAX_SRC];
 };
+
+static uint8_t ggml_gallocr_plan_flags(const struct ggml_tensor * t) {
+    uint8_t f = (uint8_t) (t->flags & GGML_TENSOR_FLAG_OUTPUT);
+    if (t->view_src != NULL && (t->view_src->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        f |= 0x80;
+    }
+    return f;
+}
 
 struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
@@ -874,6 +888,10 @@ static bool ggml_gallocr_reserve_n_impl(
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
+        node_alloc->dst_flags = ggml_gallocr_plan_flags(node);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            node_alloc->src_flags[j] = node->src[j] ? ggml_gallocr_plan_flags(node->src[j]) : 0;
+        }
         if (node->view_src || node->data) {
             node_alloc->dst.buffer_id = -1;
             node_alloc->dst.addr = GGML_BUFFER_ADDRESS_INVALID;
@@ -1023,6 +1041,16 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
     return talloc->size_max >= node_size;
 }
 
+// logged (first 8 per process): never seen on a production entry (G48: 0 output-flag changes)
+static void ggml_gallocr_log_flag_change(const struct ggml_tensor * t, const char * what, uint8_t planned) {
+    static int n = 0;
+    if (n < 8) {
+        n++;
+        GGML_LOG_WARN("%s: %s %s output flags 0x%02x, planned with 0x%02x -> new plan\n", __func__, what, t->name,
+                      ggml_gallocr_plan_flags(t), planned);
+    }
+}
+
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     if (galloc->n_nodes != graph->n_nodes) {
 #ifndef NDEBUG
@@ -1049,6 +1077,11 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
             return true;
         }
 
+        if (ggml_gallocr_plan_flags(node) != node_alloc->dst_flags) {
+            ggml_gallocr_log_flag_change(node, "node", node_alloc->dst_flags);
+            return true;
+        }
+
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
             if (src == NULL) {
@@ -1058,6 +1091,10 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 #ifndef NDEBUG
                 GGML_LOG_DEBUG("%s: src %d (%s) of node %s is not valid\n", __func__, j, src->name, node->name);
 #endif
+                return true;
+            }
+            if (ggml_gallocr_plan_flags(src) != node_alloc->src_flags[j]) {
+                ggml_gallocr_log_flag_change(src, "src", node_alloc->src_flags[j]);
                 return true;
             }
         }
