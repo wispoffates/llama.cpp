@@ -124,6 +124,21 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
     8-token 1K set is identical to v5.46.
   - **Gates Q47 / Q47B / Q47C / G47 + bisect P47:** Flash-Next MTP decode +5 %, gemma4 batched +1..4 %, qwen36 / ornith / Swift serving
     +1..3 %; llama-bench decode at empty context qwen36 -1.8 % / ornith -1.1 % (host side; GPU time -2.25 %).
+- Since v5.48 (upstream `918fe468d`, unchanged): less host work per request and per graph rebuild, plus three hardening checks.
+  - **Host work:** under `-sm tensor` the split-state cache recomputes the one tensor whose shape changed instead of wiping the cache
+    (Tom1tk / AlexSkellington; opt-out `GGML_META_SS_REFRESH=0`); MTP verify rows are read after one synchronize per batch, not one
+    per row (AlexSkellington); the scheduler reset restores only the hash entries the last graph used (sbendhiba; opt-out
+    `GGML_SCHED_RESET_FULL=1`).
+  - **Hardening** (no production entry triggers these; each logs when it does): the graph allocator makes a new plan when a node's
+    output flag differs from the plan's (sacroferno); the per-expert MUL_MAT_ID fallback starts and ends with every activation cache
+    invalid; the fused GDN kernels refuse when a node they run overlaps the state row ids. A first version that also compared input
+    flags re-planned on every vision request for no gain and was narrowed before release.
+  - **Gates G48 / HC48:** outputs bit-identical to v5.47 on every production model (KL divergence, served texts including vision, draft
+    acceptance, multi-turn chats, Flash-Next, kernel census). A new gate row runs the same binary twice and requires byte-identical
+    logits: 10 / 10 identical (5 models, 512- and 4-token batches).
+  - **Serving:** Swift MTP decode +1..3 %, n-gram Swift +2.4..4.9 %, qwen36 / ornith +1..2 %, prompt processing +1..4 %; Swift
+    multi-turn follow-up prompt 682 -> 640 ms (median) and regenerate -19 %; Flash-Next MTP decode about +5 %; gemma4, glimmer and
+    nemotron decode flat.
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
@@ -305,7 +320,9 @@ llama-server --model Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
 ## Accuracy (KL divergence tables)
 
 `llama-perplexity ... -ngl 99 --fit off -fa 1 --kl-divergence-base <ref> --kl-divergence`, against full-F32 GPU reference logits
-computed once on the same text. The chat sets are chat-formatted text (with `LLAMA_PPL_PARSE_SPECIAL=1`); glimmer uses `wiki.test.raw`.
+computed once on the same text. The chat sets are chat-formatted text: the F32 reference build tokenizes their chat markers as special tokens
+(`LLAMA_PPL_PARSE_SPECIAL=1`, read only by that build) and every scored binary reads the tokens from the reference file; glimmer uses
+`wiki.test.raw`.
 
 | set | flags |
 |---|---|
