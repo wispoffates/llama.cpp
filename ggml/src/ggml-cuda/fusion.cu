@@ -1132,6 +1132,26 @@ static bool ggml_cuda_gdn_dbg(const char * what, int line, const ggml_tensor * g
 }
 #define GDN_REFUSE(gdn) do { ggml_cuda_gdn_dbg("refuse", __LINE__, (gdn)); return 0; } while (0)
 
+// p100-series hardening (fork check 11-30, Kmic 72a97be54 bug class): the fused GDN kernels read the state row ids
+// (rows->src[1]) when they start, after the nodes the fusion still runs (pending gathers) and while they write their own output.
+// The ids are a view of the scheduler's s_copy input, which stays allocated for the whole graph today, so this never fires; if a
+// future graph lets the allocator plan one of those nodes over the ids, the fusion refuses (the unfused path gathers the state
+// itself, outputs unchanged) and the log names the gdn once.
+static bool ggml_cuda_gdn_ids_overlap(const ggml_tensor * ids, const ggml_tensor * t, const ggml_tensor * gdn) {
+    const char * a0 = (const char *) ids->data;
+    const char * t0 = (const char *) t->data;
+    if (!(a0 < t0 + ggml_nbytes(t) && t0 < a0 + ggml_nbytes(ids))) {
+        return false;
+    }
+    static std::atomic<int> n{0};
+    if (n.fetch_add(1) < 4) {
+        GGML_LOG_WARN("%s: %s (written by the fused span) overlaps the state ids of %s -> GDN state fusion refused\n", __func__,
+                      t->name, gdn->name);
+    }
+    ggml_cuda_gdn_dbg("state-ids-overlap", __LINE__, gdn);
+    return true;
+}
+
 // get_rows(recurrent state) [-> the 3 rs_replay pending get_rows] -> gated_delta_net
 static int ggml_cuda_try_gdn_state_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     int nx[4];
@@ -1161,6 +1181,12 @@ static int ggml_cuda_try_gdn_state_fusion(ggml_backend_cuda_context * cuda_ctx, 
     for (int j = i; j < g_idx; ++j) {
         if (!ggml_cuda_uses_within(cgraph, j, i + 1, g_idx)) {
             GDN_REFUSE(gdn);
+        }
+    }
+
+    for (int c = 0; c <= gi; ++c) {   // the pending gathers and the gdn's own output
+        if (ggml_cuda_gdn_ids_overlap(cgraph->nodes[i]->src[1], cgraph->nodes[nx[c]], gdn)) {
+            return 0;
         }
     }
 
@@ -1306,6 +1332,10 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
             }
             for (int n = 0; n < 4; ++n) {
                 hit[n] = hit[n] || (ovl_mask & 128) || overl(cgraph->nodes[idx[c]], ins[n]);
+            }
+            // the kernel reads the state through the ids unless the state is in the cache or gathered by its own get_rows (bit 32)
+            if (!in_cache && !(ovl_mask & 32) && ggml_cuda_gdn_ids_overlap(rows->src[1], cgraph->nodes[idx[c]], gdn)) {
+                return 0;
             }
         }
         static const char * names[4] = { "preop-stash(q)", "preop-stash(k)", "preop-stash(alpha)", "preop-stash(b)" };
