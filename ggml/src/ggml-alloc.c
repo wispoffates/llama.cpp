@@ -493,6 +493,12 @@ struct leaf_alloc {
 struct node_alloc {
     struct tensor_alloc dst;
     struct tensor_alloc src[GGML_MAX_SRC];
+    // p100-series (sacroferno's patch 01): the output flags the plan was made with. The planner never frees an output (nor a view of
+    // one), so a node that becomes an output after planning would keep a plan that hands its memory to a later node -- the counts and
+    // sizes that ggml_gallocr_needs_realloc checks do not see that. Input flags are not compared: a token batch and an image-embedding
+    // batch swap a computed first node for an input with the same consumers and lifetime, and re-planning there only costs time (G48).
+    uint8_t dst_flags;
+    uint8_t src_flags[GGML_MAX_SRC];
 };
 
 // the compute buffers of an allocator and of its children, see ggml_gallocr_new_child
@@ -502,6 +508,26 @@ struct ggml_gallocr_buf_pool {
     int n_buffers;
     uint64_t gen; // incremented when an allocator reallocates a buffer, or resets a buffer whose reset frees tensor state
 };
+
+static uint8_t ggml_gallocr_plan_flags(const struct ggml_tensor * t) {
+    uint8_t f = (uint8_t) (t->flags & GGML_TENSOR_FLAG_OUTPUT);
+    if (t->view_src != NULL && (t->view_src->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        f |= 0x80;
+    }
+    return f;
+}
+
+// p100-series diagnostic: GGML_ALLOC_TRACE=1 prints one stderr line per plan (reserve: node count, a hash of every node's
+// buffer / chunk / offset, the peak) and per plan reuse whose node count differs from the last one printed (stderr: llama-server
+// drops ggml logs). Off: one cached getenv per call.
+static int ggml_gallocr_trace(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("GGML_ALLOC_TRACE");
+        v = e ? atoi(e) : 0;
+    }
+    return v;
+}
 
 struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
@@ -946,6 +972,10 @@ static bool ggml_gallocr_reserve_n_impl(
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
+        node_alloc->dst_flags = ggml_gallocr_plan_flags(node);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            node_alloc->src_flags[j] = node->src[j] ? ggml_gallocr_plan_flags(node->src[j]) : 0;
+        }
         if (node->view_src || node->data) {
             node_alloc->dst.buffer_id = -1;
             node_alloc->dst.addr = GGML_BUFFER_ADDRESS_INVALID;
@@ -988,6 +1018,22 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->leaf_allocs[i].leaf.addr = hn->addr;
             galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
         }
+    }
+
+    if (ggml_gallocr_trace()) {
+        static int n_plan = 0;
+        uint64_t h = 1469598103934665603ULL;
+        size_t peak = 0;
+        for (int i = 0; i < graph->n_nodes; i++) {
+            const struct tensor_alloc * ta = &galloc->node_allocs[i].dst;
+            const uint64_t v = ((uint64_t) (uint32_t) ta->buffer_id << 48) ^ ((uint64_t) (uint32_t) ta->addr.chunk << 40) ^ (uint64_t) ta->addr.offset;
+            h = (h ^ v) * 1099511628211ULL;
+            if (ta->buffer_id >= 0 && ta->addr.offset + ta->size_max > peak) {
+                peak = ta->addr.offset + ta->size_max;
+            }
+        }
+        fprintf(stderr, "galloc-trace plan %d: nodes %d leafs %d hash %016llx peak %.1f MiB%s\n", n_plan++, graph->n_nodes, graph->n_leafs,
+                (unsigned long long) h, peak / 1048576.0, no_alloc ? " (size only)" : "");
     }
 
     // reallocate buffers if needed
@@ -1109,6 +1155,16 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
     return talloc->size_max >= node_size;
 }
 
+// logged (first 8 per process): never seen on a production entry (G48: 0 output-flag changes)
+static void ggml_gallocr_log_flag_change(const struct ggml_tensor * t, const char * what, uint8_t planned) {
+    static int n = 0;
+    if (n < 8) {
+        n++;
+        GGML_LOG_WARN("%s: %s %s output flags 0x%02x, planned with 0x%02x -> new plan\n", __func__, what, t->name,
+                      ggml_gallocr_plan_flags(t), planned);
+    }
+}
+
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     // an allocator that shares the buffers frees a buffer before it grows it, and leaves it freed if the growth fails
     for (int i = 0; i < galloc->n_buffers; i++) {
@@ -1142,6 +1198,11 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
             return true;
         }
 
+        if (ggml_gallocr_plan_flags(node) != node_alloc->dst_flags) {
+            ggml_gallocr_log_flag_change(node, "node", node_alloc->dst_flags);
+            return true;
+        }
+
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
             if (src == NULL) {
@@ -1153,6 +1214,10 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 #endif
                 return true;
             }
+            if (ggml_gallocr_plan_flags(src) != node_alloc->src_flags[j]) {
+                ggml_gallocr_log_flag_change(src, "src", node_alloc->src_flags[j]);
+                return true;
+            }
         }
     }
 
@@ -1160,7 +1225,16 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 }
 
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
-    if (ggml_gallocr_needs_realloc(galloc, graph)) {
+    const bool needs_realloc = ggml_gallocr_needs_realloc(galloc, graph);
+    if (!needs_realloc && ggml_gallocr_trace()) {
+        static int last = -1, n = 0;
+        if (graph->n_nodes != last && n < 4000) {
+            n++;
+            last = graph->n_nodes;
+            fprintf(stderr, "galloc-trace reuse: nodes %d leafs %d\n", graph->n_nodes, graph->n_leafs);
+        }
+    }
+    if (needs_realloc) {
         if (galloc->n_buffers == 1) {
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: reallocating buffers automatically\n", __func__);
