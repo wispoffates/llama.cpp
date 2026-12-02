@@ -4328,6 +4328,19 @@ bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, ne_get_rows*ne10*ts_src1_sorted, stream);
     CUDA_CHECK(cudaGetLastError());
 
+    // p100-series hardening (fork check 11-30, sbendhiba p10 note): the activation caches of the matmul paths key on the src1 node
+    // and its data pointer within one graph epoch. src1_slice below is a stack copy (same address every call) over pool memory, so
+    // the next MUL_MAT_ID's slice can repeat a (node, data) pair cached here for another layer's activations -> start and leave
+    // the loop with every cache invalid: q8_1 / f16 / h1 by their invalidate calls, gp100 / tile-mm / cuBLAS-src1 by a new epoch.
+    // Only reached when no MUL_MAT_ID kernel takes the experts (non-quantized expert banks); no production entry runs it.
+    auto invalidate_act_caches = [&ctx]() {
+        ctx.mmvq_q8_1_invalidate();
+        ggml_cuda_mmvq_f16_invalidate(ctx);
+        ggml_cuda_mmvq_h1_invalidate(ctx);
+        ctx.graph_epoch++;
+    };
+    invalidate_act_caches();
+
     char * src1_data_cur = (char *) src1_sorted.ptr;
     char *  dst_data_cur = (char *)  dst_sorted.ptr;
     for (int64_t i02 = 0; i02 < ne02; ++i02) {
@@ -4378,6 +4391,7 @@ bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         src1_data_cur += src1_slice.nb[2];
         dst_data_cur  +=  dst_slice.nb[2];
     }
+    invalidate_act_caches();
 
     get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,
         ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
