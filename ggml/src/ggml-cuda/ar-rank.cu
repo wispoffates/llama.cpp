@@ -92,6 +92,19 @@ static int ar_wire() {
     static const int w = [] { const char * e = getenv("GGML_CUDA_AR_WIRE"); return e ? std::max(0, std::min(2, atoi(e))) : 2; }();
     return w;
 }
+// p100-series 12-02 (ARW1): reductions above this many bytes take the 16-bit wire; GGML_CUDA_AR_WIRE_MIN lowers it (bytes, 0 .. 1 MiB;
+// default 1 MiB = prefill only). ARW1 measured Swift's MTP verify reductions (4 x 5120 floats, flag path) at ~20 us per call in the
+// __threadfence_system that waits for the 82 KB to land at the peer (~2.5 ms per verify step); the wire halves those bytes. Exact where
+// the partials are fp16 values already (Swift / glimmer q6_K matmuls, as for prefill); LL-path reductions (<= GGML_CUDA_AR_LL_MAX) are
+// never affected. Smaller reductions always fit a slot (slots hold >= min(max_bytes, 1 MiB) at f32).
+static size_t ar_wire_min() {
+    static const size_t m = [] {
+        const char * e = getenv("GGML_CUDA_AR_WIRE_MIN");
+        const long long v = e ? atoll(e) : (long long) (1 << 20);
+        return (size_t) std::max(0LL, std::min(v, (long long) (1 << 20)));
+    }();
+    return m;
+}
 static __device__ __forceinline__ uint32_t ar_bf16_enc(const float x) {
     uint32_t u = __float_as_uint(x);
     u += 0x7FFFu + ((u >> 16) & 1u);   // round to nearest even (activations are finite)
@@ -659,7 +672,7 @@ void ggml_cuda_ar_rank_reduce(ggml_cuda_ar_rank_ctx * c, int rank, cudaStream_t 
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    if (ar_wire() != 0 && (size_t) n * sizeof(float) > ((size_t) 1 << 20) && n % 4 == 0 && ((uintptr_t) t->data & 15) == 0 &&
+    if (ar_wire() != 0 && (size_t) n * sizeof(float) > ar_wire_min() && n % 4 == 0 && ((uintptr_t) t->data & 15) == 0 &&
             ar_wire_scales_off(n) + (size_t) ((n4 + AR_RANK_THREADS - 1) / AR_RANK_THREADS) * sizeof(float) <= c->slot_bytes) {
         if (ar_wire() == 1) {
             ggml_cuda_ar_rank_wire_kernel<1><<<nb, AR_RANK_THREADS, 0, stream>>>((float *) t->data, n, (char *) wire_out, (const char *) wire_in,
@@ -707,7 +720,7 @@ void ggml_cuda_ar_rank_reduce_norm(ggml_cuda_ar_rank_ctx * c, int rank, cudaStre
 #define AR_NORM_LAUNCHW(BS, AF, AA, W) ggml_cuda_ar_rank_norm_kernel<BS, AF, AA, false, W><<<nb, BS, 0, stream>>>((float *) t->data, ncols, nrows, \
         wire_out, wire_in, ll_out, ll_in, v4, signal_out, signal_in, (int) token, a.res, a.x_out, a.w, a.add2, a.y, a.eps, c->prof[rank])
     // compressed wire only for large reductions (see ar_wire); the f16 scales (one per row) must fit after the 16-bit values
-    const int wire = !ll && ar_wire() != 0 && (size_t) ggml_nbytes(t) > ((size_t) 1 << 20) &&
+    const int wire = !ll && ar_wire() != 0 && (size_t) ggml_nbytes(t) > ar_wire_min() &&
                      ar_wire_scales_off((int64_t) ncols*nrows) + (size_t) nrows*sizeof(float) <= c->slot_bytes ? ar_wire() : 0;
 #define AR_NORM_LAUNCH(BS, AF, AA) do { if (ll) AR_NORM_LAUNCH1(BS, AF, AA, true); else if (wire == 1) AR_NORM_LAUNCHW(BS, AF, AA, 1); \
         else if (wire == 2) AR_NORM_LAUNCHW(BS, AF, AA, 2); else AR_NORM_LAUNCH1(BS, AF, AA, false); } while (0)
