@@ -1657,6 +1657,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
         ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
         ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
+        // the F16 conv weight would otherwise run in fp16 on fast-fp16 GPUs (cuBLAS 16F prefill, half x half matvecs);
+        // the per-tap graph before #33380 computed this in f32 -- keep it there
+        ggml_prec_set_acc(y, GGML_PREC_F32);
         y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
         conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
     }
