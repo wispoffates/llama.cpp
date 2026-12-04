@@ -5,14 +5,14 @@
 > upstream commits and gated on real P100s (correctness, KL divergence, speed, serving) before each `p100-series-vX.Y` tag.
 > Other GPUs keep upstream's code paths.
 >
-> **Current release: [`p100-series-v5.49`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.49)** (on upstream [`ee4671584`](https://github.com/ggml-org/llama.cpp/commit/ee4671584), 2026-12-03).
+> **Current release: [`p100-series-v5.50`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.50)** (on upstream [`59b716523`](https://github.com/ggml-org/llama.cpp/commit/59b716523), 2026-12-04; adds Qwen4, not fully gated).
 >
 > - What's in it and how to build: [P100-SERIES.md](P100-SERIES.md)
 > - Measured gains, step by step vs stock llama.cpp (decode up to 1.7x, plus better accuracy): [docs/p100/PERFORMANCE.md](docs/p100/PERFORMANCE.md)
 > - Much of this builds on other people's work: [CREDITS.md](CREDITS.md)
 > - Contributing (AI-written PRs welcome here): [CONTRIBUTING.md](CONTRIBUTING.md)
 >
-> Who wrote the 277 code patches in `p100-series-v5.49` (git authorship; carried commits link their originals):
+> Who wrote the 277 code patches in `p100-series-v5.50` (git authorship; carried commits link their originals):
 >
 > | Author | Patches | What |
 > |---|---|---|
