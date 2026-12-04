@@ -139,6 +139,24 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Serving:** Swift MTP decode +1..3 %, n-gram Swift +2.4..4.9 %, qwen36 / ornith +1..2 %, prompt processing +1..4 %; Swift
     multi-turn follow-up prompt 682 -> 640 ms (median) and regenerate -19 %; Flash-Next MTP decode about +5 %; gemma4, glimmer and
     nemotron decode flat.
+- Since v5.49 (upstream `ee4671584`): an opt-in 16-bit AllReduce wire for mid-size reductions, on in production for the Swift
+  entries, and Flash-Next's PLE convolution back in f32.
+  - **`GGML_CUDA_AR_WIRE_MIN`** (bytes, 0 .. 1 MiB, default 1 MiB = v5.48): reductions above it take the scaled fp16 wire instead of
+    the f32 flag path. Swift's 4-token MTP verify reductions (82 KB) spent ~20 us per call in the system fence that waits for the data
+    to reach the other card; the wire halves the bytes. Production sets `GGML_CUDA_AR_WIRE_MIN=0` on the Swift entries only:
+    serving decode +0.8..1.9 %, single-turn served texts and draft acceptance identical, KL divergence equal (not bit-exact at verify
+    widths, so a multi-turn chat can reword from its second turn). On gemma4 its 3-slot decode reductions (34 KB) lose 1.4 %, so it
+    stays per entry.
+  - **Flash-Next PLE convolution:** upstream #33380 turned the four per-tap f32 multiply-adds into one batched matmul on the F16
+    weight, which sm_60 runs in fp16 (cuBLAS 16F for prompts, half x half matvecs for decode). The series tags that matmul
+    `GGML_PREC_F32`: prompt logits are bit-identical to v5.48 again and an 11.5K-token prompt reads 7 % faster than without the tag.
+    Decode and verify accumulate in f32 in a different order than v5.48's per-tap adds, so Flash-Next texts reword at temperature 0
+    (deterministic run to run).
+  - **Other upstream changes seen in the gate:** qwen36 with `GGML_CUDA_TOPK_MOE_STAGE=0` (its production env) sums its 8 routing
+    weights in a different order (#33187), so its served texts reword; every other model is bit-identical to v5.48.
+  - **Gates G49 / PLE1 / PLE2:** KL divergence, long-context sets, allocator audit and repeat determinism all identical or passing;
+    kernel census changes explained (template renames, the wire replacing the flag-path AllReduce kernel launch for launch);
+    soaks 0 failed.
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
@@ -194,7 +212,7 @@ llama-server --model gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf --mmproj mmproj-gemm
 Production (since 2026-10-26):
 
 ```bash
-GGML_CUDA_P2P=1 LLAMA_MTP_DRAFT_VOCAB=98304 \
+GGML_CUDA_P2P=1 LLAMA_MTP_DRAFT_VOCAB=98304 GGML_CUDA_AR_WIRE_MIN=0 \
 llama-server --model Swift-1.5-Qwen3.8-27B-Q6_K.gguf --mmproj mmproj-Swift-1.5-Qwen3.8-27B-F16.gguf --mmproj-device CUDA1 \
   --chat-template-kwargs '{"reasoning_effort":"medium"}' --model-draft mtp-Qwen3.8-27B-Q4_0.gguf --device-draft CUDA0 \
   --ctx-size 24576 --n-gpu-layers 99 --fit off --flash-attn on --split-mode tensor --parallel 2 --kv-unified --jinja \
@@ -204,6 +222,7 @@ llama-server --model Swift-1.5-Qwen3.8-27B-Q6_K.gguf --mmproj mmproj-Swift-1.5-Q
 Swift rows in the serving tables measured before these two changes used `--tensor-split 49.3,50.7`, no `--mmproj-device` /
 `--device-draft`, and no `LLAMA_MTP_DRAFT_VOCAB`.
 
+- `GGML_CUDA_AR_WIRE_MIN=0` (since v5.49, every Swift entry): verify-width AllReduces on the 16-bit wire (+0.8..1.9 % decode).
 - `LLAMA_MTP_DRAFT_VOCAB=98304` (since 2026-10-24): the MTP draft scores the first 98,304 token ids instead of the default 81,920
   (+0.7 % decode on average, +1.5 % on triage, identical output).
 - Even split with the devices pinned (since 2026-10-26), replacing `--tensor-split 49.3,50.7`. The tensor split
