@@ -157,6 +157,16 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Gates G49 / PLE1 / PLE2:** KL divergence, long-context sets, allocator audit and repeat determinism all identical or passing;
     kernel census changes explained (template renames, the wire replacing the flag-path AllReduce kernel launch for launch);
     soaks 0 failed.
+- Since v5.50 (upstream `59b716523`, 24 commits past v5.49; series code unchanged): **Qwen4** (upstream #33626, the qwen4exp
+  architecture Flash-Next already runs). This release is NOT fully gated: v5.49's patches replay onto the new base without a
+  conflict and the tree equals the merge that was tested on Qwen4 (phases QW1 / QW2 below); the other production models were not
+  re-gated. The upstream delta besides Qwen4 is small on CUDA: internal ops (#33000 / #33600), a flat CONCAT kernel for small
+  non-contiguous concats (#33389), an Inkling 2 kernel (#33507).
+  - **Qwen4-35B-A3B vs stock master `59b716523`** (same files and flags, 128K ctx, warm, median of 18 prompts x 256 tokens):
+    decode UD-Q4_K_XL 43.5 -> 63.2 t/s (+45 %), Q4_K_M 37.5 -> 64.5 (+72 %); a 20K-token prompt 654 -> 799 t/s, decode at that depth
+    42.5 -> 58.4; llama-bench (warm) pp512 792 -> 900, tg128 45 -> 67.
+  - **MTP:** the draft head adds ~8 % on stock but costs the series 10-18 % at ~45 % acceptance (the 1-token decode is fast enough that
+    the 4-token verify step does not pay yet) -- serve without MTP for now.
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
@@ -335,6 +345,25 @@ llama-server --model Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
 | stock llama.cpp | `--split-mode layer --n-cpu-moe 999 --moe-cache-mib 14000` (upstream's own MoE cache; it refuses tensor split), MTP head Q8_0 |
 | lich-77 LRU cache base (step R9) | `--split-mode tensor --n-cpu-moe 999 --moe-lru-slots 256 --load-mode none`, no MTP (the MTP draft crashes at that commit) |
 | Kmic-68 fork | `--split-mode layer --flash-attn off --n-cpu-moe 36`, no MTP (its loader cannot read the standalone MTP head; flash attention on aborts in the QSA layers; fewer CPU expert layers run out of VRAM) |
+
+### Qwen4-35B-A3B (MoE, 256 experts top-8; since v5.50, not fully gated)
+
+- Models tested: ggml-org `Qwen4-35B-A3B-Q4_K_M.gguf` (36.0 GB, sha256 `064e8f1ca0dd...`) and unsloth `UD-Q4_K_XL` (2 shards, 24.7 +
+  11.5 GB, MTP layer inside); vision projector unsloth `mmproj-F16.gguf`.
+- The PLE n-gram table (`per_layer_token_embd`, 160M rows: 10.7 GiB in UD-Q4_K_XL, 13.1 GiB in Q4_K_M) stays in host memory like the
+  token embeddings, so the GPUs hold ~20-23 GiB of weights. Context costs ~36 KiB per token (10 of 40 layers keep K/V plus the QSA
+  indexer rows): at 128K, 13.5 GB (Q4_K_M) / 14.5 GB (UD-Q4_K_XL) per GPU; Q4_K_M fits 256K (15.8 GB, tight).
+- The table is read row by row from the page cache: the first prompts after loading another large model read it from disk, and
+  llama-bench (which re-reads the whole file every run) can be page-cache bound -- measure warm.
+- Reasoning effort: `off` / `low` / `high` (default) / `xhigh` (no `medium`). Turn thinking off with
+  `"chat_template_kwargs": {"enable_thinking": false}`; `"reasoning_effort": "off"` alone is rejected by the template on llama-server,
+  which sends `enable_thinking=true` by default.
+
+```bash
+GGML_CUDA_P2P=1 \
+llama-server --model Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --mmproj mmproj-F16.gguf --no-mmproj-offload \
+  --ctx-size 131072 --n-gpu-layers 99 --fit off --split-mode tensor --flash-attn on --parallel 2 --kv-unified --jinja
+```
 
 ## Accuracy (KL divergence tables)
 
