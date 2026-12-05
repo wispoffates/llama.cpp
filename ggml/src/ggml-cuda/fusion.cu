@@ -18,6 +18,7 @@
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
+#include "mmvq-gp100.cuh"
 // p100-series fusions
 #include "convert.cuh"
 #include "mmvq-f16.cuh"
@@ -77,6 +78,59 @@ static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx,
         return ggml_cuda_hc_post_rms_mul_prep(*cuda_ctx, scale_in, scale_out, hc_post, rms, mul) ? n - 1 : 0;
     }
     return 0;
+}
+
+// SCALE(down) -> [views] -> SILU(view lo) -> [reshape] -> MUL_MAT(w_up, silu) -> [reshapes] -> DSV4_HC_PRE(xn, gate): one launch
+// (ggml_cuda_gp100_hc_up). The nodes between SCALE and HC_PRE must be the chain or no-op views; SCALE (its inject rows feed the
+// next hc_post) and HC_PRE stay outputs, as does any view in the range. Returns the extra nodes consumed, 0 = not fused.
+static int ggml_cuda_try_fuse_hc_up(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
+    ggml_tensor * scale = cgraph->nodes[i];
+    if (scale->op != GGML_OP_SCALE || scale->src[0]->op != GGML_OP_MUL_MAT || scale->ne[1] != 1) {
+        return 0;
+    }
+    const ggml_tensor * silu = nullptr;
+    const ggml_tensor * mm   = nullptr;
+    int j_pre = -1;
+    auto is_view = [](const ggml_tensor * t) {
+        return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_NONE;
+    };
+    auto base = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+    for (int j = i + 1; j < cgraph->n_nodes && j < i + 16; j++) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (is_view(t)) {
+            continue;
+        }
+        if (!silu && t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_SILU && base(t->src[0]) == scale &&
+            t->src[0]->view_offs == 0 && ggml_is_contiguous(t->src[0])) {
+            silu = t;
+        } else if (silu && !mm && t->op == GGML_OP_MUL_MAT && base(t->src[1]) == silu) {
+            mm = t;
+        } else if (mm && t->op == GGML_OP_DSV4_HC_PRE && base(t->src[1]) == mm) {
+            j_pre = j;
+            break;
+        } else {
+            return 0;
+        }
+    }
+    if (j_pre < 0) {
+        return 0;
+    }
+    const int n = j_pre - i + 1;
+    if (n >= 32) {
+        return 0;
+    }
+    std::vector<ggml_op> ops;
+    std::vector<int>     outs = { i, j_pre };
+    for (int j = i; j <= j_pre; j++) {
+        ops.push_back(cgraph->nodes[j]->op);
+        if (j != i && j != j_pre && is_view(cgraph->nodes[j])) {
+            outs.push_back(j);
+        }
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops.data(), outs.data(), (int) outs.size())) {
+        return 0;
+    }
+    return ggml_cuda_gp100_hc_up(*cuda_ctx, scale, nullptr, mm, cgraph->nodes[j_pre]) ? n - 1 : 0;
 }
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
@@ -3836,6 +3890,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
         ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    // p100-series (GGML_CUDA_HC_FUSE bit 4): the hc_mix tail SCALE -> SILU -> up matmul -> hc_pre in one launch
+    if ((ggml_cuda_hc_fuse_mask() & 4) && node->op == GGML_OP_SCALE) {
+        if (int n = ggml_cuda_try_fuse_hc_up(cuda_ctx, cgraph, i)) {
+            return n;
+        }
     }
 
     // p100-series (GGML_CUDA_HC_FUSE bit 2): the hc_post chain + the next RMS_NORM * gamma + the down matmul's GP100 activations
