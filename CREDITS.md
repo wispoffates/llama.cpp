@@ -20,12 +20,14 @@ Commits written by the maintainer with AI help carry an `Assisted-by:` trailer.
 | [sacroferno/llama-cpp-nodp4a-opt](https://github.com/sacroferno/llama-cpp-nodp4a-opt) | the graph-allocator re-plan when a node's output flag changes after planning (patch 01, adapted) | MIT |
 | drrros, [ggml-org/llama.cpp#29963](https://github.com/ggml-org/llama.cpp/pull/29963) | pipeline parallelism with MoE experts in host memory | MIT |
 | wrj97, [ggml-org/llama.cpp#29509](https://github.com/ggml-org/llama.cpp/pull/29509) | draft KV kept out of context checkpoints | MIT |
+| 3219378872, [ggml-org/llama.cpp#33707](https://github.com/ggml-org/llama.cpp/pull/33707) | the SIGMOID -> SCALE -> DSV4_HC_POST fusion for Qwen4 files with merged `hc_*_down_inject` (ported, v5.51) | MIT |
 | other open upstream PRs | carried until merged, each with its original author and PR number in the message | MIT |
 
 ## Ideas and measurements we learned from (no code copied)
 
 - [Niko1221/Strata](https://github.com/Niko1221/Strata) -- Flash-Next on consumer hardware: route-tail expert skip, QSA memory tricks (MIT)
 - [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) -- Flash-Next on 2x P100: lending expert-cache VRAM to big prompt chunks (`FNX_PF_LEND`), the idea behind v5.45's `LLAMA_MOE_LRU_LEND_MIB` (MIT)
+- [stew675/llama-cpp-rdna-boosts](https://github.com/stew675/llama-cpp-rdna-boosts) -- block 0010 (qwen4exp hyper-connections): folding the hc norm, its gamma and the mix tail into fewer launches, the idea behind v5.51's `GGML_CUDA_HC_FUSE` bits 2 and 4
 - [ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) -- fused up/gate and P2P reduce ideas, register-resident row sums (#2721)
 - [shinbunbun/llama-cpp-p100-patches](https://github.com/shinbunbun/llama-cpp-p100-patches) -- a measured, rebased patch series for P100; our maintenance model
 - [apollo-mg/Project-Apollo](https://github.com/apollo-mg/Project-Apollo), [vmelnic/pascal-llm](https://github.com/vmelnic/pascal-llm) -- P100 profiling findings and prior art (these repos have no license; we used findings only)

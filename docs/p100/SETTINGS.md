@@ -167,6 +167,18 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
     42.5 -> 58.4; llama-bench (warm) pp512 792 -> 900, tg128 45 -> 67.
   - **MTP:** the draft head adds ~8 % on stock but costs the series 10-18 % at ~45 % acceptance (the 1-token decode is fast enough that
     the 4-token verify step does not pay yet) -- serve without MTP for now.
+- Since v5.51 (upstream `59b716523`, unchanged): **Qwen4 decode +8 %** from three hyper-connection fusions, and v5.50 is now fully
+  gated (gemma4, nemotron and glimmer are bit-identical to v5.49).
+  - **What fuses (`GGML_CUDA_HC_FUSE`, a bit mask; unset = all on):** bit 1 = SIGMOID -> SCALE -> DSV4_HC_POST in one launch
+    (port of upstream #33707; Qwen4 files merge `hc_*_down_inject`, so the old 4-op matcher never fired); bit 2 = the RMS norm after
+    hc_post, its gamma multiply and the GP100 matvec activation prep in one launch, each stream's row split over
+    `GGML_CUDA_HC_NORM_SPLIT` blocks (default 8: at decode size width beats launch count, 6.4 -> 4.0 us); bit 4 = the hc mix tail
+    (scale, silu, the q8_0 up matvec and hc_pre) in one GP100 launch. One-token graphs only; prompts keep the unfused path.
+  - **Numerics:** every bit alone and all together are bit-identical to v5.50 (KL divergence vs full-F32 references, served texts,
+    long-context sets). `GGML_CUDA_HC_FUSE=0` restores v5.50's graph exactly.
+  - **Speed (Qwen4-35B-A3B UD-Q4_K_XL, production flags):** served decode 65.5-66.2 -> 70.8-71.6 t/s (+7.5..8.1 %), llama-bench tg128
+    67.3 -> 72.6 (+7.8 %; +6.3 % at 16K depth), prefill unchanged; kernel launches -24 %. Other models unchanged.
+  - Flash-Next (also qwen4exp) can take bits 2 and 4 but was not re-gated with them; set `GGML_CUDA_HC_FUSE=0` there to stay on v5.50's path.
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
@@ -346,7 +358,7 @@ llama-server --model Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
 | lich-77 LRU cache base (step R9) | `--split-mode tensor --n-cpu-moe 999 --moe-lru-slots 256 --load-mode none`, no MTP (the MTP draft crashes at that commit) |
 | Kmic-68 fork | `--split-mode layer --flash-attn off --n-cpu-moe 36`, no MTP (its loader cannot read the standalone MTP head; flash attention on aborts in the QSA layers; fewer CPU expert layers run out of VRAM) |
 
-### Qwen4-35B-A3B (MoE, 256 experts top-8; since v5.50, not fully gated)
+### Qwen4-35B-A3B (MoE, 256 experts top-8; since v5.50, gated since v5.51)
 
 - Models tested: ggml-org `Qwen4-35B-A3B-Q4_K_M.gguf` (36.0 GB, sha256 `064e8f1ca0dd...`) and unsloth `UD-Q4_K_XL` (2 shards, 24.7 +
   11.5 GB, MTP layer inside); vision projector unsloth `mmproj-F16.gguf`.
