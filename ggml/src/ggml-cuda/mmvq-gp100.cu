@@ -1685,6 +1685,184 @@ static __global__ void gp100_rms_norm_mul_prep(const float * __restrict__ x, con
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
 }
 
+// ---- p100-series: qwen4exp hyper-connection SCALE -> SILU -> [prep] -> MUL_MAT(w_up, Q8_0) -> DSV4_HC_PRE(gated) in one launch ----
+// Design after stew675/llama-cpp-rdna-boosts block 0010 (hc-mix.cu, hc_mix_up_collapse_q8: the up dots and the stream collapse in
+// one kernel); written here on our GP100 Q8_0 matvec. One token. raw = the down matmul's output [n_raw] (lo rows, then the inject
+// rows); every block rebuilds silu(scale * raw[:n_lo]) and its fp16 activations in shared memory (gp100_prep_act's 32-value
+// blocks), block 0 also stores the SCALE output (the inject rows are read by the next hc_post). Warp w of block b owns output
+// e = 4b + w: its R = HC rows are e + r*n_embd (the rows hc_pre combines), each dotted exactly as gp100_mmvq_b32<Q8_0> does
+// (same staging, same fp16 accumulation, same warp reduction), then lane 0 applies dsv4_hc_pre_f32<gated>'s collapse.
+template <int HC>
+static __global__ void __launch_bounds__(128) gp100_hc_up_q8_0(
+        const float * __restrict__ raw, const float scale_lo, const float bias_lo, float * __restrict__ scaled_out, const int n_raw,
+        const int n_lo, const void * __restrict__ vW, const int stride_row, const float * __restrict__ xn,
+        float * __restrict__ dst, const int n_embd, const float pre_scale) {
+#if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    typedef block_q8_0 block;
+    constexpr int BS     = sizeof(block);
+    constexpr int SEG_U4 = 32 * BS / sizeof(uint4);
+    __shared__ uint4  stage[4][HC][SEG_U4 + 1];
+    __shared__ float  lo_s[32 * 32];
+    __shared__ __align__(16) half ysh[32 * 32];
+    __shared__ float2 yssh[32];
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+
+    // SCALE (scale_f32: scale * x + bias) and SILU, then gp100_prep_act on the n_lo values
+    for (int j = tid; j < n_raw; j += blockDim.x) {
+        const float v = scale_lo * raw[j] + bias_lo;
+        if (blockIdx.x == 0) {
+            scaled_out[j] = v;
+        }
+        if (j < n_lo) {
+            lo_s[j] = ggml_cuda_op_silu_single(v);
+        }
+    }
+    __syncthreads();
+    const int nb = n_lo / 32;
+    for (int b = warp; b < nb; b += 4) {
+        const float v = lo_s[b * 32 + lane];
+        float a = fabsf(v);
+        float s = v;
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) {
+            a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, o));
+            s += __shfl_xor_sync(0xFFFFFFFF, s, o);
+        }
+        a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, 16));
+        s += __shfl_xor_sync(0xFFFFFFFF, s, 16);
+        int e = 0;
+        if (a > 0.0f) {
+            frexpf(a, &e);
+        }
+        const int k = 15 - e;
+        ysh[b * 32 + lane] = __float2half_rn(ldexpf(v, k));
+        if (lane == 0) {
+            yssh[b] = make_float2(ldexpf(1.0f, 24 - k), s);
+        }
+    }
+    __syncthreads();
+
+    const int e = blockIdx.x * 4 + warp;
+    if (e >= n_embd) {
+        return;
+    }
+    const uint4 * rowp[HC];
+#pragma unroll
+    for (int r = 0; r < HC; r++) {
+        rowp[r] = (const uint4 *) ((const block *) vW + (int64_t) (e + r * n_embd) * stride_row);
+    }
+    float sum[HC];
+#pragma unroll
+    for (int r = 0; r < HC; r++) {
+        sum[r] = 0.0f;
+    }
+    // one chunk of up to 32 blocks (n_lo <= 1024): gp100_mmvq_b32's c0 = 0 iteration
+    const int nblk = nb;
+    const int nu4  = (nblk * BS + 15) / 16;
+    uint4 v0[HC], v1[HC], v2[HC];
+#pragma unroll
+    for (int r = 0; r < HC; r++) {
+        const uint4 * src = rowp[r];
+        v0[r] = lane      < nu4 ? __ldg(src + lane)      : make_uint4(0, 0, 0, 0);
+        v1[r] = lane + 32 < nu4 ? __ldg(src + lane + 32) : make_uint4(0, 0, 0, 0);
+        v2[r] = SEG_U4 > 64 && lane + 64 < nu4 ? __ldg(src + lane + 64) : make_uint4(0, 0, 0, 0);
+    }
+    __syncwarp();
+#pragma unroll
+    for (int r = 0; r < HC; r++) {
+        stage[warp][r][lane] = v0[r];
+        if (lane + 32 < SEG_U4) {
+            stage[warp][r][lane + 32] = v1[r];
+        }
+        if (lane + 64 < SEG_U4) {
+            stage[warp][r][lane + 64] = v2[r];
+        }
+    }
+    __syncwarp();
+
+    const int  b   = lane;
+    const bool act = lane < nblk;
+    const uint4 zero4 = make_uint4(0, 0, 0, 0);
+    const uint4 * yp = (const uint4 *) (ysh + 32 * b);
+    const uint4 yv[4] = {act ? yp[0] : zero4, act ? yp[1] : zero4, act ? yp[2] : zero4, act ? yp[3] : zero4};
+    const float2 sc = act ? yssh[b] : make_float2(0.0f, 0.0f);
+    const half2 * Y = (const half2 *) yv;
+#pragma unroll
+    for (int r = 0; r < HC; r++) {
+        const uint8_t  * bb  = (const uint8_t *) &stage[warp][r][0] + BS * lane;
+        const uint32_t * w   = (const uint32_t *) ((uintptr_t) bb & ~(uintptr_t) 3);
+        const uint32_t   shf = ((uintptr_t) bb & 3) * 8;
+        const half       d   = __ushort_as_half((unsigned short) (__funnelshift_r(w[0], w[1], shf) & 0xFFFF));
+        const int      qo  = (shf + 16) / 32;
+        const uint32_t qsh = (shf + 16) % 32;
+        half2 acc = __float2half2_rn(0.0f);
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const uint32_t q  = __funnelshift_r(w[qo + k], w[qo + k + 1], qsh) ^ 0x80808080u;
+            const uint32_t p0 = __byte_perm(q, 0, 0x4140);
+            const uint32_t p1 = __byte_perm(q, 0, 0x4342);
+            acc = __hfma2(*(const half2 *) &p0, Y[2*k + 0], acc);
+            acc = __hfma2(*(const half2 *) &p1, Y[2*k + 1], acc);
+        }
+        const float s = __half2float(__hadd(__low2half(acc), __high2half(acc)));
+        if (act) {
+            sum[r] = fmaf(__half2float(d), fmaf(s, sc.x, -128.0f * sc.y), sum[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < HC; r++) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            sum[r] += __shfl_xor_sync(0xFFFFFFFF, sum[r], o);
+        }
+    }
+    if (lane == 0) {   // dsv4_hc_pre_f32<true>: x = xn [n_embd, HC], weights = the up rows
+        float acc = 0.0f;
+#pragma unroll
+        for (int ih = 0; ih < HC; ++ih) {
+            const float xv = xn[e + ih * n_embd];
+            const float wv = 1.0f / (1.0f + expf(-sum[ih]));
+            acc += xv * wv;
+        }
+        dst[e] = pre_scale * acc;
+    }
+#else
+    GGML_UNUSED_VARS(raw, scale_lo, bias_lo, scaled_out, n_raw, n_lo, vW, stride_row, xn, dst, n_embd, pre_scale);
+    NO_DEVICE_CODE;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+}
+
+bool ggml_cuda_gp100_hc_up(ggml_backend_cuda_context & ctx, const ggml_tensor * scale, ggml_tensor * scale_dst_unused,
+                           const ggml_tensor * mm_up, ggml_tensor * hc_pre) {
+    GGML_UNUSED(scale_dst_unused);
+    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL) {
+        return false;
+    }
+    const ggml_tensor * raw = scale->src[0];
+    const ggml_tensor * W   = mm_up->src[0];
+    const ggml_tensor * x   = hc_pre->src[0];
+    const int64_t n_raw  = ggml_nelements(scale);
+    const int64_t n_lo   = W->ne[0];
+    const int64_t n_embd = x->ne[0];
+    const int64_t hc     = x->ne[1];
+    const int64_t T      = x->ne[2];
+    if (W->type != GGML_TYPE_Q8_0 || hc != 4 || T != 1 || n_lo % 256 != 0 || n_lo > 1024 || n_raw < n_lo || n_raw > 1024 ||
+        W->ne[1] != hc * n_embd || n_embd % 4 != 0 || raw->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
+        x->type != GGML_TYPE_F32 || hc_pre->type != GGML_TYPE_F32 || !ggml_is_contiguous(raw) || !ggml_is_contiguous(scale) ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(hc_pre) || (uintptr_t) W->data % 16 != 0 || W->nb[1] % 16 != 0 ||
+        ggml_get_op_params_i32(hc_pre, 1) == 0) {
+        return false;
+    }
+    gp100_hc_up_q8_0<4><<<(unsigned) ((n_embd + 3) / 4), 128, 0, ctx.stream()>>>((const float *) raw->data,
+        ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(scale, 1), (float *) scale->data, (int) n_raw, (int) n_lo,
+        W->data, (int) (W->nb[1] / ggml_type_size(W->type)), (const float *) x->data, (float *) hc_pre->data, (int) n_embd,
+        ggml_get_op_params_f32(hc_pre, 0));
+    return true;
+}
+
 char * ggml_cuda_gp100_act_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const int64_t K,
                                        size_t * off_ys, size_t * off_s16) {
     if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL || !gp100_cache_enabled() || K % 32 != 0 ||
