@@ -30,6 +30,12 @@
 #include <cstring>
 #include <initializer_list>
 
+// p100-series: qwen4exp hyper-connection fusions on/off per bit (GGML_CUDA_HC_FUSE, default all on); see ggml_cuda_try_fuse
+static int ggml_cuda_hc_fuse_mask() {
+    static const int mask = [] { const char * e = getenv("GGML_CUDA_HC_FUSE"); return e ? atoi(e) : 0xFF; }();
+    return mask;
+}
+
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
     const ggml_tensor * s = ggml_get_src_scale(mm, 0);
@@ -1972,6 +1978,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     }
 
     // scale_out*sigmoid(post) as the hc_post weights (qwen4exp hc_combine when inject was already scaled in hc_mix)
+    // (= upstream #33707, merged via #34062; p100-series ports it since v5.4x, off with GGML_CUDA_HC_FUSE bit 1 clear)
     std::initializer_list<enum ggml_op> hc_post_gate_ops_3 = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
     if (is_equal(hc_post_gate_ops_3, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
@@ -3917,7 +3924,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 3;
     }
 
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+    // p100-series: GGML_CUDA_HC_FUSE (bit mask, default all) -- qwen4exp hyper-connection fusions, A/B in one binary:
+    //   1 = SIGMOID -> SCALE -> HC_POST (upstream #33707)
+    if ((ggml_cuda_hc_fuse_mask() & 1) &&
+        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
     }
