@@ -1455,7 +1455,10 @@ static char * gp100_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
     off_s16 = GP100_OFF_S16;
     if (gp100_cache_enabled() && K * ncols <= GP100_ACT_CACHE_MAX_K) {
         gp100_act_cache & c = gp100_cache(ctx);
-        hit = c.src1 == src1 && c.data == src1->data && c.K == K && c.ncols == ncols && c.epoch == ctx.graph_epoch;
+        // a reshape/view at offset 0 of the cached tensor is the same activation (qwen4exp: the down matmul reads a reshape of the
+        // fused hc_post + norm output, ggml_cuda_gp100_act_cache_claim)
+        const bool same = c.src1 == src1 || (src1->view_src != nullptr && src1->view_src == c.src1 && src1->view_offs == 0);
+        hit = same && c.data == src1->data && c.K == K && c.ncols == ncols && c.epoch == ctx.graph_epoch;
         c.src1 = src1; c.data = src1->data; c.K = K; c.ncols = ncols; c.epoch = ctx.graph_epoch;
         base = c.buf;
     } else {
@@ -1680,6 +1683,19 @@ static __global__ void gp100_rms_norm_mul_prep(const float * __restrict__ x, con
     GGML_UNUSED_VARS(x, w, out, y, ys, s16, K, eps);
     NO_DEVICE_CODE;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+}
+
+char * ggml_cuda_gp100_act_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const int64_t K,
+                                       size_t * off_ys, size_t * off_s16) {
+    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL || !gp100_cache_enabled() || K % 32 != 0 ||
+        K > GP100_ACT_CACHE_MAX_K) {
+        return nullptr;
+    }
+    gp100_act_cache & c = gp100_cache(ctx);
+    c.src1 = key; c.data = key->data; c.K = K; c.ncols = 1; c.epoch = ctx.graph_epoch;
+    *off_ys  = GP100_OFF_YS;
+    *off_s16 = GP100_OFF_S16;
+    return c.buf;
 }
 
 bool ggml_cuda_gp100_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul) {
