@@ -1940,64 +1940,85 @@ void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x
 // hc stream. Bit-identical to the unfused ops by construction: the hc_post value is dsv4_hc_post_f32's expression, the norm is
 // rms_norm_f32's vec path with the SAME launch plan (block size, float4 per thread, block_reduce), and the activations are
 // gp100_prep_act's (32 values per warp, same shuffles) -- so the down matmul finds them in the GP100 cache and launches no prep.
-template <int vpt>
-static __global__ void hc_post_rms_mul_prep_f32(const float * __restrict__ x, const float * __restrict__ residual,
+template <int vpt, int HC>
+static __global__ void hc_post_rms_mul_prep_f32(const float * __restrict__ x, const float * residual,
         const float * __restrict__ post, const float gate_in, const float gate_out, float * res_out,
         const float * __restrict__ w, float * xn, const int n_embd, const float eps,
         half * __restrict__ y, float2 * __restrict__ ys, float * __restrict__ s16) {
 #if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    // ONE block for all HC streams: every input (x, residual, post) is read before the first store, so the outputs may reuse the
+    // inputs' memory (the allocator frees block_out and the old residual at hc_post). Thread tid owns float4 tid + k*bsz of every
+    // stream -- the same columns rms_norm_f32's vec path gives it per row, so each row's sum of squares is the same.
     extern __shared__ float hc_smem[];
-    float * s_sum = hc_smem;          // block_reduce scratch (32)
-    float * row   = hc_smem + 32;     // this stream's normalised row (n_embd)
-    const int c   = blockIdx.x;
+    float * s_sum = hc_smem;               // HC block_reduce scratch areas (32 each)
+    float * row   = hc_smem + 32*HC;       // the normalised rows (HC * n_embd)
     const int tid = threadIdx.x;
     const int bsz = blockDim.x;
     const int n4  = n_embd / 4;
 
-    float p = post[c];
-    p = gate_out * (1.0f / (1.0f + expf(-(gate_in * p))));
-
-    const float4 * x4 = (const float4 *) x;
-    const float4 * r4 = (const float4 *) (residual + (int64_t) c*n_embd);
-    float4       * o4 = (float4 *) (res_out + (int64_t) c*n_embd);
-    float4 xs[vpt];
-    float  tmp = 0.0f;
+    float p[HC];
+#pragma unroll
+    for (int c = 0; c < HC; c++) {
+        const float pc = post[c];
+        p[c] = gate_out * (1.0f / (1.0f + expf(-(gate_in * pc))));
+    }
+    float4 xs[HC][vpt];
 #pragma unroll
     for (int k = 0; k < vpt; k++) {
         const int i = tid + k*bsz;
         if (i < n4) {
-            const float4 a = x4[i];
-            const float4 r = r4[i];
-            float sx = a.x * p; sx += r.x;
-            float sy = a.y * p; sy += r.y;
-            float sz = a.z * p; sz += r.z;
-            float sw = a.w * p; sw += r.w;
-            xs[k] = make_float4(sx, sy, sz, sw);
-            o4[i] = xs[k];
-            tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+            const float4 a = ((const float4 *) x)[i];
+#pragma unroll
+            for (int c = 0; c < HC; c++) {
+                const float4 r = ((const float4 *) (residual + (int64_t) c*n_embd))[i];
+                float sx = a.x * p[c]; sx += r.x;
+                float sy = a.y * p[c]; sy += r.y;
+                float sz = a.z * p[c]; sz += r.z;
+                float sw = a.w * p[c]; sw += r.w;
+                xs[c][k] = make_float4(sx, sy, sz, sw);
+            }
         }
     }
-    tmp = block_reduce<block_reduce_method::SUM, 0>(tmp, s_sum);
-    const float scale = rsqrtf(tmp / n_embd + eps);
+    float tmp[HC];
 #pragma unroll
-    for (int k = 0; k < vpt; k++) {
-        const int i = tid + k*bsz;
-        if (i < n4) {
-            float4 r = make_float4(scale*xs[k].x, scale*xs[k].y, scale*xs[k].z, scale*xs[k].w);
-            const float4 m = ((const float4 *) (w + (int64_t) c*n_embd))[i];
-            r.x *= m.x; r.y *= m.y; r.z *= m.z; r.w *= m.w;
-            ((float4 *) (xn + (int64_t) c*n_embd))[i] = r;
-            ((float4 *) row)[i] = r;
+    for (int c = 0; c < HC; c++) {
+        tmp[c] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < vpt; k++) {
+            if (tid + k*bsz < n4) {
+                tmp[c] += xs[c][k].x*xs[c][k].x + xs[c][k].y*xs[c][k].y + xs[c][k].z*xs[c][k].z + xs[c][k].w*xs[c][k].w;
+            }
+        }
+    }
+    // the block_reduce calls also order every read above before the stores below
+#pragma unroll
+    for (int c = 0; c < HC; c++) {
+        tmp[c] = block_reduce<block_reduce_method::SUM, 0>(tmp[c], s_sum + 32*c);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int c = 0; c < HC; c++) {
+        const float scale = rsqrtf(tmp[c] / n_embd + eps);
+#pragma unroll
+        for (int k = 0; k < vpt; k++) {
+            const int i = tid + k*bsz;
+            if (i < n4) {
+                ((float4 *) (res_out + (int64_t) c*n_embd))[i] = xs[c][k];
+                float4 r = make_float4(scale*xs[c][k].x, scale*xs[c][k].y, scale*xs[c][k].z, scale*xs[c][k].w);
+                const float4 m = ((const float4 *) (w + (int64_t) c*n_embd))[i];
+                r.x *= m.x; r.y *= m.y; r.z *= m.z; r.w *= m.w;
+                ((float4 *) (xn + (int64_t) c*n_embd))[i] = r;
+                ((float4 *) (row + (int64_t) c*n_embd))[i] = r;
+            }
         }
     }
     __syncthreads();
 
-    // gp100_prep_act on this row: 32-value block b = c*ng + g, lane l = value g*32 + l
+    // gp100_prep_act over all HC rows: 32-value block b, lane l = value b*32 + l
     const int l  = tid % WARP_SIZE;
-    const int ng = n_embd / 32;
-    for (int g = tid / WARP_SIZE; g < ng; g += bsz / WARP_SIZE) {
-        const int   b = c*ng + g;
-        const float v = row[g*32 + l];
+    const int nb = HC * n_embd / 32;
+    for (int b = tid / WARP_SIZE; b < nb; b += bsz / WARP_SIZE) {
+        const float v = row[b*32 + l];
         float a = fabsf(v);
         float s = v;
 #pragma unroll
@@ -2073,9 +2094,13 @@ bool ggml_cuda_hc_post_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_
     memcpy(&eps, rms->op_params, sizeof(float));
     const float gate_in  = scale_in != nullptr ? ggml_get_op_params_f32(scale_in, 0) : 1.0f;
     const float gate_out = ggml_get_op_params_f32(scale_out, 0);
-    const size_t smem = (32 + n_embd) * sizeof(float);
-    auto kern = plan.vpt == 1 ? hc_post_rms_mul_prep_f32<1> : hc_post_rms_mul_prep_f32<2>;
-    kern<<<(unsigned) hc, plan.bs, smem, ctx.stream()>>>((const float *) x->data, (const float *) residual->data,
+    if (hc != 4 || (32*hc + n_embd*hc) * sizeof(float) > 48*1024) {
+        GGML_CUDA_HC_REFUSE("hc_post+norm: hc %lld / n_embd %lld do not fit one block\n", (long long) hc, (long long) n_embd);
+        return false;
+    }
+    const size_t smem = (32*hc + n_embd*hc) * sizeof(float);
+    auto kern = plan.vpt == 1 ? hc_post_rms_mul_prep_f32<1, 4> : hc_post_rms_mul_prep_f32<2, 4>;
+    kern<<<1, plan.bs, smem, ctx.stream()>>>((const float *) x->data, (const float *) residual->data,
         (const float *) post->data, gate_in, gate_out, (float *) hc_post->data, (const float *) w->data, (float *) mul->data,
         (int) n_embd, eps, (half *) base, (float2 *) (base + off_ys), (float *) (base + off_s16));
     return true;
