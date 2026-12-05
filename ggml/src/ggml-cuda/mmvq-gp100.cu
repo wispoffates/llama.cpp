@@ -1692,38 +1692,35 @@ static __global__ void gp100_rms_norm_mul_prep(const float * __restrict__ x, con
 // blocks), block 0 also stores the SCALE output (the inject rows are read by the next hc_post). Warp w of block b owns output
 // e = 4b + w: its R = HC rows are e + r*n_embd (the rows hc_pre combines), each dotted exactly as gp100_mmvq_b32<Q8_0> does
 // (same staging, same fp16 accumulation, same warp reduction), then lane 0 applies dsv4_hc_pre_f32<gated>'s collapse.
-template <int HC>
+template <int HC, int NB>
 static __global__ void __launch_bounds__(128) gp100_hc_up_q8_0(
-        const float * __restrict__ raw, const float scale_lo, const float bias_lo, float * __restrict__ scaled_out, const int n_raw,
-        const int n_lo, const void * __restrict__ vW, const int stride_row, const float * __restrict__ xn,
+        const float * __restrict__ raw, const float scale_lo, const float bias_lo, float * scaled_out, const int n_raw,
+        const void * __restrict__ vW, const int stride_row, const float * __restrict__ xn,
         float * __restrict__ dst, const int n_embd, const float pre_scale) {
 #if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
     typedef block_q8_0 block;
     constexpr int BS     = sizeof(block);
-    constexpr int SEG_U4 = 32 * BS / sizeof(uint4);
-    __shared__ uint4  stage[4][HC][SEG_U4 + 1];
-    __shared__ float  lo_s[32 * 32];
-    __shared__ __align__(16) half ysh[32 * 32];
-    __shared__ float2 yssh[32];
+    constexpr int SEG_U4 = 32 * BS / sizeof(uint4);   // gp100_mmvq_b32's stage width (lane offsets are the same)
+    constexpr int NU4    = (NB * BS + 15) / 16;        // what one row of NB blocks actually occupies
+    constexpr int n_lo   = NB * 32;
+    __shared__ uint4  stage[4][HC][NU4 + 1];
+    __shared__ __align__(16) half ysh[NB * 32];
+    __shared__ float2 yssh[NB];
 
     const int tid  = threadIdx.x;
     const int lane = tid % WARP_SIZE;
     const int warp = tid / WARP_SIZE;
 
-    // SCALE (scale_f32: scale * x + bias) and SILU, then gp100_prep_act on the n_lo values
-    for (int j = tid; j < n_raw; j += blockDim.x) {
-        const float v = scale_lo * raw[j] + bias_lo;
-        if (blockIdx.x == 0) {
-            scaled_out[j] = v;
-        }
-        if (j < n_lo) {
-            lo_s[j] = ggml_cuda_op_silu_single(v);
+    // the inject rows of the SCALE output (read later by the next hc_post): block 0 only, each value read before it is written
+    // by the same thread, so SCALE may run in place over the matmul output. No block reads raw[n_lo:] otherwise.
+    if (blockIdx.x == 0) {
+        for (int j = n_lo + tid; j < n_raw; j += blockDim.x) {
+            scaled_out[j] = scale_lo * raw[j] + bias_lo;
         }
     }
-    __syncthreads();
-    const int nb = n_lo / 32;
-    for (int b = warp; b < nb; b += 4) {
-        const float v = lo_s[b * 32 + lane];
+    // SCALE (scale_f32: scale * x + bias) -> SILU -> gp100_prep_act, one 32-value block per warp
+    for (int b = warp; b < NB; b += 4) {
+        const float v = ggml_cuda_op_silu_single(scale_lo * raw[b * 32 + lane] + bias_lo);
         float a = fabsf(v);
         float s = v;
 #pragma unroll
@@ -1749,49 +1746,39 @@ static __global__ void __launch_bounds__(128) gp100_hc_up_q8_0(
     if (e >= n_embd) {
         return;
     }
-    const uint4 * rowp[HC];
-#pragma unroll
-    for (int r = 0; r < HC; r++) {
-        rowp[r] = (const uint4 *) ((const block *) vW + (int64_t) (e + r * n_embd) * stride_row);
-    }
     float sum[HC];
 #pragma unroll
     for (int r = 0; r < HC; r++) {
         sum[r] = 0.0f;
     }
-    // one chunk of up to 32 blocks (n_lo <= 1024): gp100_mmvq_b32's c0 = 0 iteration
-    const int nblk = nb;
-    const int nu4  = (nblk * BS + 15) / 16;
-    uint4 v0[HC], v1[HC], v2[HC];
+    // gp100_mmvq_b32's c0 = 0 iteration (one chunk of NB <= 32 blocks)
+    uint4 v0[HC];
 #pragma unroll
     for (int r = 0; r < HC; r++) {
-        const uint4 * src = rowp[r];
-        v0[r] = lane      < nu4 ? __ldg(src + lane)      : make_uint4(0, 0, 0, 0);
-        v1[r] = lane + 32 < nu4 ? __ldg(src + lane + 32) : make_uint4(0, 0, 0, 0);
-        v2[r] = SEG_U4 > 64 && lane + 64 < nu4 ? __ldg(src + lane + 64) : make_uint4(0, 0, 0, 0);
+        const uint4 * src = (const uint4 *) ((const block *) vW + (int64_t) (e + r * n_embd) * stride_row);
+        v0[r] = lane < NU4 ? __ldg(src + lane) : make_uint4(0, 0, 0, 0);
     }
+    static_assert(NU4 <= 32, "one load per lane");
     __syncwarp();
 #pragma unroll
     for (int r = 0; r < HC; r++) {
-        stage[warp][r][lane] = v0[r];
-        if (lane + 32 < SEG_U4) {
-            stage[warp][r][lane + 32] = v1[r];
-        }
-        if (lane + 64 < SEG_U4) {
-            stage[warp][r][lane + 64] = v2[r];
+        if (lane < NU4 + 1) {
+            stage[warp][r][lane] = v0[r];   // lane NU4 stores the zero word the funnel shift of the last block may touch
         }
     }
     __syncwarp();
 
-    const int  b   = lane;
-    const bool act = lane < nblk;
+    const bool act = lane < NB;
     const uint4 zero4 = make_uint4(0, 0, 0, 0);
-    const uint4 * yp = (const uint4 *) (ysh + 32 * b);
+    const uint4 * yp = (const uint4 *) (ysh + 32 * (act ? lane : 0));
     const uint4 yv[4] = {act ? yp[0] : zero4, act ? yp[1] : zero4, act ? yp[2] : zero4, act ? yp[3] : zero4};
-    const float2 sc = act ? yssh[b] : make_float2(0.0f, 0.0f);
+    const float2 sc = act ? yssh[lane] : make_float2(0.0f, 0.0f);
     const half2 * Y = (const half2 *) yv;
 #pragma unroll
     for (int r = 0; r < HC; r++) {
+        if (!act) {
+            continue;
+        }
         const uint8_t  * bb  = (const uint8_t *) &stage[warp][r][0] + BS * lane;
         const uint32_t * w   = (const uint32_t *) ((uintptr_t) bb & ~(uintptr_t) 3);
         const uint32_t   shf = ((uintptr_t) bb & 3) * 8;
@@ -1808,9 +1795,7 @@ static __global__ void __launch_bounds__(128) gp100_hc_up_q8_0(
             acc = __hfma2(*(const half2 *) &p1, Y[2*k + 1], acc);
         }
         const float s = __half2float(__hadd(__low2half(acc), __high2half(acc)));
-        if (act) {
-            sum[r] = fmaf(__half2float(d), fmaf(s, sc.x, -128.0f * sc.y), sum[r]);
-        }
+        sum[r] = fmaf(__half2float(d), fmaf(s, sc.x, -128.0f * sc.y), sum[r]);
     }
 #pragma unroll
     for (int r = 0; r < HC; r++) {
@@ -1830,7 +1815,7 @@ static __global__ void __launch_bounds__(128) gp100_hc_up_q8_0(
         dst[e] = pre_scale * acc;
     }
 #else
-    GGML_UNUSED_VARS(raw, scale_lo, bias_lo, scaled_out, n_raw, n_lo, vW, stride_row, xn, dst, n_embd, pre_scale);
+    GGML_UNUSED_VARS(raw, scale_lo, bias_lo, scaled_out, n_raw, vW, stride_row, xn, dst, n_embd, pre_scale);
     NO_DEVICE_CODE;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
 }
@@ -1849,15 +1834,17 @@ bool ggml_cuda_gp100_hc_up(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const int64_t n_embd = x->ne[0];
     const int64_t hc     = x->ne[1];
     const int64_t T      = x->ne[2];
-    if (W->type != GGML_TYPE_Q8_0 || hc != 4 || T != 1 || n_lo % 256 != 0 || n_lo > 1024 || n_raw < n_lo || n_raw > 1024 ||
+    if (W->type != GGML_TYPE_Q8_0 || hc != 4 || T != 1 || n_lo != 256 || n_raw < n_lo || n_raw > 1024 ||
         W->ne[1] != hc * n_embd || n_embd % 4 != 0 || raw->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
         x->type != GGML_TYPE_F32 || hc_pre->type != GGML_TYPE_F32 || !ggml_is_contiguous(raw) || !ggml_is_contiguous(scale) ||
         !ggml_is_contiguous(x) || !ggml_is_contiguous(hc_pre) || (uintptr_t) W->data % 16 != 0 || W->nb[1] % 16 != 0 ||
         ggml_get_op_params_i32(hc_pre, 1) == 0) {
+        GGML_CUDA_HC_REFUSE("hc_up: shape/type (W %s %lld x %lld, hc %lld, T %lld, n_raw %lld)\n", ggml_type_name(W->type),
+            (long long) W->ne[0], (long long) W->ne[1], (long long) hc, (long long) T, (long long) n_raw);
         return false;
     }
-    gp100_hc_up_q8_0<4><<<(unsigned) ((n_embd + 3) / 4), 128, 0, ctx.stream()>>>((const float *) raw->data,
-        ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(scale, 1), (float *) scale->data, (int) n_raw, (int) n_lo,
+    gp100_hc_up_q8_0<4, 8><<<(unsigned) ((n_embd + 3) / 4), 128, 0, ctx.stream()>>>((const float *) raw->data,
+        ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(scale, 1), (float *) scale->data, (int) n_raw,
         W->data, (int) (W->nb[1] / ggml_type_size(W->type)), (const float *) x->data, (float *) hc_pre->data, (int) n_embd,
         ggml_get_op_params_f32(hc_pre, 0));
     return true;
