@@ -58,11 +58,15 @@ static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx,
         if ((has_in && scale_in->op != GGML_OP_SCALE) || sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
             scale_out->op != GGML_OP_SCALE || hc_post->op != GGML_OP_DSV4_HC_POST || rms->op != GGML_OP_RMS_NORM ||
             mul->op != GGML_OP_MUL) {
+            if (hc_post->op == GGML_OP_DSV4_HC_POST && sig->op == GGML_OP_UNARY) {
+                GGML_CUDA_HC_REFUSE("hc_post+norm: ops after hc_post are %s %s (in %d)\n", ggml_op_desc(rms), ggml_op_desc(mul), (int) has_in);
+            }
             continue;
         }
         if ((has_in && (sig->src[0] != scale_in || ggml_get_op_params_f32(scale_in, 1) != 0.0f)) || scale_out->src[0] != sig ||
             ggml_get_op_params_f32(scale_out, 1) != 0.0f || hc_post->src[2] != scale_out || rms->src[0] != hc_post ||
             (mul->src[0] != rms && mul->src[1] != rms)) {
+            GGML_CUDA_HC_REFUSE("hc_post+norm: edges\n");
             return 0;
         }
         const int n = k + 5;
@@ -71,8 +75,12 @@ static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx,
             ops.push_back(nd[j]->op);
         }
         const int outs[] = { i + k + 2, i + k + 4 };
-        if (!ggml_can_fuse_subgraph(cgraph, i, n, ops.data(), outs, 2) ||
-            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outs, 2, false, nullptr)) {
+        if (!ggml_can_fuse_subgraph(cgraph, i, n, ops.data(), outs, 2)) {
+            GGML_CUDA_HC_REFUSE("hc_post+norm: subgraph (uses outside / flags)\n");
+            return 0;
+        }
+        if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outs, 2, false, nullptr)) {
+            GGML_CUDA_HC_REFUSE("hc_post+norm: memory ranges overlap\n");
             return 0;
         }
         return ggml_cuda_hc_post_rms_mul_prep(*cuda_ctx, scale_in, scale_out, hc_post, rms, mul) ? n - 1 : 0;
@@ -128,6 +136,7 @@ static int ggml_cuda_try_fuse_hc_up(ggml_backend_cuda_context * cuda_ctx, ggml_c
         }
     }
     if (!ggml_can_fuse_subgraph(cgraph, i, n, ops.data(), outs.data(), (int) outs.size())) {
+        GGML_CUDA_HC_REFUSE("hc_up: subgraph (uses outside / flags)\n");
         return 0;
     }
     return ggml_cuda_gp100_hc_up(*cuda_ctx, scale, nullptr, mm, cgraph->nodes[j_pre]) ? n - 1 : 0;

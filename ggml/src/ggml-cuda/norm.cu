@@ -2038,27 +2038,34 @@ bool ggml_cuda_hc_post_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_
     const ggml_tensor * w        = mul->src[0] == rms ? mul->src[1] : mul->src[0];
     const int64_t n_embd = x->ne[0];
     const int64_t hc     = residual->ne[1];
-    if (hc_post->src[3] != nullptr || hc_post->ne[2] != 1 || x->ne[1] != 1 || rms->src[0] != hc_post ||
-        x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
-        hc_post->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(x) || !ggml_is_contiguous(residual) || !ggml_is_contiguous(post) || !ggml_is_contiguous(w) ||
-        !ggml_is_contiguous(hc_post) || !ggml_is_contiguous(mul) || ggml_nelements(post) != hc ||
-        !ggml_are_same_shape(w, mul) || !ggml_are_same_shape(mul, hc_post) || n_embd % 32 != 0) {
+    const int why = hc_post->src[3] != nullptr ? 1 : hc_post->ne[2] != 1 ? 2 : x->ne[1] != 1 ? 3 : rms->src[0] != hc_post ? 4 :
+        (x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+         hc_post->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) ? 5 :
+        !ggml_is_contiguous(x) ? 6 : !ggml_is_contiguous(residual) ? 7 : !ggml_is_contiguous(post) ? 8 : !ggml_is_contiguous(w) ? 9 :
+        !ggml_is_contiguous(hc_post) ? 10 : !ggml_is_contiguous(mul) ? 11 : ggml_nelements(post) != hc ? 12 :
+        !ggml_are_same_shape(w, mul) ? 13 : !ggml_are_same_shape(mul, hc_post) ? 14 : n_embd % 32 != 0 ? 15 : 0;
+    if (why) {
+        GGML_CUDA_HC_REFUSE("hc_post+norm: shape/type check %d (x %lld x %lld, w %lld x %lld x %lld, mul %lld x %lld x %lld)\n", why,
+            (long long) x->ne[0], (long long) x->ne[1], (long long) w->ne[0], (long long) w->ne[1], (long long) w->ne[2],
+            (long long) mul->ne[0], (long long) mul->ne[1], (long long) mul->ne[2]);
         return false;
     }
     for (const void * ptr : { x->data, residual->data, w->data, hc_post->data, mul->data }) {
         if ((uintptr_t) ptr % 16 != 0) {
+            GGML_CUDA_HC_REFUSE("hc_post+norm: an operand is not 16-byte aligned\n");
             return false;
         }
     }
     // the plan rms_norm_f32_try_vec makes for this RMS_NORM * gamma (rows_ok false: gamma has hc rows)
     const norm_plan plan = rms_norm_plan((int) (n_embd / 4), hc, false);
     if (plan.kind != norm_plan_kind::FIT || (plan.vpt != 1 && plan.vpt != 2)) {
+        GGML_CUDA_HC_REFUSE("hc_post+norm: norm plan kind %d vpt %d\n", (int) plan.kind, plan.vpt);
         return false;
     }
     size_t off_ys, off_s16;
     char * base = ggml_cuda_gp100_act_cache_claim(ctx, mul, n_embd*hc, &off_ys, &off_s16);
     if (base == nullptr) {
+        GGML_CUDA_HC_REFUSE("hc_post+norm: GP100 activation cache not available\n");
         return false;
     }
     float eps;
