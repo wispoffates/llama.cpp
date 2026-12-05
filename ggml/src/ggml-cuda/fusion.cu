@@ -37,71 +37,40 @@ static int ggml_cuda_hc_fuse_mask() {
     return mask;
 }
 
-static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph, int node_idx, int node_count, const int * out_nodes,
-                                                 int out_count, bool is_topk_moe, const ggml_tensor * src_may_alias);
-
-// [SCALE(in) ->] SIGMOID -> SCALE(out) -> DSV4_HC_POST -> [no-op views] -> RMS_NORM -> [views] -> MUL: one launch
-// (ggml_cuda_hc_post_rms_mul_prep). No-op nodes (views, reshapes) between the chain nodes are stepped over and left out of the
-// fused set. The hc_post output (the residual stream) and the MUL output stay graph outputs. Returns the extra nodes consumed
-// (up to the MUL), 0 = not fused.
+// DSV4_HC_POST -> [no-op views] -> RMS_NORM -> [no-op views] -> MUL(gamma): the norm, its gamma and the down matmul's GP100
+// activations in one launch (ggml_cuda_hc_rms_mul_prep), anchored at the RMS_NORM; hc_post itself runs before (fused by bit 1 or
+// not), so its output -- the residual stream, still live -- is a finished input. The MUL output stays a graph output. Returns the
+// extra nodes consumed (up to the MUL), 0 = not fused.
 static bool ggml_cuda_hc_noop(const ggml_tensor * t) {
     return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_NONE;
 }
 
-static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
-    ggml_tensor ** nd = cgraph->nodes;
-    // locate the chain: [SCALE] SIGMOID SCALE HC_POST, then the next compute nodes RMS_NORM and MUL
-    int idx[6];
-    int n = 0;
-    int j = i;
-    if (nd[j]->op == GGML_OP_SCALE) {
-        idx[n++] = j++;
-    }
-    if (j + 2 >= cgraph->n_nodes || nd[j]->op != GGML_OP_UNARY || ggml_get_unary_op(nd[j]) != GGML_UNARY_OP_SIGMOID ||
-        nd[j + 1]->op != GGML_OP_SCALE || nd[j + 2]->op != GGML_OP_DSV4_HC_POST) {
+static int ggml_cuda_try_fuse_hc_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
+    ggml_tensor ** nd  = cgraph->nodes;
+    const ggml_tensor * rms = nd[i];
+    if (rms->op != GGML_OP_RMS_NORM || rms->src[0]->op != GGML_OP_DSV4_HC_POST) {
         return 0;
     }
-    idx[n++] = j; idx[n++] = j + 1; idx[n++] = j + 2;
-    j += 3;
-    for (const ggml_op want : { GGML_OP_RMS_NORM, GGML_OP_MUL }) {
-        while (j < cgraph->n_nodes && ggml_cuda_hc_noop(nd[j])) {
-            j++;
-        }
-        if (j >= cgraph->n_nodes || nd[j]->op != want) {
-            GGML_CUDA_HC_REFUSE("hc_post+norm: after hc_post comes %s (wanted %s)\n", j < cgraph->n_nodes ? ggml_op_desc(nd[j]) : "end",
-                ggml_op_name(want));
-            return 0;
-        }
-        idx[n++] = j++;
+    int j = i + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_hc_noop(nd[j])) {
+        j++;
     }
-    const bool has_in = n == 6;
-    const ggml_tensor * scale_in  = has_in ? nd[idx[0]] : nullptr;
-    const ggml_tensor * sig       = nd[idx[n - 5]];
-    const ggml_tensor * scale_out = nd[idx[n - 4]];
-    ggml_tensor *       hc_post   = nd[idx[n - 3]];
-    const ggml_tensor * rms       = nd[idx[n - 2]];
-    ggml_tensor *       mul       = nd[idx[n - 1]];
-    if ((has_in && (sig->src[0] != scale_in || ggml_get_op_params_f32(scale_in, 1) != 0.0f)) || scale_out->src[0] != sig ||
-        ggml_get_op_params_f32(scale_out, 1) != 0.0f || hc_post->src[2] != scale_out || rms->src[0] != hc_post ||
-        (mul->src[0] != rms && mul->src[1] != rms)) {
-        GGML_CUDA_HC_REFUSE("hc_post+norm: edges (rms src %s %p hc_post %p)\n", ggml_op_desc(rms->src[0]), (void *) rms->src[0], (void *) hc_post);
+    if (j >= cgraph->n_nodes || nd[j]->op != GGML_OP_MUL || (nd[j]->src[0] != rms && nd[j]->src[1] != rms)) {
+        GGML_CUDA_HC_REFUSE("hc_norm: after the norm comes %s\n", j < cgraph->n_nodes ? ggml_op_desc(nd[j]) : "end");
         return 0;
     }
-    ggml_op ops[6];
-    for (int k = 0; k < n; k++) {
-        ops[k] = nd[idx[k]]->op;
-    }
-    const int outs[] = { idx[n - 3], idx[n - 1] };
-    if (!ggml_can_fuse_subgraph_ext(cgraph, idx, n, ops, outs, 2)) {
-        GGML_CUDA_HC_REFUSE("hc_post+norm: subgraph (uses outside / flags)\n");
+    ggml_tensor * mul = nd[j];
+    const int     idx[2] = { i, j };
+    const ggml_op ops[2] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const int     outs[] = { j };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idx, 2, ops, outs, 1)) {
+        GGML_CUDA_HC_REFUSE("hc_norm: subgraph (uses outside / flags)\n");
         return 0;
     }
-    // no memory-range check: the kernel is one block that reads every input before its first store, so the outputs may reuse
-    // the inputs' memory (they do: block_out and the old residual die at hc_post)
-    if (!ggml_cuda_hc_post_rms_mul_prep(*cuda_ctx, scale_in, scale_out, hc_post, rms, mul)) {
+    if (!ggml_cuda_hc_rms_mul_prep(*cuda_ctx, rms, mul)) {
         return 0;
     }
-    return idx[n - 1] - i;
+    return j - i;
 }
 
 // SCALE(down) -> [views] -> SILU(view lo) -> [reshape] -> MUL_MAT(w_up, silu) -> [reshapes] -> DSV4_HC_PRE(xn, gate): one launch
@@ -3750,6 +3719,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // p100-series (GGML_CUDA_HC_FUSE bit 2): qwen4exp hc_post output -> RMS_NORM * gamma + the down matmul's GP100 activations
+    if ((ggml_cuda_hc_fuse_mask() & 2) && node->op == GGML_OP_RMS_NORM) {
+        if (int n = ggml_cuda_try_fuse_hc_norm(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
     // p100-series: gemma4 layer tail + next attn_norm in one launch
     if (node->op == GGML_OP_RMS_NORM) {
         const int n_tail = ggml_cuda_layer_tail_try(*cuda_ctx, cgraph, i);
@@ -3851,13 +3827,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // p100-series (GGML_CUDA_HC_FUSE bit 4): the hc_mix tail SCALE -> SILU -> up matmul -> hc_pre in one launch
     if ((ggml_cuda_hc_fuse_mask() & 4) && node->op == GGML_OP_SCALE) {
         if (int n = ggml_cuda_try_fuse_hc_up(cuda_ctx, cgraph, i)) {
-            return n;
-        }
-    }
-
-    // p100-series (GGML_CUDA_HC_FUSE bit 2): the hc_post chain + the next RMS_NORM * gamma + the down matmul's GP100 activations
-    if (ggml_cuda_hc_fuse_mask() & 2) {
-        if (int n = ggml_cuda_try_fuse_hc_post_norm(cuda_ctx, cgraph, i)) {
             return n;
         }
     }
