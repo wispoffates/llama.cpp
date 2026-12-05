@@ -277,3 +277,12 @@ static __device__ int no_device_code(
 #else
 #define NO_DEVICE_CODE //GGML_ABORT("NO_DEVICE_CODE not valid in host code.")
 #endif // __CUDA_ARCH__
+
+
+// p100-series: GGML_CUDA_HC_DEBUG=1 logs why a qwen4exp hyper-connection fusion was refused (first 64 lines per process)
+static inline bool ggml_cuda_hc_debug_line() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_DEBUG"); return e && atoi(e) != 0; }();
+    static int n = 0;
+    return on && n++ < 64;
+}
+#define GGML_CUDA_HC_REFUSE(...) do { if (ggml_cuda_hc_debug_line()) { GGML_LOG_INFO("hc-fuse refused: " __VA_ARGS__); } } while (0)
