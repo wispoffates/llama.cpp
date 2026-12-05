@@ -2029,6 +2029,7 @@ static __global__ void hc_post_rms_mul_prep_f32(const float * __restrict__ x, co
 bool ggml_cuda_hc_post_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_in, const ggml_tensor * scale_out,
                                     ggml_tensor * hc_post, const ggml_tensor * rms, ggml_tensor * mul) {
     if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL || !rms_norm_vec_enabled()) {
+        GGML_CUDA_HC_REFUSE("hc_post+norm: not GP100 or the vec norm is off\n");
         return false;
     }
     const ggml_tensor * x        = hc_post->src[0];
