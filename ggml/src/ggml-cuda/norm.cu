@@ -1,4 +1,5 @@
 #include "norm.cuh"
+#include "mmvq-gp100.cuh"
 #include "unary.cuh"
 #include <cstdint>
 
@@ -1930,4 +1931,144 @@ void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x
     } else {
         l2_clip_f32_cuda<false, false>(x_d, w_d, f_d, d_d, ne00, ne01, ne02, ne03, s01, s02, s03, ws1, ws2, ws3, fs2, fs3, eps, s, b, stream);
     }
+}
+
+
+// ---- p100-series: qwen4exp hyper-connection HC_POST -> RMS_NORM -> MUL(gamma) -> [GP100 prep of the down matmul] in one launch ----
+// Design after stew675/llama-cpp-rdna-boosts block 0010 (hc-mix.cu, hc_mix_combine_rms_gamma_q8: the combine, the next grouped RMS
+// norm with its gamma and the matvec activations in one kernel); written here for our kernels. One token (decode); one block per
+// hc stream. Bit-identical to the unfused ops by construction: the hc_post value is dsv4_hc_post_f32's expression, the norm is
+// rms_norm_f32's vec path with the SAME launch plan (block size, float4 per thread, block_reduce), and the activations are
+// gp100_prep_act's (32 values per warp, same shuffles) -- so the down matmul finds them in the GP100 cache and launches no prep.
+template <int vpt>
+static __global__ void hc_post_rms_mul_prep_f32(const float * __restrict__ x, const float * __restrict__ residual,
+        const float * __restrict__ post, const float gate_in, const float gate_out, float * res_out,
+        const float * __restrict__ w, float * xn, const int n_embd, const float eps,
+        half * __restrict__ y, float2 * __restrict__ ys, float * __restrict__ s16) {
+#if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    extern __shared__ float hc_smem[];
+    float * s_sum = hc_smem;          // block_reduce scratch (32)
+    float * row   = hc_smem + 32;     // this stream's normalised row (n_embd)
+    const int c   = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int bsz = blockDim.x;
+    const int n4  = n_embd / 4;
+
+    float p = post[c];
+    p = gate_out * (1.0f / (1.0f + expf(-(gate_in * p))));
+
+    const float4 * x4 = (const float4 *) x;
+    const float4 * r4 = (const float4 *) (residual + (int64_t) c*n_embd);
+    float4       * o4 = (float4 *) (res_out + (int64_t) c*n_embd);
+    float4 xs[vpt];
+    float  tmp = 0.0f;
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*bsz;
+        if (i < n4) {
+            const float4 a = x4[i];
+            const float4 r = r4[i];
+            float sx = a.x * p; sx += r.x;
+            float sy = a.y * p; sy += r.y;
+            float sz = a.z * p; sz += r.z;
+            float sw = a.w * p; sw += r.w;
+            xs[k] = make_float4(sx, sy, sz, sw);
+            o4[i] = xs[k];
+            tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+        }
+    }
+    tmp = block_reduce<block_reduce_method::SUM, 0>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / n_embd + eps);
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*bsz;
+        if (i < n4) {
+            float4 r = make_float4(scale*xs[k].x, scale*xs[k].y, scale*xs[k].z, scale*xs[k].w);
+            const float4 m = ((const float4 *) (w + (int64_t) c*n_embd))[i];
+            r.x *= m.x; r.y *= m.y; r.z *= m.z; r.w *= m.w;
+            ((float4 *) (xn + (int64_t) c*n_embd))[i] = r;
+            ((float4 *) row)[i] = r;
+        }
+    }
+    __syncthreads();
+
+    // gp100_prep_act on this row: 32-value block b = c*ng + g, lane l = value g*32 + l
+    const int l  = tid % WARP_SIZE;
+    const int ng = n_embd / 32;
+    for (int g = tid / WARP_SIZE; g < ng; g += bsz / WARP_SIZE) {
+        const int   b = c*ng + g;
+        const float v = row[g*32 + l];
+        float a = fabsf(v);
+        float s = v;
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) {
+            a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, o));
+            s += __shfl_xor_sync(0xFFFFFFFF, s, o);
+        }
+        if (l % 16 == 0) {
+            s16[2 * b + l / 16] = s;
+        }
+        a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, 16));
+        s += __shfl_xor_sync(0xFFFFFFFF, s, 16);
+        int e = 0;
+        if (a > 0.0f) {
+            frexpf(a, &e);
+        }
+        const int kk = 15 - e;
+        y[b * 32 + l] = __float2half_rn(ldexpf(v, kk));
+        if (l == 0) {
+            ys[b] = make_float2(ldexpf(1.0f, 24 - kk), s);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, residual, post, gate_in, gate_out, res_out, w, xn, n_embd, eps, y, ys, s16);
+    NO_DEVICE_CODE;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+}
+
+bool ggml_cuda_hc_post_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_in, const ggml_tensor * scale_out,
+                                    ggml_tensor * hc_post, const ggml_tensor * rms, ggml_tensor * mul) {
+    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL || !rms_norm_vec_enabled()) {
+        return false;
+    }
+    const ggml_tensor * x        = hc_post->src[0];
+    const ggml_tensor * residual = hc_post->src[1];
+    const ggml_tensor * sig      = scale_out->src[0];
+    const ggml_tensor * post     = scale_in != nullptr ? scale_in->src[0] : sig->src[0];
+    const ggml_tensor * w        = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+    const int64_t n_embd = x->ne[0];
+    const int64_t hc     = residual->ne[1];
+    if (hc_post->src[3] != nullptr || hc_post->ne[2] != 1 || x->ne[1] != 1 || rms->src[0] != hc_post ||
+        x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+        hc_post->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(residual) || !ggml_is_contiguous(post) || !ggml_is_contiguous(w) ||
+        !ggml_is_contiguous(hc_post) || !ggml_is_contiguous(mul) || ggml_nelements(post) != hc ||
+        !ggml_are_same_shape(w, mul) || !ggml_are_same_shape(mul, hc_post) || n_embd % 32 != 0) {
+        return false;
+    }
+    for (const void * ptr : { x->data, residual->data, w->data, hc_post->data, mul->data }) {
+        if ((uintptr_t) ptr % 16 != 0) {
+            return false;
+        }
+    }
+    // the plan rms_norm_f32_try_vec makes for this RMS_NORM * gamma (rows_ok false: gamma has hc rows)
+    const norm_plan plan = rms_norm_plan((int) (n_embd / 4), hc, false);
+    if (plan.kind != norm_plan_kind::FIT || (plan.vpt != 1 && plan.vpt != 2)) {
+        return false;
+    }
+    size_t off_ys, off_s16;
+    char * base = ggml_cuda_gp100_act_cache_claim(ctx, mul, n_embd*hc, &off_ys, &off_s16);
+    if (base == nullptr) {
+        return false;
+    }
+    float eps;
+    memcpy(&eps, rms->op_params, sizeof(float));
+    const float gate_in  = scale_in != nullptr ? ggml_get_op_params_f32(scale_in, 0) : 1.0f;
+    const float gate_out = ggml_get_op_params_f32(scale_out, 0);
+    const size_t smem = (32 + n_embd) * sizeof(float);
+    auto kern = plan.vpt == 1 ? hc_post_rms_mul_prep_f32<1> : hc_post_rms_mul_prep_f32<2>;
+    kern<<<(unsigned) hc, plan.bs, smem, ctx.stream()>>>((const float *) x->data, (const float *) residual->data,
+        (const float *) post->data, gate_in, gate_out, (float *) hc_post->data, (const float *) w->data, (float *) mul->data,
+        (int) n_embd, eps, (half *) base, (float2 *) (base + off_ys), (float *) (base + off_s16));
+    return true;
 }

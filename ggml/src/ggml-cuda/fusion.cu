@@ -36,6 +36,49 @@ static int ggml_cuda_hc_fuse_mask() {
     return mask;
 }
 
+static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph, int node_idx, int node_count, const int * out_nodes,
+                                                 int out_count, bool is_topk_moe, const ggml_tensor * src_may_alias);
+
+// [SCALE(in) ->] SIGMOID -> SCALE(out) -> DSV4_HC_POST -> RMS_NORM -> MUL: one launch (ggml_cuda_hc_post_rms_mul_prep). The hc_post
+// output (the residual stream) and the MUL output stay graph outputs; returns the number of extra nodes consumed, 0 = not fused.
+static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
+    for (const bool has_in : { false, true }) {
+        const int k = has_in ? 1 : 0;           // offset of the SIGMOID
+        if (i + k + 4 >= cgraph->n_nodes) {
+            continue;
+        }
+        ggml_tensor ** nd = cgraph->nodes + i;
+        const ggml_tensor * scale_in  = has_in ? nd[0] : nullptr;
+        const ggml_tensor * sig       = nd[k];
+        const ggml_tensor * scale_out = nd[k + 1];
+        ggml_tensor *       hc_post   = nd[k + 2];
+        const ggml_tensor * rms       = nd[k + 3];
+        ggml_tensor *       mul       = nd[k + 4];
+        if ((has_in && scale_in->op != GGML_OP_SCALE) || sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+            scale_out->op != GGML_OP_SCALE || hc_post->op != GGML_OP_DSV4_HC_POST || rms->op != GGML_OP_RMS_NORM ||
+            mul->op != GGML_OP_MUL) {
+            continue;
+        }
+        if ((has_in && (sig->src[0] != scale_in || ggml_get_op_params_f32(scale_in, 1) != 0.0f)) || scale_out->src[0] != sig ||
+            ggml_get_op_params_f32(scale_out, 1) != 0.0f || hc_post->src[2] != scale_out || rms->src[0] != hc_post ||
+            (mul->src[0] != rms && mul->src[1] != rms)) {
+            return 0;
+        }
+        const int n = k + 5;
+        std::vector<ggml_op> ops;
+        for (int j = 0; j < n; j++) {
+            ops.push_back(nd[j]->op);
+        }
+        const int outs[] = { i + k + 2, i + k + 4 };
+        if (!ggml_can_fuse_subgraph(cgraph, i, n, ops.data(), outs, 2) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outs, 2, false, nullptr)) {
+            return 0;
+        }
+        return ggml_cuda_hc_post_rms_mul_prep(*cuda_ctx, scale_in, scale_out, hc_post, rms, mul) ? n - 1 : 0;
+    }
+    return 0;
+}
+
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
     const ggml_tensor * s = ggml_get_src_scale(mm, 0);
@@ -3793,6 +3836,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
         ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    // p100-series (GGML_CUDA_HC_FUSE bit 2): the hc_post chain + the next RMS_NORM * gamma + the down matmul's GP100 activations
+    if (ggml_cuda_hc_fuse_mask() & 2) {
+        if (int n = ggml_cuda_try_fuse_hc_post_norm(cuda_ctx, cgraph, i)) {
+            return n;
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {

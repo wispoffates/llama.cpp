@@ -25,3 +25,9 @@ bool ggml_cuda_gp100_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor *
 static inline bool ggml_cuda_gp100_mmvq_fusable_type(const ggml_type type) {
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q3_K;
 }
+
+// Claim the GP100 activation cache for `key` (one column of K values, the fp16 layout of gp100_prep_act): the caller's kernel
+// fills it on this stream, and the next GP100 matvec whose src1 is `key` (or a view of it at offset 0) skips its own prep.
+// Returns the buffer base (and the ys / s16 offsets) or nullptr when the cache can not take it.
+char * ggml_cuda_gp100_act_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * key, int64_t K,
+                                       size_t * off_ys, size_t * off_s16);
