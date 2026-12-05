@@ -1827,4 +1827,4 @@ static inline bool ggml_cuda_hc_debug_line() {
     static int n = 0;
     return on && n++ < 64;
 }
-#define GGML_CUDA_HC_REFUSE(...) do { if (ggml_cuda_hc_debug_line()) { GGML_LOG_INFO("hc-fuse refused: " __VA_ARGS__); } } while (0)
+#define GGML_CUDA_HC_REFUSE(...) do { if (ggml_cuda_hc_debug_line()) { fprintf(stderr, "hc-fuse refused: " __VA_ARGS__); } } while (0)   // stderr: llama-server drops ggml INFO logs

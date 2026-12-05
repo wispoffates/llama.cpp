@@ -40,52 +40,71 @@ static int ggml_cuda_hc_fuse_mask() {
 static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph, int node_idx, int node_count, const int * out_nodes,
                                                  int out_count, bool is_topk_moe, const ggml_tensor * src_may_alias);
 
-// [SCALE(in) ->] SIGMOID -> SCALE(out) -> DSV4_HC_POST -> RMS_NORM -> MUL: one launch (ggml_cuda_hc_post_rms_mul_prep). The hc_post
-// output (the residual stream) and the MUL output stay graph outputs; returns the number of extra nodes consumed, 0 = not fused.
+// [SCALE(in) ->] SIGMOID -> SCALE(out) -> DSV4_HC_POST -> [no-op views] -> RMS_NORM -> [views] -> MUL: one launch
+// (ggml_cuda_hc_post_rms_mul_prep). No-op nodes (views, reshapes) between the chain nodes are stepped over and left out of the
+// fused set. The hc_post output (the residual stream) and the MUL output stay graph outputs. Returns the extra nodes consumed
+// (up to the MUL), 0 = not fused.
+static bool ggml_cuda_hc_noop(const ggml_tensor * t) {
+    return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_NONE;
+}
+
 static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
-    for (const bool has_in : { false, true }) {
-        const int k = has_in ? 1 : 0;           // offset of the SIGMOID
-        if (i + k + 4 >= cgraph->n_nodes) {
-            continue;
-        }
-        ggml_tensor ** nd = cgraph->nodes + i;
-        const ggml_tensor * scale_in  = has_in ? nd[0] : nullptr;
-        const ggml_tensor * sig       = nd[k];
-        const ggml_tensor * scale_out = nd[k + 1];
-        ggml_tensor *       hc_post   = nd[k + 2];
-        const ggml_tensor * rms       = nd[k + 3];
-        ggml_tensor *       mul       = nd[k + 4];
-        if ((has_in && scale_in->op != GGML_OP_SCALE) || sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
-            scale_out->op != GGML_OP_SCALE || hc_post->op != GGML_OP_DSV4_HC_POST || rms->op != GGML_OP_RMS_NORM ||
-            mul->op != GGML_OP_MUL) {
-            if (hc_post->op == GGML_OP_DSV4_HC_POST && sig->op == GGML_OP_UNARY) {
-                GGML_CUDA_HC_REFUSE("hc_post+norm: ops after hc_post are %s %s (in %d)\n", ggml_op_desc(rms), ggml_op_desc(mul), (int) has_in);
-            }
-            continue;
-        }
-        if ((has_in && (sig->src[0] != scale_in || ggml_get_op_params_f32(scale_in, 1) != 0.0f)) || scale_out->src[0] != sig ||
-            ggml_get_op_params_f32(scale_out, 1) != 0.0f || hc_post->src[2] != scale_out || rms->src[0] != hc_post ||
-            (mul->src[0] != rms && mul->src[1] != rms)) {
-            GGML_CUDA_HC_REFUSE("hc_post+norm: edges\n");
-            return 0;
-        }
-        const int n = k + 5;
-        std::vector<ggml_op> ops;
-        for (int j = 0; j < n; j++) {
-            ops.push_back(nd[j]->op);
-        }
-        const int outs[] = { i + k + 2, i + k + 4 };
-        if (!ggml_can_fuse_subgraph(cgraph, i, n, ops.data(), outs, 2)) {
-            GGML_CUDA_HC_REFUSE("hc_post+norm: subgraph (uses outside / flags)\n");
-            return 0;
-        }
-        if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outs, 2, false, nullptr)) {
-            GGML_CUDA_HC_REFUSE("hc_post+norm: memory ranges overlap\n");
-            return 0;
-        }
-        return ggml_cuda_hc_post_rms_mul_prep(*cuda_ctx, scale_in, scale_out, hc_post, rms, mul) ? n - 1 : 0;
+    ggml_tensor ** nd = cgraph->nodes;
+    // locate the chain: [SCALE] SIGMOID SCALE HC_POST, then the next compute nodes RMS_NORM and MUL
+    int idx[6];
+    int n = 0;
+    int j = i;
+    if (nd[j]->op == GGML_OP_SCALE) {
+        idx[n++] = j++;
     }
-    return 0;
+    if (j + 2 >= cgraph->n_nodes || nd[j]->op != GGML_OP_UNARY || ggml_get_unary_op(nd[j]) != GGML_UNARY_OP_SIGMOID ||
+        nd[j + 1]->op != GGML_OP_SCALE || nd[j + 2]->op != GGML_OP_DSV4_HC_POST) {
+        return 0;
+    }
+    idx[n++] = j; idx[n++] = j + 1; idx[n++] = j + 2;
+    j += 3;
+    for (const ggml_op want : { GGML_OP_RMS_NORM, GGML_OP_MUL }) {
+        while (j < cgraph->n_nodes && ggml_cuda_hc_noop(nd[j])) {
+            j++;
+        }
+        if (j >= cgraph->n_nodes || nd[j]->op != want) {
+            GGML_CUDA_HC_REFUSE("hc_post+norm: after hc_post comes %s (wanted %s)\n", j < cgraph->n_nodes ? ggml_op_desc(nd[j]) : "end",
+                ggml_op_name(want));
+            return 0;
+        }
+        idx[n++] = j++;
+    }
+    const bool has_in = n == 6;
+    const ggml_tensor * scale_in  = has_in ? nd[idx[0]] : nullptr;
+    const ggml_tensor * sig       = nd[idx[n - 5]];
+    const ggml_tensor * scale_out = nd[idx[n - 4]];
+    ggml_tensor *       hc_post   = nd[idx[n - 3]];
+    const ggml_tensor * rms       = nd[idx[n - 2]];
+    ggml_tensor *       mul       = nd[idx[n - 1]];
+    if ((has_in && (sig->src[0] != scale_in || ggml_get_op_params_f32(scale_in, 1) != 0.0f)) || scale_out->src[0] != sig ||
+        ggml_get_op_params_f32(scale_out, 1) != 0.0f || hc_post->src[2] != scale_out || rms->src[0] != hc_post ||
+        (mul->src[0] != rms && mul->src[1] != rms)) {
+        GGML_CUDA_HC_REFUSE("hc_post+norm: edges (rms src %s %p hc_post %p)\n", ggml_op_desc(rms->src[0]), (void *) rms->src[0], (void *) hc_post);
+        return 0;
+    }
+    ggml_op ops[6];
+    for (int k = 0; k < n; k++) {
+        ops[k] = nd[idx[k]]->op;
+    }
+    const int outs[] = { idx[n - 3], idx[n - 1] };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idx, n, ops, outs, 2)) {
+        GGML_CUDA_HC_REFUSE("hc_post+norm: subgraph (uses outside / flags)\n");
+        return 0;
+    }
+    // the memory check walks a contiguous node range: the chain plus any no-op nodes between its members
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, idx[n - 1] - i + 1, outs, 2, false, nullptr)) {
+        GGML_CUDA_HC_REFUSE("hc_post+norm: memory ranges overlap\n");
+        return 0;
+    }
+    if (!ggml_cuda_hc_post_rms_mul_prep(*cuda_ctx, scale_in, scale_out, hc_post, rms, mul)) {
+        return 0;
+    }
+    return idx[n - 1] - i;
 }
 
 // SCALE(down) -> [views] -> SILU(view lo) -> [reshape] -> MUL_MAT(w_up, silu) -> [reshapes] -> DSV4_HC_PRE(xn, gate): one launch
