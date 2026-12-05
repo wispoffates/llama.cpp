@@ -1789,3 +1789,11 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
 // p100-series LRU fill overlap helpers (ggml-cuda.cu)
 void ggml_cuda_lru_ovl_join(ggml_backend_cuda_context & ctx);
 bool ggml_cuda_lru_ovl_reads_pool(const ggml_backend_cuda_context & ctx, const ggml_tensor * t);
+
+// p100-series: GGML_CUDA_HC_DEBUG=1 logs why a qwen4exp hyper-connection fusion was refused (first 64 lines per process)
+static inline bool ggml_cuda_hc_debug_line() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_DEBUG"); return e && atoi(e) != 0; }();
+    static int n = 0;
+    return on && n++ < 64;
+}
+#define GGML_CUDA_HC_REFUSE(...) do { if (ggml_cuda_hc_debug_line()) { GGML_LOG_INFO("hc-fuse refused: " __VA_ARGS__); } } while (0)
