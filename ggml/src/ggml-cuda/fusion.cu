@@ -96,11 +96,8 @@ static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx,
         GGML_CUDA_HC_REFUSE("hc_post+norm: subgraph (uses outside / flags)\n");
         return 0;
     }
-    // the memory check walks a contiguous node range: the chain plus any no-op nodes between its members
-    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, idx[n - 1] - i + 1, outs, 2, false, nullptr)) {
-        GGML_CUDA_HC_REFUSE("hc_post+norm: memory ranges overlap\n");
-        return 0;
-    }
+    // no memory-range check: the kernel is one block that reads every input before its first store, so the outputs may reuse
+    // the inputs' memory (they do: block_out and the old residual die at hc_post)
     if (!ggml_cuda_hc_post_rms_mul_prep(*cuda_ctx, scale_in, scale_out, hc_post, rms, mul)) {
         return 0;
     }
