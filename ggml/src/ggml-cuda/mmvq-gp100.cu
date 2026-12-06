@@ -1692,7 +1692,11 @@ static __global__ void gp100_rms_norm_mul_prep(const float * __restrict__ x, con
 // blocks), block 0 also stores the SCALE output (the inject rows are read by the next hc_post). Warp w of block b owns output
 // e = 4b + w: its R = HC rows are e + r*n_embd (the rows hc_pre combines), each dotted exactly as gp100_mmvq_b32<Q8_0> does
 // (same staging, same fp16 accumulation, same warp reduction), then lane 0 applies dsv4_hc_pre_f32<gated>'s collapse.
-template <int HC, int NB>
+// REMAP (default; GGML_CUDA_HC_UP_REMAP=0 = the original lane layout): HC * NB = 32 (row, block) dots, one per lane -- lane ->
+// row r = lane / NB, block = lane % NB -- instead of 8 live lanes walking the 4 rows in turn (24 lanes idle, a 4x longer chain).
+// Bit-identical: each (row, block) product is the same fmaf, and the old warp reduce xor 16, 8 only added +0.0 to lanes 0..7
+// before the xor 4, 2, 1 tree that each 8-lane group now runs on its own row. Recipe: Megla123/Scream-P100 hc "DUAL" (8a17783).
+template <int HC, int NB, bool REMAP>
 static __global__ void __launch_bounds__(128) gp100_hc_up_q8_0(
         const float * __restrict__ raw, const float scale_lo, const float bias_lo, float * scaled_out, const int n_raw,
         const void * __restrict__ vW, const int stride_row, const float * __restrict__ xn,
@@ -1768,6 +1772,40 @@ static __global__ void __launch_bounds__(128) gp100_hc_up_q8_0(
     }
     __syncwarp();
 
+    if constexpr (REMAP) {
+        static_assert(HC * NB == WARP_SIZE, "one (row, block) dot per lane");
+        const int rr = lane / NB;
+        const int bl = lane % NB;
+        const uint4 * yp = (const uint4 *) (ysh + 32 * bl);
+        const uint4 yv[4] = {yp[0], yp[1], yp[2], yp[3]};
+        const float2 sc = yssh[bl];
+        const half2 * Y = (const half2 *) yv;
+        const uint8_t  * bb  = (const uint8_t *) &stage[warp][rr][0] + BS * bl;
+        const uint32_t * w   = (const uint32_t *) ((uintptr_t) bb & ~(uintptr_t) 3);
+        const uint32_t   shf = ((uintptr_t) bb & 3) * 8;
+        const half       d   = __ushort_as_half((unsigned short) (__funnelshift_r(w[0], w[1], shf) & 0xFFFF));
+        const int      qo  = (shf + 16) / 32;
+        const uint32_t qsh = (shf + 16) % 32;
+        half2 acc = __float2half2_rn(0.0f);
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const uint32_t q  = __funnelshift_r(w[qo + k], w[qo + k + 1], qsh) ^ 0x80808080u;
+            const uint32_t p0 = __byte_perm(q, 0, 0x4140);
+            const uint32_t p1 = __byte_perm(q, 0, 0x4342);
+            acc = __hfma2(*(const half2 *) &p0, Y[2*k + 0], acc);
+            acc = __hfma2(*(const half2 *) &p1, Y[2*k + 1], acc);
+        }
+        const float s = __half2float(__hadd(__low2half(acc), __high2half(acc)));
+        float sr = fmaf(__half2float(d), fmaf(s, sc.x, -128.0f * sc.y), 0.0f);
+#pragma unroll
+        for (int o = NB / 2; o > 0; o >>= 1) {
+            sr += __shfl_xor_sync(0xFFFFFFFF, sr, o);
+        }
+#pragma unroll
+        for (int r = 0; r < HC; r++) {
+            sum[r] = __shfl_sync(0xFFFFFFFF, sr, r * NB);
+        }
+    } else {
     const bool act = lane < NB;
     const uint4 zero4 = make_uint4(0, 0, 0, 0);
     const uint4 * yp = (const uint4 *) (ysh + 32 * (act ? lane : 0));
@@ -1804,6 +1842,7 @@ static __global__ void __launch_bounds__(128) gp100_hc_up_q8_0(
             sum[r] += __shfl_xor_sync(0xFFFFFFFF, sum[r], o);
         }
     }
+    }   // REMAP
     if (lane == 0) {   // dsv4_hc_pre_f32<true>: x = xn [n_embd, HC], weights = the up rows
         float acc = 0.0f;
 #pragma unroll
@@ -1843,7 +1882,9 @@ bool ggml_cuda_gp100_hc_up(ggml_backend_cuda_context & ctx, const ggml_tensor * 
             (long long) W->ne[0], (long long) W->ne[1], (long long) hc, (long long) T, (long long) n_raw);
         return false;
     }
-    gp100_hc_up_q8_0<4, 8><<<(unsigned) ((n_embd + 3) / 4), 128, 0, ctx.stream()>>>((const float *) raw->data,
+    static const bool remap = getenv("GGML_CUDA_HC_UP_REMAP") == nullptr || atoi(getenv("GGML_CUDA_HC_UP_REMAP")) != 0;
+    auto kern = remap ? gp100_hc_up_q8_0<4, 8, true> : gp100_hc_up_q8_0<4, 8, false>;
+    kern<<<(unsigned) ((n_embd + 3) / 4), 128, 0, ctx.stream()>>>((const float *) raw->data,
         ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(scale, 1), (float *) scale->data, (int) n_raw,
         W->data, (int) (W->nb[1] / ggml_type_size(W->type)), (const float *) x->data, (float *) hc_pre->data, (int) n_embd,
         ggml_get_op_params_f32(hc_pre, 0));
