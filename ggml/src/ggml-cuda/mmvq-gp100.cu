@@ -592,16 +592,19 @@ static __device__ __forceinline__ float gp100_s8_f(const uint32_t w, const int s
 // each), so short-K experts (ffn_down, K = 512 = 2 super-blocks) keep all 32 lanes busy.
 // DIRECT: no staging; every lane reads its 34 bytes of the block straight from global memory with 4-byte loads. The
 // MUL_MAT_ID launcher uses GS = 2 + DIRECT for short K and the staged GS = 4 form elsewhere.
+// GS = 1 (+ DIRECT): four row sets of 8 lanes, for K = ONE super-block (Qwen4's routed ffn_down under -sm tensor: 512 / 2 cards);
+// GS = 2 there left every second 8-lane group loading a block it then dropped. Same per-row reduce tree (xor 4, 2, 1; GS = 2 only
+// added +0.0 at xor 8 first), so the sums are bit-identical.
 template <int R, bool GLU, int GS = 4, bool DIRECT = false>
 static __device__ __forceinline__ void gp100_mmvq_q6_K_impl(
         const void * __restrict__ vW, const void * __restrict__ vG, const half * __restrict__ y, const float2 * __restrict__ ys, const float * __restrict__ s16,
         float * __restrict__ dst, const int nrows, const int nsb, const int stride_row) {
 #if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
-    static_assert(GS == 4 || GS == 2, "GS must be 4 or 2");
+    static_assert(GS == 4 || GS == 2 || GS == 1, "GS must divide 4");
     constexpr int RT   = GLU ? 2*R : R; // with GLU: R rows of ffn_up, then the same R rows of ffn_gate
     constexpr int NSET = 4 / GS;        // row sets per warp
     constexpr int NS   = NSET * RT;     // staged rows per warp
-    constexpr int STAGE_U4 = GS == 4 ? 56 : 29; // >= (15 + GS*210 + 15) / 16
+    constexpr int STAGE_U4 = GS == 4 ? 56 : GS == 2 ? 29 : 15; // >= (15 + GS*210 + 15) / 16
     __shared__ uint4 stage[DIRECT ? 1 : 4][DIRECT ? 1 : NS][DIRECT ? 1 : STAGE_U4];
 
     const int lane = threadIdx.x % WARP_SIZE;
@@ -751,17 +754,17 @@ static __device__ __forceinline__ void gp100_mmvq_q6_K_impl(
 
     if constexpr (GS == 4) {
         gp100_store<R, GLU>(sum, dst, row0, nrows, lane);
-    } else { // reduce within each row set's 16 lanes
+    } else { // reduce within each row set's 8*GS lanes
 #pragma unroll
         for (int r = 0; r < RT; r++) {
 #pragma unroll
-            for (int o = 8; o > 0; o >>= 1) {
+            for (int o = 4 * GS; o > 0; o >>= 1) {
                 sum[r] += __shfl_xor_sync(0xFFFFFFFF, sum[r], o);
             }
         }
 #pragma unroll
         for (int r = 0; r < R; r++) {
-            if (lane % 16 == 0 && row0 + r < nrows) {
+            if (lane % (8 * GS) == 0 && row0 + r < nrows) {
                 dst[row0 + r] = GLU ? ggml_cuda_op_silu_single(sum[R + r]) * sum[r] : sum[r];
             }
         }
@@ -1533,14 +1536,34 @@ bool ggml_cuda_gp100_mmvq_id_supported(const int cc, const ggml_tensor * src0, c
            (uintptr_t) src0->data % 16 == 0; // Q6_K rows are staged, so only 2-byte aligned rows are needed
 }
 
+// MUL_MAT_ID with K = one super-block (Qwen4 routed ffn_down per card under -sm tensor): GGML_CUDA_ID_GS1 = 0 -> GS = 2 (v5.51),
+// 1 -> GS = 1 with the same rows per lane (half the blocks), 2 (default) -> GS = 1 with half the rows per lane (same grid as
+// GS = 2). All three are bit-identical (per-row sums do not depend on R or on the row sets per warp).
+static int gp100_id_gs1_mode() {
+    static const int mode = [] { const char * e = getenv("GGML_CUDA_ID_GS1"); return e ? atoi(e) : 2; }();
+    return mode;
+}
+
 template <ggml_type type, int R, bool GLU>
 static void gp100_launch_id(const ggml_tensor * src0, const void * G, const half * y, const float2 * ys, const float * s16, float * dst,
                             const int32_t * ids, const int n_used, const int ncols_y, const int64_t stride_dst, cudaStream_t stream) {
     const int nrows = src0->ne[1];
     const dim3 grid((nrows + 4*R - 1) / (4*R), n_used);
-    // short K: 2 row sets per warp (GGML_CUDA_HYBRID_ID_GS=4 turns it off)
+    // short K: 2 row sets per warp (GGML_CUDA_HYBRID_ID_GS=4 turns it off); K = one super-block: 4 row sets of 8 lanes
+    // (gp100_id_gs1_mode() != 0)
     static const bool gs_off = [] { const char * e = getenv("GGML_CUDA_HYBRID_ID_GS"); return e && e[0] == '4'; }();
     const int nsb = src0->ne[0] / QK_K;
+    if (nsb == 1 && !gs_off && gp100_id_gs1_mode() != 0) {
+        const dim3 grid1((nrows + 16*R - 1) / (16*R), n_used);
+        if constexpr (type == GGML_TYPE_Q6_K) {
+            gp100_mmvq_q6_K_id<R, GLU, 1, true><<<grid1, 128, 0, stream>>>((const char *) src0->data, (const char *) G, y, ys, s16, dst, ids,
+                nrows, nsb, src0->nb[1] / ggml_type_size(type), src0->nb[2], ncols_y, stride_dst);
+        } else {
+            gp100_mmvq_kq_id<type, R, GLU, 1><<<grid1, 128, 0, stream>>>((const char *) src0->data, (const char *) G, y, ys, dst, ids, nrows,
+                nsb, src0->nb[1] / ggml_type_size(type), src0->nb[2], ncols_y, stride_dst);
+        }
+        return;
+    }
     if constexpr (type == GGML_TYPE_Q6_K) {
         // short K (ffn_down, 8 of 256 experts, us): staged 4 groups 36.0 -> staged 2 row sets 29.2 -> unstaged 2 row sets 25.4.
         // Unstaged loses at long K (2048: 23.6 vs 22.5 staged), so the staged kernel keeps that case.
@@ -1575,6 +1598,9 @@ static void gp100_dispatch_id(const ggml_tensor * src0, const void * G, const ha
         R = R == 0 ? (GLU ? 2 : 4) : std::min(R, GLU ? 2 : 4); // shared staging
     } else if (R == 0) {
         R = nrows < 2048 ? (GLU ? 1 : 2) : (GLU ? 4 : 8);
+    }
+    if (src0->ne[0] == QK_K && gp100_id_gs1_mode() == 2) {
+        R = std::max(1, R / 2);   // GS = 1 keeps GS = 2's rows per warp and grid
     }
     switch (R) {
         case 1:  gp100_launch_id<type, 1, GLU>(src0, G, y, ys, s16, dst, ids, n_used, ncols_y, stride_dst, stream); break;
