@@ -142,6 +142,12 @@ static __global__ void __launch_bounds__(MMVQ_LB_WPB*32) mmvq_lb(
     }
     ggml_cuda_pdl_sync();
     if (ID) {
+        if (ids[slot] < 0) {   // skipped slot (id -1, #33618): the rows this warp stores are zero
+            if (lane < MMVQ_LB_RPW && r0 + lane < M) {
+                Y[(int64_t) slot*sy + r0 + lane] = 0.0f;
+            }
+            return;
+        }
         W += (int64_t) ids[slot]*expert_bytes;
     }
     X += (int64_t) (nxr == 1 ? 0 : slot)*sx;
