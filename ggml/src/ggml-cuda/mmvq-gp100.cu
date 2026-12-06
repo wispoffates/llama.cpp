@@ -1097,7 +1097,10 @@ template <> struct gp100_b32<GGML_TYPE_IQ4_NL> { typedef block_iq4_nl block; };
 
 // KS: how many of the block's four warps cooperate on one row group, each taking every KS-th chunk of K.
 // KS = 1 is one warp per R rows over the whole K; KS = 4 shortens that chain fourfold for short matrices.
-template <ggml_type type, int R, bool GLU, int KS>
+// PF (prefetch, the K-split form only): a warp's NEXT chunk is loaded into registers before the current chunk's dot, so its
+// weights are in flight during the dot instead of after it (the qwen4 hc down matvec walks 2 chunks per warp). Same chunk
+// order, same per-lane sums -> bit-identical. Idea after Scream-P100's "every share's weights in flight" (8a17783).
+template <ggml_type type, int R, bool GLU, int KS, bool PF = false>
 static __global__ void __launch_bounds__(128) gp100_mmvq_b32(
         const void * __restrict__ vW, const void * __restrict__ vG, const half * __restrict__ y, const float2 * __restrict__ ys, const float * __restrict__ s16,
         float * __restrict__ dst, const int nrows, const int nsb, const int stride_row) {
@@ -1128,17 +1131,37 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_b32(
         sum[r] = 0.0f;
     }
 
+    auto load_chunk = [&](const int c, uint4 * l0, uint4 * l1, uint4 * l2) {
+        const int b0c  = c * 32;
+        const int nu4c = (min(nb - b0c, 32) * BS + 15) / 16;
+#pragma unroll
+        for (int r = 0; r < RT; r++) {
+            const uint4 * src = rowp[r] + b0c * BS / 16;
+            l0[r] = lane      < nu4c ? __ldg(src + lane)      : make_uint4(0, 0, 0, 0);
+            l1[r] = lane + 32 < nu4c ? __ldg(src + lane + 32) : make_uint4(0, 0, 0, 0);
+            l2[r] = SEG_U4 > 64 && lane + 64 < nu4c ? __ldg(src + lane + 64) : make_uint4(0, 0, 0, 0);
+        }
+    };
+    uint4 n0[PF ? RT : 1], n1[PF ? RT : 1], n2[PF ? RT : 1]; // PF: the next chunk, already in flight
+    if constexpr (PF) {
+        if ((warp % KS) * 32 < nb) {
+            load_chunk(warp % KS, n0, n1, n2);
+        }
+    }
     for (int c0 = warp % KS; c0 * 32 < nb; c0 += KS) {
         const int b0   = c0 * 32;
         const int nblk = min(nb - b0, 32);
-        const int nu4  = (nblk * BS + 15) / 16;
         uint4 v0[RT], v1[RT], v2[RT];
+        if constexpr (PF) {
 #pragma unroll
-        for (int r = 0; r < RT; r++) {
-            const uint4 * src = rowp[r] + b0 * BS / 16;
-            v0[r] = lane      < nu4 ? __ldg(src + lane)      : make_uint4(0, 0, 0, 0);
-            v1[r] = lane + 32 < nu4 ? __ldg(src + lane + 32) : make_uint4(0, 0, 0, 0);
-            v2[r] = SEG_U4 > 64 && lane + 64 < nu4 ? __ldg(src + lane + 64) : make_uint4(0, 0, 0, 0);
+            for (int r = 0; r < RT; r++) {
+                v0[r] = n0[r]; v1[r] = n1[r]; v2[r] = n2[r];
+            }
+            if ((c0 + KS) * 32 < nb) {
+                load_chunk(c0 + KS, n0, n1, n2);
+            }
+        } else {
+            load_chunk(c0, v0, v1, v2);
         }
         __syncwarp();
 #pragma unroll
@@ -1301,6 +1324,12 @@ static int gp100_rows_override(const int nrows, const bool glu) {
     return 0;
 }
 
+// GGML_CUDA_B32_PF=0: the K-split Q8_0 / IQ4_NL matvec loads each chunk only when it reaches it (v5.51)
+static bool gp100_b32_prefetch() {
+    static const bool on = getenv("GGML_CUDA_B32_PF") == nullptr || atoi(getenv("GGML_CUDA_B32_PF")) != 0;
+    return on;
+}
+
 template <bool GLU, int R>
 static void gp100_dispatch_r(const ggml_type type, const void * W, const void * G, const half * y, const float2 * ys,
                              const float * s16, float * dst, const int nrows, const int nsb, const int stride_row, cudaStream_t stream) {
@@ -1309,7 +1338,9 @@ static void gp100_dispatch_r(const ggml_type type, const void * W, const void * 
 // quarters the serial walk over K. 2048 is the same row count at which R already drops to 1.
 #define GP100_LAUNCH_B32(T)                                                                                   \
     do {                                                                                                      \
-        if (nrows < 2048) {                                                                                   \
+        if (nrows < 2048 && (GLU ? 2*R : R) <= 2 && gp100_b32_prefetch()) {                                  \
+            gp100_launch<(gp100_mmvq_b32<T, R, GLU, 4, (GLU ? 2*R : R) <= 2>), R, 4>(W, G, y, ys, s16, dst, nrows, nsb, stride_row, stream); \
+        } else if (nrows < 2048) {                                                                            \
             gp100_launch<(gp100_mmvq_b32<T, R, GLU, 4>), R, 4>(W, G, y, ys, s16, dst, nrows, nsb, stride_row, stream); \
         } else {                                                                                              \
             gp100_launch<(gp100_mmvq_b32<T, R, GLU, 1>), R>(W, G, y, ys, s16, dst, nrows, nsb, stride_row, stream);    \
@@ -1538,7 +1569,8 @@ bool ggml_cuda_gp100_mmvq_id_supported(const int cc, const ggml_tensor * src0, c
 
 // MUL_MAT_ID with K = one super-block (Qwen4 routed ffn_down per card under -sm tensor): GGML_CUDA_ID_GS1 = 0 -> GS = 2 (v5.51),
 // 1 -> GS = 1 with the same rows per lane (half the blocks), 2 (default) -> GS = 1 with half the rows per lane (same grid as
-// GS = 2). All three are bit-identical (per-row sums do not depend on R or on the row sets per warp).
+// GS = 2), 3 -> Q6_K as 1, K-quants as 2 (GS1 census: Q6_K down 14.3 us at 1 vs 16.7 at 2, Q5_K 13.3 vs 10.7).
+// All are bit-identical (per-row sums do not depend on R or on the row sets per warp).
 static int gp100_id_gs1_mode() {
     static const int mode = [] { const char * e = getenv("GGML_CUDA_ID_GS1"); return e ? atoi(e) : 2; }();
     return mode;
@@ -1599,7 +1631,7 @@ static void gp100_dispatch_id(const ggml_tensor * src0, const void * G, const ha
     } else if (R == 0) {
         R = nrows < 2048 ? (GLU ? 1 : 2) : (GLU ? 4 : 8);
     }
-    if (src0->ne[0] == QK_K && gp100_id_gs1_mode() == 2) {
+    if (src0->ne[0] == QK_K && (gp100_id_gs1_mode() == 2 || (gp100_id_gs1_mode() == 3 && type != GGML_TYPE_Q6_K))) {
         R = std::max(1, R / 2);   // GS = 1 keeps GS = 2's rows per warp and grid
     }
     switch (R) {
