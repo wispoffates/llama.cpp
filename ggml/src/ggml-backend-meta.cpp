@@ -2117,6 +2117,13 @@ struct ggml_backend_meta_context {
         // the AR -> ADD -> norm chain (qwen35moe) measured 0.6 % slower fused (one block per row pumps the P2P writes);
         // GGML_META_AR_NORM=2 fuses it too
         bool ar_norm_add_first = false;
+        // after each thread enqueues its half of the in-kernel AllReduce, both meet at the host barrier before either issues
+        // more. Without it a thread that ran ahead could make a context-synchronizing driver call (a lazy module load on a
+        // kernel's first launch -- production runs CUDA's default lazy loading --, a cudaMalloc, a VMM map) while its GPU spins
+        // in the AllReduce for the peer, under the driver lock the peer's thread needs to enqueue its half: a permanent hang,
+        // one GPU at 100 %, the other idle (Kmic-68 OPTLOG 352, 11-22). With both halves enqueued first, the peer GPU always
+        // gets there without host help. GGML_META_AR_FENCE=0 disables (measurement only).
+        bool ar_fence = true;
         // GGML_META_AR_STATS=1: per-rank counts printed at teardown (fused AllReduce, + norm chain, peer copy + ADD)
         bool                 stats = false;
         std::atomic<int64_t> n_ar{0}, n_ar_norm{0}, n_copy{0};
@@ -2272,6 +2279,7 @@ struct ggml_backend_meta_context {
                 disp.spin_us = atoll(env_spin);
             }
             disp.stats = getenv("GGML_META_AR_STATS") != nullptr && atoi(getenv("GGML_META_AR_STATS")) != 0;
+            disp.ar_fence = getenv("GGML_META_AR_FENCE") == nullptr || atoi(getenv("GGML_META_AR_FENCE")) != 0;
             const char * env_ar = getenv("GGML_META_AR");
             if (env_ar == nullptr || atoi(env_ar) != 0) {
                 ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
@@ -3118,6 +3126,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     }
                     if (backend_ctx->disp.stats) {
                         backend_ctx->disp.n_ar++;
+                    }
+                    if (backend_ctx->disp.ar_fence) {
+                        backend_ctx->disp.barrier();   // both halves enqueued before either thread issues more (see ar_fence)
                     }
                     continue;
                 }
