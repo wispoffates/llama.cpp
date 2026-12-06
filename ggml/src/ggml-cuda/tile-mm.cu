@@ -486,6 +486,23 @@ static __global__ void tile_mm_id_tiles(const int32_t * __restrict__ ids, const 
     *ntiles = k;
 }
 
+// MUL_MAT_ID skipped slots (id -1, #33618): their dst rows are zero. On a prep-cache miss mm_ids_helper writes them; a cache hit
+// skips the helper, so this kernel does it (no tile covers a skipped slot: tile_mm_id_tiles starts the experts after them)
+static __global__ void tile_mm_id_zero_skipped(const int32_t * __restrict__ ids, const int si1, const int n_tokens, const int n_used,
+                                               float * __restrict__ dst, const int M, const int64_t s_slot, const int64_t s_tok) {
+    for (int it = blockIdx.x; it < n_tokens; it += gridDim.x) {
+        for (int iex = 0; iex < n_used; ++iex) {
+            if (ids[it*si1 + iex] >= 0) {
+                continue;
+            }
+            float * row = dst + it*s_tok + iex*s_slot;
+            for (int i = threadIdx.x; i < M; i += blockDim.x) {
+                row[i] = 0.0f;
+            }
+        }
+    }
+}
+
 // dst[n][m] (row stride sd floats) = sum over the splits, in a fixed order
 static __global__ void tile_mm_reduce(const float * __restrict__ P, float * __restrict__ D, const int M, const int N,
                                         const int64_t sd, const int splits) {
@@ -841,11 +858,17 @@ bool ggml_cuda_tile_mm_id_try(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (!hit) {
         ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), max_tiles); // filled by the helper, unused here
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1, ids_dst, tile_spec.get(), (int) n_experts, (int) n_tokens,
-                                       (int) n_used, (int) nch, bn, si1, sis1, /*write_inverse =*/ false, stream);
+                                       (int) n_used, (int) nch, bn, si1, sis1, /*write_inverse =*/ false,
+                                       (float *) dst->data, (int) M, (int64_t) (dst->nb[1]/sizeof(float)), (int64_t) (dst->nb[2]/sizeof(float)), stream);
         tile_mm_id_tiles<<<1, 256, (n_experts + 1)*sizeof(int), stream>>>((const int32_t *) ids->data, si1, (int) n_tokens, (int) n_used,
                                        (int) n_experts, bn, bounds, tiles + 1, tiles);
         const dim3 pb(WARP_SIZE, 4), pg((nwin + 3)/4, (unsigned) total);
         tile_mm_prep<<<pg, pb, 0, stream>>>((const float *) src1->data, sx1, ids_src1, xs, sc, (int) K, nwin);
+    } else {
+        // prep-cache hit (same ids + activations as the previous MUL_MAT_ID): the helper did not run for THIS dst
+        const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+        tile_mm_id_zero_skipped<<<(unsigned) std::min<int64_t>(n_tokens, nsm), 128, 0, stream>>>((const int32_t *) ids->data, si1, (int) n_tokens,
+            (int) n_used, (float *) dst->data, (int) M, (int64_t) (dst->nb[1]/sizeof(float)), (int64_t) (dst->nb[2]/sizeof(float)));
     }
     tile_mm_params prm = {};
     prm.W = src0->data; prm.row_bytes = (int64_t) src0->nb[1]; prm.expert_bytes = (int64_t) src0->nb[2];
