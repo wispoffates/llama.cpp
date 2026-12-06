@@ -1574,7 +1574,16 @@ static __global__ void mul_mat_vec_q_moe_sk(
     const uint32_t channel_dst = blockIdx.y;
 
     ggml_cuda_pdl_sync();
-    const uint32_t channel_x = ids[channel_dst + token_idx * ids_stride];
+    const int32_t id = ids[channel_dst + token_idx * ids_stride];
+    if (id < 0) { // skipped slot (id -1, #33618): the block's rows of the result are zero
+        for (int r = threadIdx.x; r < RPB; r += warp_size) {
+            if (uint32_t(row0 + r) < nrows_x) {
+                dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + r] = 0.0f;
+            }
+        }
+        return;
+    }
+    const uint32_t channel_x = id;
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;

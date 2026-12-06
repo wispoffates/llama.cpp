@@ -143,6 +143,15 @@ static __global__ void __launch_bounds__(WPB*32) mmvq_h1_q(
         return;   // no block-wide barriers below
     }
     const int slot = blockIdx.y;
+    if constexpr (ID) {   // skipped slot (id -1, #33618): the rows this warp stores are zero, no weight is read
+        const int64_t tz = MT ? (int64_t) blockIdx.z : 0;
+        if (ids[tz*ids_s1 + slot] < 0) {
+            if (lane < RPW && r0 + lane < M) {
+                Y[tz*syt + (int64_t) slot*sy + r0 + lane] = 0.0f;
+            }
+            return;
+        }
+    }
     if constexpr (MT) {
         const int t = blockIdx.z;
         ids += t*ids_s1;
@@ -1571,6 +1580,14 @@ static __global__ void __launch_bounds__(RB) mmvq_h1s_id(
     const int c0 = blockIdx.x*cpb;
     const int nchunks = (M + RB - 1)/RB;
     const int c_end = min(c0 + cpb, nchunks);
+    if (ids[slot] < 0) {   // skipped slot (id -1, #33618): this block's rows are zero (block-uniform return, no barrier crossed)
+        for (int c = c0; c < c_end; ++c) {
+            if (tid < min(RB, M - c*RB)) {
+                dst[slot*sy + c*RB + tid] = 0.0f;
+            }
+        }
+        return;
+    }
     const uint8_t * wexp = W + (int64_t) ids[slot]*nb2;
 
     constexpr int MAXU = (14*128)/RB < 28 ? (14*128)/RB : 28;   // uint4 per thread per chunk (K 384 at RB 128 needs 13.5)
@@ -1731,6 +1748,12 @@ static __global__ void __launch_bounds__(128) mmvq_h1s7_id(
         }
     }
     const int row0 = (blockIdx.x*WPB + wid)*NG*GROWS;
+    if (ids[slot] < 0) {   // skipped slot (id -1, #33618): this warp's rows are zero (block-uniform return)
+        for (int r = row0 + lane; r < min(row0 + NG*GROWS, M); r += 32) {
+            dst[slot*sy + r] = 0.0f;
+        }
+        return;
+    }
     const uint8_t * wexp = W + (int64_t) ids[slot]*nb2;
     // group gr: rows [row0 + gr*GROWS, +GROWS) clipped to M; loads only the bytes of the valid rows (+ the <= 15-byte alignment over-read,
     // covered by the tensor padding -- see mmvq_h1s_ok); a group wholly past M loads nothing (warp-uniform)

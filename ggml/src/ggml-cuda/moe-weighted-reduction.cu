@@ -8,7 +8,9 @@
 // mmid_slot_scale applied as a separate launch; same single multiply, so the same bits)
 static __device__ __forceinline__ float moe_wr_term(const float e, const float * __restrict__ expert_scale, const int32_t * __restrict__ ids,
                                                     const float w, const uint64_t row) {
-    return __fmul_rn(expert_scale != nullptr ? __fmul_rn(e, expert_scale[ids != nullptr ? ids[row] : row]) : e, w);
+    // a skipped slot (id -1, #33618) has no scale: its MUL_MAT_ID row is 0 and the unfused graph leaves it unscaled (x 1 = same rounding)
+    const float s = expert_scale == nullptr ? 1.0f : ids == nullptr ? expert_scale[row] : ids[row] < 0 ? 1.0f : expert_scale[ids[row]];
+    return __fmul_rn(expert_scale != nullptr ? __fmul_rn(e, s) : e, w);
 }
 
 static __global__ void moe_weighted_reduction_f32(const float * __restrict__ experts,
@@ -50,7 +52,8 @@ static __global__ void __launch_bounds__(1024) moe_weighted_reduction_f32_1tok(c
     __shared__ float s_s[MAX_E];
     if (threadIdx.x < n_expert_used) {
         w_s[threadIdx.x] = weights[threadIdx.x];
-        s_s[threadIdx.x] = expert_scale != nullptr ? expert_scale[ids != nullptr ? ids[threadIdx.x] : threadIdx.x] : 1.0f;
+        s_s[threadIdx.x] = expert_scale == nullptr ? 1.0f : ids == nullptr ? expert_scale[threadIdx.x] :
+                           ids[threadIdx.x] < 0 ? 1.0f : expert_scale[ids[threadIdx.x]];   // id -1: unscaled (see moe_wr_term)
     }
     __syncthreads();
 
