@@ -274,6 +274,14 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_kq_id(
         float * __restrict__ dst, const int32_t * __restrict__ ids, const int nrows, const int nsb, const int stride_row,
         const int64_t nb02, const int ncols_y, const int64_t stride_dst) {
     const int     e   = blockIdx.y;
+    if (ids[e] < 0) { // skipped slot (id -1, #33618): its dst column is zero; block x = 0 writes it, no weight is read
+        if (blockIdx.x == 0) {
+            for (int i = threadIdx.x; i < nrows; i += blockDim.x) {
+                dst[e * stride_dst + i] = 0.0f;
+            }
+        }
+        return;
+    }
     const int64_t off = (int64_t) ids[e] * nb02;
     const int     c   = e % ncols_y;
     const int     K   = nsb * QK_K;
@@ -789,6 +797,14 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_q6_K_id(
         const float * __restrict__ s16, float * __restrict__ dst, const int32_t * __restrict__ ids, const int nrows, const int nsb,
         const int stride_row, const int64_t nb02, const int ncols_y, const int64_t stride_dst) {
     const int     e   = blockIdx.y;
+    if (ids[e] < 0) { // skipped slot (id -1, #33618): its dst column is zero; block x = 0 writes it, no weight is read
+        if (blockIdx.x == 0) {
+            for (int i = threadIdx.x; i < nrows; i += blockDim.x) {
+                dst[e * stride_dst + i] = 0.0f;
+            }
+        }
+        return;
+    }
     const int64_t off = (int64_t) ids[e] * nb02;
     const int     c   = e % ncols_y;
     const int     K   = nsb * QK_K;
