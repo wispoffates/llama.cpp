@@ -78,6 +78,14 @@ static int ggml_cuda_try_fuse_hc_norm(ggml_backend_cuda_context * cuda_ctx, ggml
 // anchored at the gate chain's first node: hc_post folds into the hc_norm launch above (each slice block recomputes its stream's
 // R' instead of reading it; R' is still stored). The chain must be contiguous up to the MUL -- the launch runs at the anchor, so a
 // node in between could otherwise see the norm output early or have its inputs overwritten. Returns the extra nodes consumed.
+// p100-series diagnostic: GGML_CUDA_FUSE_TRACE=1 logs (stderr, first 2000 lines) where the moe_weighted_reduction and hc_post gate
+// fusions refuse, with the graph's node count, and every graph that gets the hc_post fold's alloc deps (uncapped by HC_DEBUG's 64)
+static bool ggml_cuda_fuse_trace() {
+    static int n = 0;
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_TRACE"); return e && atoi(e) != 0; }();
+    return on && n++ < 2000;
+}
+
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops,
                                std::initializer_list<enum ggml_unary_op> unary_ops);
 
@@ -3312,6 +3320,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
                 return match.node_count - 1;
             }
+            if (ggml_cuda_fuse_trace()) {
+                fprintf(stderr, "fuse-trace moe_wr refused: graph %d nodes, node %d, T %lld, dst overlaps experts %d weights %d scale %d\n",
+                        cgraph->n_nodes, i, (long long) (match.experts->ne[2] * match.experts->ne[3]), (int) overlaps(dst, match.experts),
+                        (int) overlaps(dst, match.weights), match.expert_scale ? (int) overlaps(dst, match.expert_scale) : -1);
+            }
         }
     }
 
@@ -3998,6 +4011,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
     }
+    if (node->op == GGML_OP_UNARY && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
+            cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_POST && ggml_cuda_fuse_trace()) {
+        const ggml_tensor * hp = cgraph->nodes[i + 2];
+        fprintf(stderr, "fuse-trace hc gate refused: graph %d nodes, node %d, T %lld, hp %p a %p res %p\n", cgraph->n_nodes, i,
+                (long long) hp->ne[2], hp->data, hp->src[0]->data, hp->src[1]->data);
+    }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
@@ -4074,7 +4093,7 @@ void ggml_cuda_hc_fold_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optim
         n_deps++;
         i = j;
     }
-    if (n_deps > 0 && ggml_cuda_hc_debug_line()) {
+    if (n_deps > 0 && (ggml_cuda_fuse_trace() || ggml_cuda_hc_debug_line())) {
         fprintf(stderr, "hc-fuse fold deps: %d hc_post in a %d-node graph\n", n_deps, cgraph->n_nodes);
     }
 }
