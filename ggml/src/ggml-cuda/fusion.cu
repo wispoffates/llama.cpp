@@ -78,9 +78,20 @@ static int ggml_cuda_try_fuse_hc_norm(ggml_backend_cuda_context * cuda_ctx, ggml
 // next hc_post) and HC_PRE stay outputs, as does any view in the range. Returns the extra nodes consumed, 0 = not fused.
 static int ggml_cuda_try_fuse_hc_up(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
     ggml_tensor * scale = cgraph->nodes[i];
-    if (scale->op != GGML_OP_SCALE || scale->src[0]->op != GGML_OP_MUL_MAT || scale->ne[1] != 1) {
+    // one token (bit 4), or 2..8 tokens (bit 8: MTP verify batches, --parallel overlap; the lo view is strided there)
+    const int64_t T = scale->ne[1];
+    if (scale->op != GGML_OP_SCALE || scale->src[0]->op != GGML_OP_MUL_MAT || T < 1 || T > 8 || scale->ne[2] != 1 ||
+            scale->ne[3] != 1 || (T > 1 && !(ggml_cuda_hc_fuse_mask() & 8))) {
         return 0;
     }
+    // SILU's input: the lo rows of every token of the SCALE output, from offset 0 (a plain contiguous view for one token)
+    auto lo_view_ok = [&](const ggml_tensor * v) {
+        if (T == 1) {
+            return v->view_offs == 0 && ggml_is_contiguous(v);
+        }
+        return v->view_offs == 0 && v->type == GGML_TYPE_F32 && v->nb[0] == sizeof(float) && v->nb[1] == scale->nb[1] &&
+               v->ne[1] == T && v->ne[2] == 1 && v->ne[3] == 1 && v->ne[0] <= scale->ne[0];
+    };
     const ggml_tensor * silu = nullptr;
     const ggml_tensor * mm   = nullptr;
     int j_pre = -1;
@@ -94,7 +105,7 @@ static int ggml_cuda_try_fuse_hc_up(ggml_backend_cuda_context * cuda_ctx, ggml_c
             continue;
         }
         if (!silu && t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == GGML_UNARY_OP_SILU && base(t->src[0]) == scale &&
-            t->src[0]->view_offs == 0 && ggml_is_contiguous(t->src[0])) {
+            lo_view_ok(t->src[0]) && ggml_is_contiguous(t)) {
             silu = t;
         } else if (silu && !mm && t->op == GGML_OP_MUL_MAT && base(t->src[1]) == silu) {
             mm = t;
@@ -3824,7 +3835,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
-    // p100-series (GGML_CUDA_HC_FUSE bit 4): the hc_mix tail SCALE -> SILU -> up matmul -> hc_pre in one launch
+    // p100-series (GGML_CUDA_HC_FUSE bit 4): the hc_mix tail SCALE -> SILU -> up matmul -> hc_pre in one launch; bit 8 adds the
+    // 2..8-token form (one launch instead of five, bit-identical; GGML_CUDA_HC_FUSE=7 = one token only)
     if ((ggml_cuda_hc_fuse_mask() & 4) && node->op == GGML_OP_SCALE) {
         if (int n = ggml_cuda_try_fuse_hc_up(cuda_ctx, cgraph, i)) {
             return n;

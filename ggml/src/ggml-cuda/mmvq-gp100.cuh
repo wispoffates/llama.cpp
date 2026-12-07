@@ -32,7 +32,8 @@ static inline bool ggml_cuda_gp100_mmvq_fusable_type(const ggml_type type) {
 char * ggml_cuda_gp100_act_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * key, int64_t K,
                                        size_t * off_ys, size_t * off_s16);
 
-// qwen4exp hyper-connection, one token on GP100: SCALE(down matmul output) -> view lo -> SILU -> MUL_MAT(w_up, Q8_0) -> DSV4_HC_PRE
-// (gated, hc = 4) in one launch; also writes the SCALE output (its inject rows are read later). false = not taken.
+// qwen4exp hyper-connection on GP100: SCALE(down matmul output) -> view lo -> SILU -> MUL_MAT(w_up, Q8_0) -> DSV4_HC_PRE (gated,
+// hc = 4) in one launch, for 1 token or 2..8 tokens (the latter bit-identical to the unfused integer chain); also writes the SCALE
+// output (its inject rows are read later). false = not taken.
 bool ggml_cuda_gp100_hc_up(ggml_backend_cuda_context & ctx, const ggml_tensor * scale, ggml_tensor * scale_dst_unused,
                            const ggml_tensor * mm_up, ggml_tensor * hc_pre);
