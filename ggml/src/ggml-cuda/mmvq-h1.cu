@@ -1178,6 +1178,41 @@ bool ggml_cuda_rms_norm_scale_mul_try(ggml_backend_cuda_context & ctx, const ggm
     return true;
 }
 
+// The checks mirror ggml_cuda_mmvq_h1_try's multi-column branch (no ids): same switches, weight type, K >= 32 blocks, 2..8 columns,
+// 16-byte aligned activation rows; its key is then (mul, mul->data, T rows, K, row stride K), which is the entry claimed here.
+// A matvec that still declines (weight row layout) just reads dst through its own prep: the entry costs a write, never a value.
+bool ggml_cuda_mmvq_h1_claim_cols(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i_mul, const ggml_tensor * mul,
+                                  const int64_t K, const int64_t T, __half ** xh, float ** xs) {
+    static const bool enabled = [] { const char * s = getenv("GGML_CUDA_MMVQ_H1"); return !s || atoi(s) != 0; }();
+    static const bool q8_on   = [] { const char * s = getenv("GGML_CUDA_MMVQ_H1_Q8"); return !s || atoi(s) != 0; }();
+    static const bool nc_on   = [] { const char * s = getenv("GGML_CUDA_MMVQ_H1_NC"); return !s || atoi(s) != 0; }();
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!enabled || !nc_on || cc >= GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_AMD(cc) || T < 2 || T > 8 || K % H1_QK != 0 ||
+            K < 32*H1_QK || !ggml_is_contiguous(mul) || ggml_nelements(mul) != K*T || (uintptr_t) mul->data % 16 != 0 ||
+            (K*sizeof(float)) % 16 != 0) {
+        return false;
+    }
+    for (int j = i_mul + 1; j < cgraph->n_nodes && j < i_mul + 16; ++j) {
+        const ggml_tensor * t  = cgraph->nodes[j];
+        if (t->op != GGML_OP_MUL_MAT) {
+            continue;
+        }
+        const ggml_tensor * s0 = t->src[0];
+        const ggml_tensor * s1 = t->src[1];
+        if (mmvq_h1_key(s1) == mul && s1->data == mul->data && s1->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 &&
+                s1->ne[0] == K && s1->ne[1] == T && s1->ne[2] == 1 && s1->ne[3] == 1 && s1->nb[0] == sizeof(float) &&
+                s1->nb[1] == (size_t) K*sizeof(float) && s0->ne[0] == K && s0->ne[2] == 1 &&
+                (s0->type == GGML_TYPE_Q4_0 || (s0->type == GGML_TYPE_Q8_0 && q8_on))) {
+            bool hit;
+            mmvq_h1_entry & e = mmvq_h1_slot(ctx, mul, mul->data, T, K, K, hit);
+            *xh = (__half *) e.buf;
+            *xs = (float *) ((char *) e.buf + (size_t) T*K*sizeof(__half));
+            return true;
+        }
+    }
+    return false;
+}
+
 // ---- gemma4 decode chain fusions (p100-series 2026-10-11, phase GC census: 993 kernels per GPU per token on v5.17) ----
 
 // h1 cache entry for `mul` if an h1-eligible matvec reads it within the next 16 nodes (else nullptr: no prep needed)

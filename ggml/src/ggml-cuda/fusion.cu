@@ -67,7 +67,8 @@ static int ggml_cuda_try_fuse_hc_norm(ggml_backend_cuda_context * cuda_ctx, ggml
         GGML_CUDA_HC_REFUSE("hc_norm: subgraph (uses outside / flags)\n");
         return 0;
     }
-    if (!ggml_cuda_hc_rms_mul_prep(*cuda_ctx, rms, mul)) {
+    // 2..8 tokens under bit 16 (MTP verify batches, --parallel 2 decode): the h1 multi-column matvec's activation instead
+    if (!ggml_cuda_hc_rms_mul_prep(*cuda_ctx, rms, mul, cgraph, j, (ggml_cuda_hc_fuse_mask() & 16) ? 8 : 1)) {
         return 0;
     }
     return j - i;
@@ -3730,7 +3731,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // p100-series (GGML_CUDA_HC_FUSE bit 2): qwen4exp hc_post output -> RMS_NORM * gamma + the down matmul's GP100 activations
+    // p100-series (GGML_CUDA_HC_FUSE bit 2): qwen4exp hc_post output -> RMS_NORM * gamma + the down matmul's GP100 activations;
+    // bit 16 adds 2..8 tokens (h1 multi-column activations, bit-identical; GGML_CUDA_HC_FUSE=15 = one token only)
     if ((ggml_cuda_hc_fuse_mask() & 2) && node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_hc_norm(cuda_ctx, cgraph, i)) {
             return n;
