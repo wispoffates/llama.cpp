@@ -3216,6 +3216,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 // p100-series: let the simple backends' registry add allocation dependencies for the meta graph (the sched allocates it; the
 // devices mirror that layout). CUDA: the hc_post fold's inputs stay live until its MUL (ggml_cuda_hc_fold_alloc_deps).
 static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    // GGML_META_GRAPH_OPTIMIZE=0: no-op, as before 9564b99d4c (diagnostic)
+    static const bool on = [] { const char * e = getenv("GGML_META_GRAPH_OPTIMIZE"); return !e || atoi(e) != 0; }();
+    if (!on) {
+        return;
+    }
     ggml_backend_t b0 = ggml_backend_meta_simple_backend(backend, 0);
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(b0));
     auto fn = (void (*)(ggml_cgraph *, ggml_backend_graph_optimize_params *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_alloc_deps");
