@@ -4019,7 +4019,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 // dependency, so the reserved buffer does not grow. Also called through the meta backend (-sm tensor), which has no
 // graph_optimize of its own (ggml_backend_graph_alloc_deps).
 void ggml_cuda_hc_fold_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
-    if ((ggml_cuda_hc_fuse_mask() & 35) != 35) {
+    // GGML_CUDA_HC_FOLD_DEPS=0: no dependencies (diagnostic: the fold then refuses wherever the allocator overlaps it)
+    static const bool deps_on = [] { const char * e = getenv("GGML_CUDA_HC_FOLD_DEPS"); return !e || atoi(e) != 0; }();
+    if ((ggml_cuda_hc_fuse_mask() & 35) != 35 || !deps_on) {
         return;
     }
     const int max_tok = (ggml_cuda_hc_fuse_mask() & 16) ? 8 : 1;
