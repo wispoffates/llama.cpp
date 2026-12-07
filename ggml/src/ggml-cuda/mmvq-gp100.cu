@@ -1902,6 +1902,144 @@ static __global__ void __launch_bounds__(128) gp100_hc_up_q8_0(
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
 }
 
+// ---- p100-series: the same hc_up chain on 2..8 tokens (MTP verify batches, --parallel overlap, short prompts) ----
+// Unfused, a T-token chain is SCALE -> SILU (of the strided lo view) -> quantize_q8_1 -> mul_mat_vec_q<Q8_0, T> -> DSV4_HC_PRE,
+// five launches: the GP100 matvecs take Q8_0 at one column only and K = 256 is too short for h1. Here it is one launch,
+// bit-identical to that chain. Every block rebuilds the T tokens' q8_1 activations in shared memory exactly as quantize_q8_1 does
+// (amax / 127, roundf(x / d), d read back through half as vec_dot_q8_0_q8_1 reads it); each warp then owns EPW outputs e in turn
+// and dots their HC rows exactly as mul_mat_vec_q<Q8_0, T>'s Pascal geometry does at K = 256 (split rows, one K pass of 8 blocks:
+// lane l reads block l / 4, ints 2 * (l % 4) + {0, 1}; d8_0 * d8_1 * sumi; one 32-lane butterfly per (row, token)), and lane t
+// applies dsv4_hc_pre_f32<gated> to token t. Idea-from: buun (7b7fa9163, the fused DSv4 hc_pre chain on up to 8 tokens).
+template <int HC, int NB, int T, int EPW>
+static __global__ void __launch_bounds__(128) gp100_hc_up_q8_0_mt(
+        const float * raw, const float scale_lo, const float bias_lo, float * scaled_out, const int n_raw,
+        const void * __restrict__ vW, const int stride_row, const float * __restrict__ xn,
+        float * __restrict__ dst, const int n_embd, const float pre_scale) {
+#if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    typedef block_q8_0 block;
+    constexpr int BS   = sizeof(block);
+    constexpr int NU4  = (NB * BS + 15) / 16;   // one row of NB blocks
+    constexpr int n_lo = NB * 32;
+    static_assert(NB == 8, "mul_mat_vec_q<Q8_0>'s one-pass geometry: 8 blocks = one warp's K run (vdr 2, 4 lanes per block)");
+    static_assert(NU4 < 32, "one load per lane, plus the zero word");
+    __shared__ uint4 stage[4][HC][NU4 + 1];
+    __shared__ int   yq[T][NB * 8];   // q8_1 quants, 4 per int as get_int_b4 reads them
+    __shared__ float yd[T][NB];       // q8_1 d as vec_dot_q8_0_q8_1 reads it (__low2half(ds) -> float)
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
+
+    // the inject rows of the SCALE output (read by the next hc_post): block 0 only, as in the one-token kernel (SCALE may be in
+    // place: each value is read before the same thread writes it, and no block reads raw[n_lo:] otherwise)
+    if (blockIdx.x == 0) {
+        for (int t = 0; t < T; t++) {
+            for (int j = n_lo + tid; j < n_raw; j += blockDim.x) {
+                scaled_out[t * n_raw + j] = scale_lo * raw[t * n_raw + j] + bias_lo;
+            }
+        }
+    }
+    // SCALE (scale_f32) -> SILU -> quantize_q8_1, one 32-value block per warp
+    for (int g = warp; g < T * NB; g += 4) {
+        const int   t  = g / NB;
+        const int   b  = g % NB;
+        const float xi = ggml_cuda_op_silu_single(scale_lo * raw[t * n_raw + b * 32 + lane] + bias_lo);
+        float amax = fabsf(xi);
+        amax = warp_reduce_max<QK8_1>(amax);
+        const float  d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+        ((int8_t *) yq[t])[b * 32 + lane] = q;
+        if (lane == 0) {
+            yd[t][b] = __low2float(make_half2(d, 0.0f));
+        }
+    }
+    __syncthreads();
+
+    const int sb = lane / 4;         // the q8_0 block this lane reads (mul_mat_vec_q: sub)
+    const int kq = 2 * (lane % 4);   // its first int (kqs)
+#pragma unroll 1
+    for (int k = 0; k < EPW; k++) {
+        const int e = (blockIdx.x * EPW + k) * 4 + warp;
+        if (e >= n_embd) {
+            break;
+        }
+        uint4 v0[HC];
+#pragma unroll
+        for (int r = 0; r < HC; r++) {
+            const uint4 * src = (const uint4 *) ((const block *) vW + (int64_t) (e + r * n_embd) * stride_row);
+            v0[r] = lane < NU4 ? __ldg(src + lane) : make_uint4(0, 0, 0, 0);
+        }
+        __syncwarp();   // the previous output's readers are done with the stage
+#pragma unroll
+        for (int r = 0; r < HC; r++) {
+            if (lane < NU4 + 1) {
+                stage[warp][r][lane] = v0[r];   // lane NU4 stores the zero word the last funnel shift may touch
+            }
+        }
+        __syncwarp();
+
+        float res[HC][T];
+#pragma unroll
+        for (int r = 0; r < HC; r++) {
+            const uint8_t  * bb  = (const uint8_t *) &stage[warp][r][0] + BS * sb;
+            const float      d0  = __half2float(*(const half *) bb);
+            const uint8_t  * qa  = bb + sizeof(ggml_half) + 4 * kq;
+            const uint32_t * w   = (const uint32_t *) ((uintptr_t) qa & ~(uintptr_t) 3);
+            const uint32_t   shf = ((uintptr_t) qa & 3) * 8;
+            const int v0i = (int) __funnelshift_r(w[0], w[1], shf);
+            const int v1i = (int) __funnelshift_r(w[1], w[2], shf);
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+                // vec_dot_q8_0_q8_1_impl<float, 2>, then mul_mat_vec_q's tmp += and warp_reduce_sum
+                int sumi = ggml_cuda_dp4a(v0i, yq[t][sb * 8 + kq + 0], 0);
+                sumi     = ggml_cuda_dp4a(v1i, yq[t][sb * 8 + kq + 1], sumi);
+                const float d1 = yd[t][sb];
+                float s = 0.0f;
+                s += d0*d1 * ((float) sumi);
+                res[r][t] = warp_reduce_sum<WARP_SIZE>(s);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            if (lane == t) {   // dsv4_hc_pre_f32<true>: x = xn [n_embd, HC, T], weights = the up rows of token t
+                float sum = 0.0f;
+#pragma unroll
+                for (int ih = 0; ih < HC; ++ih) {
+                    const float xv = xn[e + ih * n_embd + t * HC * n_embd];
+                    const float wv = 1.0f / (1.0f + expf(-res[ih][t]));
+                    sum += xv * wv;
+                }
+                dst[e + t * n_embd] = pre_scale * sum;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(raw, scale_lo, bias_lo, scaled_out, n_raw, vW, stride_row, xn, dst, n_embd, pre_scale);
+    NO_DEVICE_CODE;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+}
+
+// outputs per warp of the multi-token kernel (GGML_CUDA_HC_UP_MT_EPW 1, 2 or 4): more = fewer blocks rebuilding the activations
+static int gp100_hc_up_mt_epw() {
+    static const int epw = [] { const char * e = getenv("GGML_CUDA_HC_UP_MT_EPW"); const int v = e ? atoi(e) : 1; return v >= 4 ? 4 : v >= 2 ? 2 : 1; }();
+    return epw;
+}
+
+template <int T>
+static void gp100_hc_up_mt_launch(const int epw, const float * raw, const float scale_lo, const float bias_lo, float * scaled_out,
+        const int n_raw, const void * W, const int stride_row, const float * xn, float * dst, const int n_embd, const float pre_scale,
+        cudaStream_t stream) {
+    const unsigned nblk = (unsigned) ((n_embd + 4 * epw - 1) / (4 * epw));
+    auto kern = epw == 4 ? gp100_hc_up_q8_0_mt<4, 8, T, 4> : epw == 2 ? gp100_hc_up_q8_0_mt<4, 8, T, 2> : gp100_hc_up_q8_0_mt<4, 8, T, 1>;
+    kern<<<nblk, 128, 0, stream>>>(raw, scale_lo, bias_lo, scaled_out, n_raw, W, stride_row, xn, dst, n_embd, pre_scale);
+}
+
+static bool gp100_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * pa = (const char *) a->data;
+    const char * pb = (const char *) b->data;
+    return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
+}
+
 bool ggml_cuda_gp100_hc_up(ggml_backend_cuda_context & ctx, const ggml_tensor * scale, ggml_tensor * scale_dst_unused,
                            const ggml_tensor * mm_up, ggml_tensor * hc_pre) {
     GGML_UNUSED(scale_dst_unused);
@@ -1911,11 +2049,56 @@ bool ggml_cuda_gp100_hc_up(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const ggml_tensor * raw = scale->src[0];
     const ggml_tensor * W   = mm_up->src[0];
     const ggml_tensor * x   = hc_pre->src[0];
-    const int64_t n_raw  = ggml_nelements(scale);
     const int64_t n_lo   = W->ne[0];
     const int64_t n_embd = x->ne[0];
     const int64_t hc     = x->ne[1];
     const int64_t T      = x->ne[2];
+    // the fused launch reads raw and xn in every block while it writes hc_pre's dst (and block 0 the SCALE output): no output may
+    // land on an input that died inside the fused span (buun e8aa4579b1 class); SCALE alone may run in place over raw
+    if (gp100_ranges_overlap(hc_pre, raw) || gp100_ranges_overlap(hc_pre, x) || gp100_ranges_overlap(hc_pre, scale) ||
+            gp100_ranges_overlap(scale, x) || (scale->data != raw->data && gp100_ranges_overlap(scale, raw))) {
+        GGML_CUDA_HC_REFUSE("hc_up: an output overlaps an input\n");
+        return false;
+    }
+    if (T > 1) {
+        const ggml_tensor * act = mm_up->src[1];
+        const int64_t n_raw = scale->ne[0];
+        if (W->type != GGML_TYPE_Q8_0 || hc != 4 || T > 8 || n_lo != 256 || n_raw < n_lo || n_raw > 1024 ||
+            W->ne[1] != hc * n_embd || n_embd % 4 != 0 || raw->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
+            x->type != GGML_TYPE_F32 || hc_pre->type != GGML_TYPE_F32 || act->type != GGML_TYPE_F32 ||
+            scale->ne[1] != T || ggml_nrows(scale) != T || !ggml_are_same_shape(raw, scale) || act->ne[0] != n_lo ||
+            ggml_nrows(act) != T || mm_up->ne[1] != T || hc_pre->ne[0] != n_embd || hc_pre->ne[1] != T ||
+            ggml_nrows(hc_pre) != T || !ggml_is_contiguous(raw) || !ggml_is_contiguous(scale) || !ggml_is_contiguous(x) ||
+            !ggml_is_contiguous(hc_pre) || (uintptr_t) W->data % 16 != 0 || W->nb[1] % 16 != 0 ||
+            ggml_get_op_params_i32(hc_pre, 1) == 0) {
+            GGML_CUDA_HC_REFUSE("hc_up mt: shape/type (W %s %lld x %lld, hc %lld, T %lld, n_raw %lld)\n", ggml_type_name(W->type),
+                (long long) W->ne[0], (long long) W->ne[1], (long long) hc, (long long) T, (long long) n_raw);
+            return false;
+        }
+        const int     epw = gp100_hc_up_mt_epw();
+        const float * rp  = (const float *) raw->data;
+        const float   sl  = ggml_get_op_params_f32(scale, 0);
+        const float   bl  = ggml_get_op_params_f32(scale, 1);
+        float       * so  = (float *) scale->data;
+        const int     sr  = (int) (W->nb[1] / ggml_type_size(W->type));
+        const float * xp  = (const float *) x->data;
+        float       * dp  = (float *) hc_pre->data;
+        const float   ps  = ggml_get_op_params_f32(hc_pre, 0);
+        const int     nr  = (int) n_raw;
+        const int     ne  = (int) n_embd;
+        cudaStream_t  st  = ctx.stream();
+        switch (T) {
+            case 2:  gp100_hc_up_mt_launch<2>(epw, rp, sl, bl, so, nr, W->data, sr, xp, dp, ne, ps, st); break;
+            case 3:  gp100_hc_up_mt_launch<3>(epw, rp, sl, bl, so, nr, W->data, sr, xp, dp, ne, ps, st); break;
+            case 4:  gp100_hc_up_mt_launch<4>(epw, rp, sl, bl, so, nr, W->data, sr, xp, dp, ne, ps, st); break;
+            case 5:  gp100_hc_up_mt_launch<5>(epw, rp, sl, bl, so, nr, W->data, sr, xp, dp, ne, ps, st); break;
+            case 6:  gp100_hc_up_mt_launch<6>(epw, rp, sl, bl, so, nr, W->data, sr, xp, dp, ne, ps, st); break;
+            case 7:  gp100_hc_up_mt_launch<7>(epw, rp, sl, bl, so, nr, W->data, sr, xp, dp, ne, ps, st); break;
+            default: gp100_hc_up_mt_launch<8>(epw, rp, sl, bl, so, nr, W->data, sr, xp, dp, ne, ps, st); break;
+        }
+        return true;
+    }
+    const int64_t n_raw  = ggml_nelements(scale);
     if (W->type != GGML_TYPE_Q8_0 || hc != 4 || T != 1 || n_lo != 256 || n_raw < n_lo || n_raw > 1024 ||
         W->ne[1] != hc * n_embd || n_embd % 4 != 0 || raw->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
         x->type != GGML_TYPE_F32 || hc_pre->type != GGML_TYPE_F32 || !ggml_is_contiguous(raw) || !ggml_is_contiguous(scale) ||
