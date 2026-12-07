@@ -491,6 +491,18 @@ static uint8_t ggml_gallocr_plan_flags(const struct ggml_tensor * t) {
     return f;
 }
 
+// p100-series diagnostic: GGML_ALLOC_TRACE=1 prints one stderr line per plan (reserve: node count, a hash of every node's
+// buffer / chunk / offset, the peak) and per plan reuse whose node count differs from the last one printed (stderr: llama-server
+// drops ggml logs). Off: one cached getenv per call.
+static int ggml_gallocr_trace(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("GGML_ALLOC_TRACE");
+        v = e ? atoi(e) : 0;
+    }
+    return v;
+}
+
 struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
     struct vbuffer ** buffers; // [n_buffers]
@@ -936,6 +948,22 @@ static bool ggml_gallocr_reserve_n_impl(
         }
     }
 
+    if (ggml_gallocr_trace()) {
+        static int n_plan = 0;
+        uint64_t h = 1469598103934665603ULL;
+        size_t peak = 0;
+        for (int i = 0; i < graph->n_nodes; i++) {
+            const struct tensor_alloc * ta = &galloc->node_allocs[i].dst;
+            const uint64_t v = ((uint64_t) (uint32_t) ta->buffer_id << 48) ^ ((uint64_t) (uint32_t) ta->addr.chunk << 40) ^ (uint64_t) ta->addr.offset;
+            h = (h ^ v) * 1099511628211ULL;
+            if (ta->buffer_id >= 0 && ta->addr.offset + ta->size_max > peak) {
+                peak = ta->addr.offset + ta->size_max;
+            }
+        }
+        fprintf(stderr, "galloc-trace plan %d: nodes %d leafs %d hash %016llx peak %.1f MiB%s\n", n_plan++, graph->n_nodes, graph->n_leafs,
+                (unsigned long long) h, peak / 1048576.0, no_alloc ? " (size only)" : "");
+    }
+
     // reallocate buffers if needed
     for (int i = 0; i < galloc->n_buffers; i++) {
         // if the buffer type is used multiple times, we reuse the same buffer
@@ -1104,7 +1132,16 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 }
 
 bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
-    if (ggml_gallocr_needs_realloc(galloc, graph)) {
+    const bool needs_realloc = ggml_gallocr_needs_realloc(galloc, graph);
+    if (!needs_realloc && ggml_gallocr_trace()) {
+        static int last = -1, n = 0;
+        if (graph->n_nodes != last && n < 4000) {
+            n++;
+            last = graph->n_nodes;
+            fprintf(stderr, "galloc-trace reuse: nodes %d leafs %d\n", graph->n_nodes, graph->n_leafs);
+        }
+    }
+    if (needs_realloc) {
         if (galloc->n_buffers == 1) {
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: reallocating buffers automatically\n", __func__);
