@@ -2021,7 +2021,7 @@ static __global__ void __launch_bounds__(128) gp100_hc_up_q8_0_mt(
 
 // outputs per warp of the multi-token kernel (GGML_CUDA_HC_UP_MT_EPW 1, 2 or 4): more = fewer blocks rebuilding the activations
 static int gp100_hc_up_mt_epw() {
-    static const int epw = [] { const char * e = getenv("GGML_CUDA_HC_UP_MT_EPW"); const int v = e ? atoi(e) : 1; return v >= 4 ? 4 : v >= 2 ? 2 : 1; }();
+    static const int epw = [] { const char * e = getenv("GGML_CUDA_HC_UP_MT_EPW"); const int v = e ? atoi(e) : 2; return v >= 4 ? 4 : v >= 2 ? 2 : 1; }();
     return epw;
 }
 
