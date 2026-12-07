@@ -3965,22 +3965,23 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
 // p100-series (bit 32): keep the inputs of the hc_post fold (block output a, residual, raw scatter weights) allocated until the MUL
 // of the hc_norm that follows, so neither output (R', the MUL) can be placed on them: the slice blocks read whole input rows while
-// the others store. Only graphs of <= 8 tokens (the fold's range): prefill graphs -- the compute buffer's worst case -- get no
-// dependency, so the reserved buffer does not grow. Also called through the meta backend (-sm tensor), which has no
-// graph_optimize of its own (ggml_backend_graph_alloc_deps).
+// the others store. EVERY matching chain in EVERY graph, whatever its token count (phase HPL): ggml_gallocr reuses its plan
+// for any graph with the same node and leaf counts, so with the same topology all graphs -- prompt, decode, cropped -- run on
+// the one worst-case plan made at reserve. Dependencies only in <= 8-token graphs added 79 dependency nodes there (5426 ->
+// 5505 nodes for qwen4exp): every decode <-> prompt switch then re-planned (scheduler sync + host planning) and planned the
+// prompt graph from its own shape, a layout where moe_weighted_reduction and the hc_post gate fusion refuse (served triage
+// prompt +2.6 %). Also called through the meta backend (-sm tensor), which has no graph_optimize of its own
+// (ggml_backend_graph_alloc_deps).
 void ggml_cuda_hc_fold_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
-    // GGML_CUDA_HC_FOLD_DEPS=0: no dependencies (diagnostic: the fold then refuses wherever the allocator overlaps it)
-    // GGML_CUDA_HC_FOLD_DEPS=2: also in prompt graphs (diagnostic: the 9564b99d4c behaviour, see below)
+    // GGML_CUDA_HC_FOLD_DEPS (diagnostics): 0 = none (the fold then refuses wherever the allocator overlaps it), 1 = every chain
+    // (default), 2 = only hc_post of <= 8 tokens (9564b99d4c), 3 = only in graphs whose every hc_post has <= 8 tokens (30d85d0057)
     static const int deps_mode = [] { const char * e = getenv("GGML_CUDA_HC_FOLD_DEPS"); return e ? atoi(e) : 1; }();
     if ((ggml_cuda_hc_fuse_mask() & 35) != 35 || deps_mode == 0) {
         return;
     }
     const int max_tok = (ggml_cuda_hc_fuse_mask() & 16) ? 8 : 1;
     ggml_tensor ** nd = cgraph->nodes;
-    // Decode-sized graphs only. A prompt graph crops its last layer to the output rows (qwen4exp crop_before_nextn), so
-    // that layer's hc_post sees 1 token and matches; with its dependencies, later prompt ubatches ran ~20 ms slower
-    // (phase HPD: pp3072 -3 %, pp1024 equal) for one fold per graph.
-    if (deps_mode == 1) {
+    if (deps_mode == 3) {
         for (int i = 0; i < cgraph->n_nodes; i++) {
             if (nd[i]->op == GGML_OP_DSV4_HC_POST && nd[i]->ne[2] > max_tok) {
                 return;
@@ -3990,7 +3991,8 @@ void ggml_cuda_hc_fold_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optim
     int n_deps = 0;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * hp = nd[i];
-        if (hp->op != GGML_OP_DSV4_HC_POST || hp->src[3] != nullptr || hp->ne[2] < 1 || hp->ne[2] > max_tok) {
+        if (hp->op != GGML_OP_DSV4_HC_POST || hp->src[3] != nullptr ||
+                (deps_mode != 1 && (hp->ne[2] < 1 || hp->ne[2] > max_tok))) {
             continue;
         }
         int r = i + 1;
