@@ -5646,6 +5646,14 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+// p100-series: allocation dependencies for a graph the meta backend (-sm tensor) runs on CUDA devices -- only the hc_post fold's
+// (the other CUDA dependencies stay as they were: none under the meta backend)
+static void ggml_backend_cuda_graph_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if (!ggml_cuda_fusion_disabled()) {
+        ggml_cuda_hc_fold_alloc_deps(cgraph, params);
+    }
+}
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -7122,6 +7130,9 @@ static size_t ggml_backend_cuda_lend_bytes(int device) {
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_graph_alloc_deps") == 0) {   // p100-series: called by the meta backend's graph_optimize
+        return (void *)ggml_backend_cuda_graph_alloc_deps;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

@@ -4013,7 +4013,57 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     return 0;
 }
 
+// p100-series (bit 32): keep the inputs of the hc_post fold (block output a, residual, raw scatter weights) allocated until the MUL
+// of the hc_norm that follows, so neither output (R', the MUL) can be placed on them: the slice blocks read whole input rows while
+// the others store. Only graphs of <= 8 tokens (the fold's range): prefill graphs -- the compute buffer's worst case -- get no
+// dependency, so the reserved buffer does not grow. Also called through the meta backend (-sm tensor), which has no
+// graph_optimize of its own (ggml_backend_graph_alloc_deps).
+void ggml_cuda_hc_fold_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if ((ggml_cuda_hc_fuse_mask() & 35) != 35) {
+        return;
+    }
+    const int max_tok = (ggml_cuda_hc_fuse_mask() & 16) ? 8 : 1;
+    ggml_tensor ** nd = cgraph->nodes;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        ggml_tensor * hp = nd[i];
+        if (hp->op != GGML_OP_DSV4_HC_POST || hp->src[3] != nullptr || hp->ne[2] < 1 || hp->ne[2] > max_tok) {
+            continue;
+        }
+        int r = i + 1;
+        while (r < cgraph->n_nodes && ggml_cuda_hc_noop(nd[r])) {
+            r++;
+        }
+        if (r >= cgraph->n_nodes || nd[r]->op != GGML_OP_RMS_NORM || nd[r]->src[0] != hp) {
+            continue;
+        }
+        int j = r + 1;
+        while (j < cgraph->n_nodes && ggml_cuda_hc_noop(nd[j])) {
+            j++;
+        }
+        if (j >= cgraph->n_nodes || nd[j]->op != GGML_OP_MUL || (nd[j]->src[0] != nd[r] && nd[j]->src[1] != nd[r])) {
+            continue;
+        }
+        // raw post: hc_post <- SCALE(gate_out) <- SIGMOID <- [SCALE(gate_in) <-] raw
+        ggml_tensor * g = hp->src[2];
+        if (g == nullptr || g->op != GGML_OP_SCALE || g->src[0] == nullptr || g->src[0]->op != GGML_OP_UNARY) {
+            continue;
+        }
+        ggml_tensor * raw = g->src[0]->src[0];
+        if (raw != nullptr && raw->op == GGML_OP_SCALE && raw->src[0] != nullptr) {
+            raw = raw->src[0];
+        }
+        for (ggml_tensor * t : { hp->src[0], hp->src[1], raw }) {
+            if (t != nullptr) {
+                params->add_alloc_dep(params->user_data, t, nd[j]);
+            }
+        }
+        i = j;
+    }
+}
+
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    ggml_cuda_hc_fold_alloc_deps(cgraph, params);
+
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
 
         for (size_t i = start; i < last_node; ++i) {
