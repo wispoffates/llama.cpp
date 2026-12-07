@@ -2087,7 +2087,7 @@ static bool ggml_cuda_hybrid_mmvq_take(const ggml_tensor * src0, const ggml_tens
     switch (src0->type) {
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K: return true;
-        case GGML_TYPE_Q8_0: return src1->ne[1] == 1;
+        case GGML_TYPE_Q8_0: return src1->ne[1] == 1 || ggml_cuda_gp100_q8_0_nc_take(src0, src1);
         default:             return false;
     }
 }
