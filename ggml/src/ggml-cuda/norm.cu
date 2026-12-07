@@ -1943,9 +1943,28 @@ void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x
 // (8 KB from L2); what they buy is width: with S = 1 the prep ran on 4 SMs and cost as much as the launch it saved (HF5). The prep
 // is gp100_prep_act's (32 values per warp, same shuffles), so the down matmul finds it in the GP100 cache and launches no prep.
 // The input is hc_post's output (the residual stream, still live), read whole before the block's first store.
-template <int vpt>
+// p100-series (GGML_CUDA_HC_FUSE bit 32): the hc_post that produces the norm's input, folded in. Every block computes its stream's
+// whole row R' = gout*sigmoid(gin*post)*a + residual (no comb: qwen4exp's identity comb) in registers instead of reading it, and
+// stores R' -- the residual stream, a graph output -- for its slice only. Same expression as dsv4_hc_post_f32<false, true> (the
+// gate per (stream, token), then one fmaf), so R' and everything after it are bit-identical to hc_post + the norm in two launches.
+struct hc_post_fold_args {
+    const float * a;       // hc_post src[0], the block output [n_embd, T]
+    const float * res;     // hc_post src[1], the residual streams [n_embd, hc, T]
+    const float * post;    // the raw scatter weights before the SIGMOID [-> SCALE] chain [hc, T]
+    float       * out;     // hc_post dst R' [n_embd, hc, T]
+    int64_t sa1, sr1, sr2, sp0, sp1, so1, so2;   // strides in floats
+    float   gin, gout;
+};
+
+static __device__ __forceinline__ float hc_post_fold_gate(const hc_post_fold_args & F, const int c, const int t) {
+    const float p = F.post[c*F.sp0 + t*F.sp1];
+    return F.gout * (1.0f / (1.0f + expf(-(F.gin * p))));
+}
+
+template <int vpt, bool fold>
 static __global__ void rms_mul_prep_f32(const float * x, const int64_t x_stride, const float * __restrict__ w, const int64_t w_stride,
-        float * dst, const int n_embd, const float eps, half * __restrict__ y, float2 * __restrict__ ys, float * __restrict__ s16) {
+        float * dst, const int n_embd, const float eps, half * __restrict__ y, float2 * __restrict__ ys, float * __restrict__ s16,
+        const hc_post_fold_args F) {
 #if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
     extern __shared__ float rmp_smem[];
     float * s_sum = rmp_smem;          // block_reduce scratch (32)
@@ -1962,11 +1981,21 @@ static __global__ void rms_mul_prep_f32(const float * x, const int64_t x_stride,
 
     float4 xs[vpt];
     float  tmp = 0.0f;
+    float  gp  = 0.0f;
+    if constexpr (fold) {
+        gp = hc_post_fold_gate(F, c, 0);
+    }
 #pragma unroll
     for (int k = 0; k < vpt; k++) {
         const int i = tid + k*bsz;
         if (i < n4) {
-            xs[k] = x4[i];
+            if constexpr (fold) {
+                const float4 av = ((const float4 *) F.a)[i];
+                const float4 rv = ((const float4 *) (F.res + c*F.sr1))[i];
+                xs[k] = make_float4(__fmaf_rn(gp, av.x, rv.x), __fmaf_rn(gp, av.y, rv.y), __fmaf_rn(gp, av.z, rv.z), __fmaf_rn(gp, av.w, rv.w));
+            } else {
+                xs[k] = x4[i];
+            }
             tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
         }
     }
@@ -1981,6 +2010,9 @@ static __global__ void rms_mul_prep_f32(const float * x, const int64_t x_stride,
             r.x *= m.x; r.y *= m.y; r.z *= m.z; r.w *= m.w;
             d4[i] = r;
             ((float4 *) row)[i - lo4] = r;
+            if constexpr (fold) {
+                ((float4 *) (F.out + c*F.so1))[i] = xs[k];
+            }
         }
     }
     __syncthreads();
@@ -2014,7 +2046,7 @@ static __global__ void rms_mul_prep_f32(const float * x, const int64_t x_stride,
         }
     }
 #else
-    GGML_UNUSED_VARS(x, x_stride, w, w_stride, dst, n_embd, eps, y, ys, s16);
+    GGML_UNUSED_VARS(x, x_stride, w, w_stride, dst, n_embd, eps, y, ys, s16, F);
     NO_DEVICE_CODE;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
 }
@@ -2024,10 +2056,10 @@ static __global__ void rms_mul_prep_f32(const float * x, const int64_t x_stride,
 // bit-identical. The down matmul then takes the h1 multi-column path (mmvq_h1_qn: K = hc*n_embd >= 1024), whose activation is
 // mmvq_h1_prep's -- per 32 values s = max|x| (1 if 0), x/s in fp16 -- over the flat [K, T] input, i.e. over this output: written
 // here into the h1 cache entry the matmul looks up, so it launches no prep. Values are prepped in the same expression as there.
-template <int vpt>
+template <int vpt, bool fold>
 static __global__ void rms_mul_prep_h1_f32(const float * x, const int64_t x_stride, const int64_t x_stride_tok,
         const float * __restrict__ w, const int64_t w_stride, float * dst, const int n_embd, const float eps,
-        __half * __restrict__ XH, float * __restrict__ XS) {
+        __half * __restrict__ XH, float * __restrict__ XS, const hc_post_fold_args F) {
 #if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
     extern __shared__ float rmp_smem[];
     float * s_sum = rmp_smem;          // block_reduce scratch (32)
@@ -2046,11 +2078,21 @@ static __global__ void rms_mul_prep_h1_f32(const float * x, const int64_t x_stri
 
     float4 xs[vpt];
     float  tmp = 0.0f;
+    float  gp  = 0.0f;
+    if constexpr (fold) {
+        gp = hc_post_fold_gate(F, c, t);
+    }
 #pragma unroll
     for (int k = 0; k < vpt; k++) {
         const int i = tid + k*bsz;
         if (i < n4) {
-            xs[k] = x4[i];
+            if constexpr (fold) {
+                const float4 av = ((const float4 *) (F.a + t*F.sa1))[i];
+                const float4 rv = ((const float4 *) (F.res + c*F.sr1 + t*F.sr2))[i];
+                xs[k] = make_float4(__fmaf_rn(gp, av.x, rv.x), __fmaf_rn(gp, av.y, rv.y), __fmaf_rn(gp, av.z, rv.z), __fmaf_rn(gp, av.w, rv.w));
+            } else {
+                xs[k] = x4[i];
+            }
             tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
         }
     }
@@ -2065,6 +2107,9 @@ static __global__ void rms_mul_prep_h1_f32(const float * x, const int64_t x_stri
             r.x *= m.x; r.y *= m.y; r.z *= m.z; r.w *= m.w;
             d4[i] = r;
             ((float4 *) row)[i - lo4] = r;
+            if constexpr (fold) {
+                ((float4 *) (F.out + c*F.so1 + t*F.so2))[i] = xs[k];
+            }
         }
     }
     __syncthreads();
@@ -2087,7 +2132,7 @@ static __global__ void rms_mul_prep_h1_f32(const float * x, const int64_t x_stri
         }
     }
 #else
-    GGML_UNUSED_VARS(x, x_stride, x_stride_tok, w, w_stride, dst, n_embd, eps, XH, XS);
+    GGML_UNUSED_VARS(x, x_stride, x_stride_tok, w, w_stride, dst, n_embd, eps, XH, XS, F);
     NO_DEVICE_CODE;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
 }
@@ -2098,8 +2143,15 @@ static int hc_norm_split() {
     return S;
 }
 
+static bool hc_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * pa = (const char *) a->data;
+    const char * pb = (const char *) b->data;
+    return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
+}
+
 bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, ggml_tensor * mul,
-        const ggml_cgraph * cgraph, const int i_mul, const int max_tok) {
+        const ggml_cgraph * cgraph, const int i_mul, const int max_tok,
+        ggml_tensor * hp, const ggml_tensor * gate_in, const ggml_tensor * gate_out) {
     if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL || !rms_norm_vec_enabled()) {
         GGML_CUDA_HC_REFUSE("hc_norm: not GP100 or the vec norm is off\n");
         return false;
@@ -2149,6 +2201,49 @@ bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tenso
         GGML_CUDA_HC_REFUSE("hc_norm: n_embd %lld does not fit shared memory\n", (long long) n_embd);
         return false;
     }
+    // bit 32: hc_post (the norm's input, x == hp) computed in the kernel. Every block reads its stream's whole a / residual row while
+    // the others store R' and the MUL output slices, so neither output may overlap any input (under -sm tensor no allocation
+    // dependency can be added: the meta backend has no graph_optimize -- refused when the allocator placed them so)
+    hc_post_fold_args F = {};
+    const bool fold = hp != nullptr;
+    if (fold) {
+        const ggml_tensor * a    = hp->src[0];
+        const ggml_tensor * res  = hp->src[1];
+        const ggml_tensor * post = gate_in != nullptr ? gate_in->src[0] : gate_out->src[0]->src[0];
+        const int whyf = x != hp || hp->src[3] != nullptr ? 1 :
+            a->type != GGML_TYPE_F32 || res->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ? 2 :
+            a->ne[0] != n_embd || a->ne[1] != T || a->ne[2] != 1 || !ggml_are_same_shape(res, hp) ? 3 :
+            a->nb[0] != sizeof(float) || res->nb[0] != sizeof(float) || a->nb[1] % 16 != 0 || res->nb[1] % 16 != 0 ||
+                res->nb[2] % 16 != 0 || (uintptr_t) a->data % 16 != 0 || (uintptr_t) res->data % 16 != 0 ? 4 :
+            post->ne[0] != hc || post->ne[1] != T ? 5 : 0;
+        if (whyf) {
+            GGML_CUDA_HC_REFUSE("hc_post fold: check %d\n", whyf);
+            return false;
+        }
+        for (const ggml_tensor * in : { a, res, post }) {
+            if (hc_tensors_overlap(hp, in) || hc_tensors_overlap(mul, in)) {
+                GGML_CUDA_HC_REFUSE("hc_post fold: an output overlaps the input %s\n", in == a ? "a" : in == res ? "residual" : "post");
+                return false;
+            }
+        }
+        if (hc_tensors_overlap(hp, mul)) {
+            GGML_CUDA_HC_REFUSE("hc_post fold: R' overlaps the norm output\n");
+            return false;
+        }
+        F.a    = (const float *) a->data;
+        F.res  = (const float *) res->data;
+        F.post = (const float *) post->data;
+        F.out  = (float *) hp->data;
+        F.sa1  = a->nb[1]/sizeof(float);
+        F.sr1  = res->nb[1]/sizeof(float);
+        F.sr2  = res->nb[2]/sizeof(float);
+        F.sp0  = post->nb[0]/sizeof(float);
+        F.sp1  = post->nb[1]/sizeof(float);
+        F.so1  = hp->nb[1]/sizeof(float);
+        F.so2  = hp->nb[2]/sizeof(float);
+        F.gin  = gate_in != nullptr ? ggml_get_op_params_f32(gate_in, 0) : 1.0f;
+        F.gout = ggml_get_op_params_f32(gate_out, 0);
+    }
     float eps;
     memcpy(&eps, rms->op_params, sizeof(float));
     if (T > 1) {
@@ -2158,10 +2253,11 @@ bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tenso
             GGML_CUDA_HC_REFUSE("hc_norm: no h1 %lld-column matvec reads the output\n", (long long) T);
             return false;
         }
-        auto kern = plan.vpt == 1 ? rms_mul_prep_h1_f32<1> : rms_mul_prep_h1_f32<2>;
+        auto kern = fold ? (plan.vpt == 1 ? rms_mul_prep_h1_f32<1, true>  : rms_mul_prep_h1_f32<2, true>)
+                         : (plan.vpt == 1 ? rms_mul_prep_h1_f32<1, false> : rms_mul_prep_h1_f32<2, false>);
         kern<<<dim3((unsigned) S, (unsigned) hc, (unsigned) T), plan.bs, smem, ctx.stream()>>>((const float *) x->data,
             x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), (const float *) w->data, w->nb[1]/sizeof(float), (float *) mul->data,
-            (int) n_embd, eps, xh, xs);
+            (int) n_embd, eps, xh, xs, F);
         return true;
     }
     size_t off_ys, off_s16;
@@ -2170,9 +2266,10 @@ bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tenso
         GGML_CUDA_HC_REFUSE("hc_norm: GP100 activation cache not available\n");
         return false;
     }
-    auto kern = plan.vpt == 1 ? rms_mul_prep_f32<1> : rms_mul_prep_f32<2>;
+    auto kern = fold ? (plan.vpt == 1 ? rms_mul_prep_f32<1, true>  : rms_mul_prep_f32<2, true>)
+                     : (plan.vpt == 1 ? rms_mul_prep_f32<1, false> : rms_mul_prep_f32<2, false>);
     kern<<<dim3((unsigned) S, (unsigned) hc), plan.bs, smem, ctx.stream()>>>((const float *) x->data, x->nb[1]/sizeof(float), (const float *) w->data,
         w->ne[1] == 1 ? 0 : w->nb[1]/sizeof(float), (float *) mul->data, (int) n_embd, eps, (half *) base,
-        (float2 *) (base + off_ys), (float *) (base + off_s16));
+        (float2 *) (base + off_ys), (float *) (base + off_s16), F);
     return true;
 }
