@@ -3211,6 +3211,17 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     return GGML_STATUS_SUCCESS;
 }
 
+// p100-series: let the simple backends' registry add allocation dependencies for the meta graph (the sched allocates it; the
+// devices mirror that layout). CUDA: the hc_post fold's inputs stay live until its MUL (ggml_cuda_hc_fold_alloc_deps).
+static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    ggml_backend_t b0 = ggml_backend_meta_simple_backend(backend, 0);
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(b0));
+    auto fn = (void (*)(ggml_cgraph *, ggml_backend_graph_optimize_params *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_alloc_deps");
+    if (fn != nullptr) {
+        fn(cgraph, params);
+    }
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -3227,7 +3238,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
     /* .event_record            = */ nullptr,
     /* .event_wait              = */ nullptr,
-    /* .graph_optimize          = */ nullptr,
+    /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {
