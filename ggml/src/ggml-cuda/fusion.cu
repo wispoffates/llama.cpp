@@ -74,6 +74,70 @@ static int ggml_cuda_try_fuse_hc_norm(ggml_backend_cuda_context * cuda_ctx, ggml
     return j - i;
 }
 
+// p100-series (bit 32): [SCALE ->] SIGMOID -> SCALE -> DSV4_HC_POST -> [no-op views] -> RMS_NORM -> [no-op views] -> MUL(gamma),
+// anchored at the gate chain's first node: hc_post folds into the hc_norm launch above (each slice block recomputes its stream's
+// R' instead of reading it; R' is still stored). The chain must be contiguous up to the MUL -- the launch runs at the anchor, so a
+// node in between could otherwise see the norm output early or have its inputs overwritten. Returns the extra nodes consumed.
+static bool ggml_cuda_can_fuse(const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops,
+                               std::initializer_list<enum ggml_unary_op> unary_ops);
+
+static int ggml_cuda_try_fuse_hc_post_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
+    ggml_tensor ** nd = cgraph->nodes;
+    int hp_i;
+    const ggml_tensor * gate_in  = nullptr;
+    const ggml_tensor * gate_out = nullptr;
+    if (nd[i]->op == GGML_OP_SCALE &&
+            ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        gate_in  = nd[i];
+        gate_out = nd[i + 2];
+        hp_i     = i + 3;
+    } else if (nd[i]->op == GGML_OP_UNARY &&
+            ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        gate_out = nd[i + 1];
+        hp_i     = i + 2;
+    } else {
+        return 0;
+    }
+    ggml_tensor * hp = nd[hp_i];
+    int r = hp_i + 1;
+    while (r < cgraph->n_nodes && ggml_cuda_hc_noop(nd[r])) {
+        r++;
+    }
+    if (r >= cgraph->n_nodes || nd[r]->op != GGML_OP_RMS_NORM || nd[r]->src[0] != hp) {
+        GGML_CUDA_HC_REFUSE("hc_post fold: after hc_post comes %s\n", r < cgraph->n_nodes ? ggml_op_desc(nd[r]) : "end");
+        return 0;
+    }
+    const ggml_tensor * rms = nd[r];
+    int j = r + 1;
+    while (j < cgraph->n_nodes && ggml_cuda_hc_noop(nd[j])) {
+        j++;
+    }
+    if (j >= cgraph->n_nodes || nd[j]->op != GGML_OP_MUL || (nd[j]->src[0] != rms && nd[j]->src[1] != rms)) {
+        GGML_CUDA_HC_REFUSE("hc_post fold: after the norm comes %s\n", j < cgraph->n_nodes ? ggml_op_desc(nd[j]) : "end");
+        return 0;
+    }
+    ggml_tensor * mul = nd[j];
+    int     idx[6];
+    ggml_op ops[6];
+    int     n = 0;
+    for (int k = i; k <= hp_i; k++) {
+        idx[n] = k;
+        ops[n] = nd[k]->op;
+        n++;
+    }
+    idx[n] = r; ops[n] = GGML_OP_RMS_NORM; n++;
+    idx[n] = j; ops[n] = GGML_OP_MUL;      n++;
+    const int outs[] = { hp_i, j };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idx, n, ops, outs, 2)) {
+        GGML_CUDA_HC_REFUSE("hc_post fold: subgraph (uses outside / flags)\n");
+        return 0;
+    }
+    if (!ggml_cuda_hc_rms_mul_prep(*cuda_ctx, rms, mul, cgraph, j, (ggml_cuda_hc_fuse_mask() & 16) ? 8 : 1, hp, gate_in, gate_out)) {
+        return 0;
+    }
+    return j - i;
+}
+
 // SCALE(down) -> [views] -> SILU(view lo) -> [reshape] -> MUL_MAT(w_up, silu) -> [reshapes] -> DSV4_HC_PRE(xn, gate): one launch
 // (ggml_cuda_gp100_hc_up). The nodes between SCALE and HC_PRE must be the chain or no-op views; SCALE (its inject rows feed the
 // next hc_post) and HC_PRE stay outputs, as does any view in the range. Returns the extra nodes consumed, 0 = not fused.
@@ -4028,6 +4092,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // 2..8-token form (one launch instead of five, bit-identical; GGML_CUDA_HC_FUSE=7 = one token only)
     if ((ggml_cuda_hc_fuse_mask() & 4) && node->op == GGML_OP_SCALE) {
         if (int n = ggml_cuda_try_fuse_hc_up(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    // p100-series (GGML_CUDA_HC_FUSE bit 32, with bits 1 and 2): the gated hc_post folded into the hc_norm launch that follows it
+    // (GGML_CUDA_HC_FUSE=31 = hc_post and the norm in two launches, as before)
+    if ((ggml_cuda_hc_fuse_mask() & 35) == 35 && (node->op == GGML_OP_SCALE || node->op == GGML_OP_UNARY)) {
+        if (int n = ggml_cuda_try_fuse_hc_post_norm(cuda_ctx, cgraph, i)) {
             return n;
         }
     }

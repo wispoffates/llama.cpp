@@ -53,6 +53,8 @@ void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x
 
 // qwen4exp hyper-connection: RMS_NORM -> MUL(gamma) over the hc streams in one launch on GP100, also filling the activation cache of
 // the matmul that reads `mul`: one token = the GP100 cache; 2..max_tok tokens = the h1 multi-column entry (the matmul at <= i_mul+16
-// must take that path). false = not taken.
+// must take that path). hp != nullptr (bit 32): rms->src[0] is that DSV4_HC_POST (identity comb, gated by SIGMOID [after the SCALE
+// gate_in] -> SCALE gate_out) and it is computed in the same launch, R' stored too. false = not taken.
 bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, ggml_tensor * mul,
-        const ggml_cgraph * cgraph, int i_mul, int max_tok);
+        const ggml_cgraph * cgraph, int i_mul, int max_tok,
+        ggml_tensor * hp = nullptr, const ggml_tensor * gate_in = nullptr, const ggml_tensor * gate_out = nullptr);
