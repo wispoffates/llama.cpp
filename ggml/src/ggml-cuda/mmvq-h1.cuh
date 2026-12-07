@@ -48,6 +48,11 @@ bool ggml_cuda_geglu_q8_1_try(ggml_backend_cuda_context & ctx, const ggml_cgraph
 bool ggml_cuda_mmvq_h1_fa_wants(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
 bool ggml_cuda_mmvq_h1_reserve(ggml_backend_cuda_context & ctx, const ggml_tensor * key, int64_t K, __half ** xh, float ** xs);
 
+// p100-series (qwen4exp hc_norm, 2..8 tokens): the h1 cache entry of the multi-column matvec that reads `mul` (contiguous, flattened
+// to [K, T]) within the next 16 nodes, claimed for the caller to fill with mmvq_h1_prep's values; false = no such matvec.
+bool ggml_cuda_mmvq_h1_claim_cols(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i_mul, const ggml_tensor * mul,
+                                  int64_t K, int64_t T, __half ** xh, float ** xs);
+
 // fp16 one-token MUL_MAT_ID for short K (q4_0, K 64..512, one thread per row; gemma4 ffn_down_exps under -sm tensor). _try runs it
 // (returns false if the shape is not handled); _glu_defer at a GLU node whose only reader it is skips the GLU launch (ctx.h1s_glu).
 bool ggml_cuda_mmvq_h1s_try(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
