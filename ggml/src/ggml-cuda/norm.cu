@@ -1,5 +1,6 @@
 #include "norm.cuh"
 #include "mmvq-gp100.cuh"
+#include "mmvq-h1.cuh"
 #include "unary.cuh"
 #include <cstdint>
 
@@ -2018,13 +2019,87 @@ static __global__ void rms_mul_prep_f32(const float * x, const int64_t x_stride,
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
 }
 
+// p100-series: the same for 2..8 tokens (MTP verify batches, --parallel 2 decode). Grid (S, hc, T). The norm part is
+// rms_mul_prep_f32's: the unfused norm's plan for hc*T <= 32 rows is the same fitted launch (1 float4 per thread), so dst is
+// bit-identical. The down matmul then takes the h1 multi-column path (mmvq_h1_qn: K = hc*n_embd >= 1024), whose activation is
+// mmvq_h1_prep's -- per 32 values s = max|x| (1 if 0), x/s in fp16 -- over the flat [K, T] input, i.e. over this output: written
+// here into the h1 cache entry the matmul looks up, so it launches no prep. Values are prepped in the same expression as there.
+template <int vpt>
+static __global__ void rms_mul_prep_h1_f32(const float * x, const int64_t x_stride, const int64_t x_stride_tok,
+        const float * __restrict__ w, const int64_t w_stride, float * dst, const int n_embd, const float eps,
+        __half * __restrict__ XH, float * __restrict__ XS) {
+#if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    extern __shared__ float rmp_smem[];
+    float * s_sum = rmp_smem;          // block_reduce scratch (32)
+    float * row   = rmp_smem + 32;     // this block's slice of the normalised row (n_embd / S)
+    const int c   = blockIdx.y;
+    const int t   = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int bsz = blockDim.x;
+    const int n4  = n_embd / 4;
+    const int sl4 = n4 / gridDim.x;            // float4 per slice (the launcher checks n4 % (8*S) == 0: whole 32-value groups)
+    const int lo4 = blockIdx.x * sl4;
+    const int64_t r0 = ((int64_t) t*gridDim.y + c)*n_embd;   // this (token, stream) row in dst = h1 row t, columns c*n_embd..
+    const float4 * x4 = (const float4 *) (x + t*x_stride_tok + c*x_stride);
+    const float4 * w4 = (const float4 *) (w + c*w_stride);
+    float4       * d4 = (float4 *) (dst + r0);
+
+    float4 xs[vpt];
+    float  tmp = 0.0f;
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*bsz;
+        if (i < n4) {
+            xs[k] = x4[i];
+            tmp += xs[k].x*xs[k].x + xs[k].y*xs[k].y + xs[k].z*xs[k].z + xs[k].w*xs[k].w;
+        }
+    }
+    tmp = block_reduce<block_reduce_method::SUM, 0>(tmp, s_sum);   // also orders every read of the row before the stores
+    const float scale = rsqrtf(tmp / n_embd + eps);
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = tid + k*bsz;
+        if (i >= lo4 && i < lo4 + sl4) {
+            float4 r = make_float4(scale*xs[k].x, scale*xs[k].y, scale*xs[k].z, scale*xs[k].w);
+            const float4 m = w4[i];
+            r.x *= m.x; r.y *= m.y; r.z *= m.z; r.w *= m.w;
+            d4[i] = r;
+            ((float4 *) row)[i - lo4] = r;
+        }
+    }
+    __syncthreads();
+
+    // mmvq_h1_prep over this slice: 32-value group g, lane l = value g*32 + l
+    const int l  = tid % WARP_SIZE;
+    const int ng = sl4 / 8;
+    for (int g = tid / WARP_SIZE; g < ng; g += bsz / WARP_SIZE) {
+        const float v = row[g*32 + l];
+        float m = fabsf(v);
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        }
+        const float s = m > 0.0f ? m : 1.0f;
+        const int64_t f = r0 + 4*lo4 + g*32 + l;
+        XH[f] = __float2half(v/s);
+        if (l == 0) {
+            XS[f/32] = s;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, x_stride, x_stride_tok, w, w_stride, dst, n_embd, eps, XH, XS);
+    NO_DEVICE_CODE;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+}
+
 // slices per stream (GGML_CUDA_HC_NORM_SPLIT, default 8; 1 = one block per stream as in HF5)
 static int hc_norm_split() {
     static const int S = [] { const char * e = getenv("GGML_CUDA_HC_NORM_SPLIT"); const int v = e ? atoi(e) : 8; return v < 1 ? 1 : v; }();
     return S;
 }
 
-bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, ggml_tensor * mul) {
+bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, ggml_tensor * mul,
+        const ggml_cgraph * cgraph, const int i_mul, const int max_tok) {
     if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL || !rms_norm_vec_enabled()) {
         GGML_CUDA_HC_REFUSE("hc_norm: not GP100 or the vec norm is off\n");
         return false;
@@ -2033,10 +2108,11 @@ bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tenso
     const ggml_tensor * w = mul->src[0] == rms ? mul->src[1] : mul->src[0];
     const int64_t n_embd = x->ne[0];
     const int64_t hc     = x->ne[1];
+    const int64_t T      = x->ne[2];   // tokens: 1, or 2..8 when max_tok allows (bit 16)
     const int why = (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || rms->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) ? 1 :
-        x->ne[2] != 1 || x->ne[3] != 1 ? 2 : x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 ? 3 :
-        !ggml_are_same_shape(w, mul) || !ggml_are_same_shape(mul, x) ? 4 : !ggml_is_contiguous_rows(w) || w->nb[1] % 16 != 0 ? 5 :
-        !ggml_is_contiguous(mul) ? 6 : n_embd % 32 != 0 || hc < 1 || hc > 8 ? 7 : 0;
+        T < 1 || T > max_tok || x->ne[3] != 1 ? 2 : x->nb[0] != sizeof(float) || x->nb[1] % 16 != 0 || x->nb[2] % 16 != 0 ? 3 :
+        w->ne[0] != n_embd || w->ne[1] != hc || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_are_same_shape(mul, x) ? 4 :
+        !ggml_is_contiguous_rows(w) || w->nb[1] % 16 != 0 ? 5 : !ggml_is_contiguous(mul) ? 6 : n_embd % 32 != 0 || hc < 1 || hc > 8 ? 7 : 0;
     if (why) {
         GGML_CUDA_HC_REFUSE("hc_norm: shape/type check %d (x %lld x %lld x %lld, w %lld x %lld)\n", why,
             (long long) x->ne[0], (long long) x->ne[1], (long long) x->ne[2], (long long) w->ne[0], (long long) w->ne[1]);
@@ -2049,7 +2125,7 @@ bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tenso
         }
     }
     // the plan rms_norm_f32_try_vec makes for this RMS_NORM * gamma (rows_ok false: gamma has hc rows)
-    const norm_plan plan = rms_norm_plan((int) (n_embd / 4), hc, false);
+    const norm_plan plan = rms_norm_plan((int) (n_embd / 4), hc*T, false);
     if (plan.kind != norm_plan_kind::FIT || (plan.vpt != 1 && plan.vpt != 2)) {
         GGML_CUDA_HC_REFUSE("hc_norm: norm plan kind %d vpt %d\n", (int) plan.kind, plan.vpt);
         return false;
@@ -2063,7 +2139,7 @@ bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tenso
     // S == 1 a block reads its whole row before its first store, so the exact same rows in place would still be safe)
     const char * xb = (const char *) x->data;
     const char * db = (const char *) mul->data;
-    const size_t xn = (size_t) x->nb[1]*hc, dn = ggml_nbytes(mul);
+    const size_t xn = (size_t) x->nb[2]*(T - 1) + (size_t) x->nb[1]*hc, dn = ggml_nbytes(mul);
     if (db < xb + xn && xb < db + dn && (S > 1 || db != xb)) {
         GGML_CUDA_HC_REFUSE("hc_norm: output overlaps the input\n");
         return false;
@@ -2073,14 +2149,27 @@ bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tenso
         GGML_CUDA_HC_REFUSE("hc_norm: n_embd %lld does not fit shared memory\n", (long long) n_embd);
         return false;
     }
+    float eps;
+    memcpy(&eps, rms->op_params, sizeof(float));
+    if (T > 1) {
+        __half * xh;
+        float  * xs;
+        if (!ggml_cuda_mmvq_h1_claim_cols(ctx, cgraph, i_mul, mul, n_embd*hc, T, &xh, &xs)) {
+            GGML_CUDA_HC_REFUSE("hc_norm: no h1 %lld-column matvec reads the output\n", (long long) T);
+            return false;
+        }
+        auto kern = plan.vpt == 1 ? rms_mul_prep_h1_f32<1> : rms_mul_prep_h1_f32<2>;
+        kern<<<dim3((unsigned) S, (unsigned) hc, (unsigned) T), plan.bs, smem, ctx.stream()>>>((const float *) x->data,
+            x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), (const float *) w->data, w->nb[1]/sizeof(float), (float *) mul->data,
+            (int) n_embd, eps, xh, xs);
+        return true;
+    }
     size_t off_ys, off_s16;
     char * base = ggml_cuda_gp100_act_cache_claim(ctx, mul, n_embd*hc, &off_ys, &off_s16);
     if (base == nullptr) {
         GGML_CUDA_HC_REFUSE("hc_norm: GP100 activation cache not available\n");
         return false;
     }
-    float eps;
-    memcpy(&eps, rms->op_params, sizeof(float));
     auto kern = plan.vpt == 1 ? rms_mul_prep_f32<1> : rms_mul_prep_f32<2>;
     kern<<<dim3((unsigned) S, (unsigned) hc), plan.bs, smem, ctx.stream()>>>((const float *) x->data, x->nb[1]/sizeof(float), (const float *) w->data,
         w->ne[1] == 1 ? 0 : w->nb[1]/sizeof(float), (float *) mul->data, (int) n_embd, eps, (half *) base,

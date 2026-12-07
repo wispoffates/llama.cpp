@@ -51,6 +51,8 @@ bool ggml_cuda_op_shexp_gate_rms_norm_mul(ggml_backend_cuda_context & ctx, const
 void ggml_cuda_op_l2_clip(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w, const ggml_tensor * l2_norm,
         const ggml_tensor * scale, const ggml_tensor * f, ggml_tensor * dst);
 
-// qwen4exp hyper-connection: RMS_NORM -> MUL(gamma) over the hc streams of one token in one launch on GP100 (one block per stream),
-// also filling the GP100 activation cache of the matmul that reads `mul`. false = not taken.
-bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, ggml_tensor * mul);
+// qwen4exp hyper-connection: RMS_NORM -> MUL(gamma) over the hc streams in one launch on GP100, also filling the activation cache of
+// the matmul that reads `mul`: one token = the GP100 cache; 2..max_tok tokens = the h1 multi-column entry (the matmul at <= i_mul+16
+// must take that path). false = not taken.
+bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, ggml_tensor * mul,
+        const ggml_cgraph * cgraph, int i_mul, int max_tok);
