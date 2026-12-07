@@ -1254,6 +1254,166 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_b32(
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
 }
 
+// p100-series: Q8_0 with 2..8 columns on gp100_mmvq_b32's geometry (speculative verify batches, --parallel decode, the server's
+// 4-token checkpoint batch). The old route, mmvq_h1_qn (one warp per 8 rows, no K split), launched 1..9 blocks for the small
+// Qwen4 matrices (ssm_beta_alpha 32 rows per card, attn_k/v and the shared expert 256, hc down_inject 260) and cost x3.6 a
+// one-column step in phase MTB. Here each staged row is decoded once and FMA'd against every column; every column runs the exact
+// chain of gp100_mmvq_b32<Q8_0, R, false, KS> (same half2 block sum, rescale, chunk order and K-split reduction), so with the same
+// R / KS as the one-column launch each column is bit-identical to computing that token alone.
+template <int R, int KS, int NC>
+static __global__ void __launch_bounds__(128) gp100_mmvq_b32_nc(
+        const void * __restrict__ vW, const half * __restrict__ y, const float2 * __restrict__ ys, float * __restrict__ dst,
+        const int nrows, const int nsb, const int stride_row, const int stride_dst) {
+#if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    typedef block_q8_0 block;
+    constexpr int BS     = sizeof(block);
+    constexpr int SEG_U4 = 32 * BS / sizeof(uint4); // 68
+    __shared__ uint4 stage[4][R][SEG_U4 + 1];
+
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int row0 = (blockIdx.x * (4 / KS) + warp / KS) * R;
+    const int nb   = nsb * (QK_K / QK8_0);
+    const int K    = nsb * QK_K;
+
+    const uint4 * rowp[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        rowp[r] = (const uint4 *) ((const block *) vW + (int64_t) min(row0 + r, nrows - 1) * stride_row);
+    }
+    float sum[NC][R];
+#pragma unroll
+    for (int c = 0; c < NC; c++) {
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            sum[c][r] = 0.0f;
+        }
+    }
+
+    for (int c0 = warp % KS; c0 * 32 < nb; c0 += KS) {
+        const int b0   = c0 * 32;
+        const int nblk = min(nb - b0, 32);
+        const int nu4  = (nblk * BS + 15) / 16;
+        uint4 v0[R], v1[R], v2[R];
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const uint4 * src = rowp[r] + b0 * BS / 16;
+            v0[r] = lane      < nu4 ? __ldg(src + lane)      : make_uint4(0, 0, 0, 0);
+            v1[r] = lane + 32 < nu4 ? __ldg(src + lane + 32) : make_uint4(0, 0, 0, 0);
+            v2[r] = lane + 64 < nu4 ? __ldg(src + lane + 64) : make_uint4(0, 0, 0, 0);
+        }
+        __syncwarp();
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            stage[warp][r][lane] = v0[r];
+            if (lane + 32 < SEG_U4) {
+                stage[warp][r][lane + 32] = v1[r];
+            }
+            if (lane + 64 < SEG_U4) {
+                stage[warp][r][lane + 64] = v2[r];
+            }
+        }
+        __syncwarp();
+
+        const int  b   = b0 + lane;
+        const bool act = lane < nblk;
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const uint8_t  * bb  = (const uint8_t *) &stage[warp][r][0] + BS * lane;
+            const uint32_t * w   = (const uint32_t *) ((uintptr_t) bb & ~(uintptr_t) 3);
+            const uint32_t   shf = ((uintptr_t) bb & 3) * 8;
+            const half       d   = __ushort_as_half((unsigned short) (__funnelshift_r(w[0], w[1], shf) & 0xFFFF));
+            const int      qo  = (shf + 16) / 32;
+            const uint32_t qsh = (shf + 16) % 32;
+            uint32_t pw[16]; // this lane's 32 weights + 128 as subnormal half2, decoded once for all columns
+#pragma unroll
+            for (int k = 0; k < 8; k++) {
+                const uint32_t q = __funnelshift_r(w[qo + k], w[qo + k + 1], qsh) ^ 0x80808080u;
+                pw[2*k + 0] = __byte_perm(q, 0, 0x4140);
+                pw[2*k + 1] = __byte_perm(q, 0, 0x4342);
+            }
+#pragma unroll
+            for (int c = 0; c < NC; c++) {
+                const uint4 zero4 = make_uint4(0, 0, 0, 0);
+                const uint4 * yp = (const uint4 *) (y + (int64_t) c * K + 32 * b);
+                const uint4 yv[4] = {act ? __ldg(yp) : zero4, act ? __ldg(yp + 1) : zero4, act ? __ldg(yp + 2) : zero4, act ? __ldg(yp + 3) : zero4};
+                const float2 sc = act ? __ldg(ys + (int64_t) c * (K / 32) + b) : make_float2(0.0f, 0.0f);
+                const half2 * Y = (const half2 *) yv;
+                half2 acc = __float2half2_rn(0.0f);
+#pragma unroll
+                for (int k = 0; k < 8; k++) {
+                    acc = __hfma2(*(const half2 *) &pw[2*k + 0], Y[2*k + 0], acc);
+                    acc = __hfma2(*(const half2 *) &pw[2*k + 1], Y[2*k + 1], acc);
+                }
+                const float sv = __half2float(__hadd(__low2half(acc), __high2half(acc)));
+                if (act) {
+                    sum[c][r] = fmaf(__half2float(d), fmaf(sv, sc.x, -128.0f * sc.y), sum[c][r]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < NC; c++) {
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                sum[c][r] += __shfl_xor_sync(0xFFFFFFFF, sum[c][r], o);
+            }
+        }
+    }
+    if constexpr (KS == 1) {
+#pragma unroll
+        for (int c = 0; c < NC; c++) {
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                if (lane == 0 && row0 + r < nrows) {
+                    dst[(int64_t) c * stride_dst + row0 + r] = sum[c][r];
+                }
+            }
+        }
+    } else { // gp100_store_ksplit for NC columns: one barrier, warp 0 adds the four slices in the same order
+        __shared__ float red[4][NC][R];
+        if (lane == 0) {
+#pragma unroll
+            for (int c = 0; c < NC; c++) {
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    red[warp][c][r] = sum[c][r];
+                }
+            }
+        }
+        __syncthreads();
+        if (warp == 0 && lane == 0) {
+#pragma unroll
+            for (int c = 0; c < NC; c++) {
+#pragma unroll
+                for (int r = 0; r < R; r++) {
+                    if (row0 + r < nrows) {
+                        dst[(int64_t) c * stride_dst + row0 + r] = red[0][c][r] + red[1][c][r] + red[2][c][r] + red[3][c][r];
+                    }
+                }
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(vW, y, ys, dst, nrows, nsb, stride_row, stride_dst);
+    NO_DEVICE_CODE;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+}
+
+// GGML_CUDA_B32_NC_MAXROWS: Q8_0 2..8-column matmuls with at most this many rows take gp100_mmvq_b32_nc (default 2047 = the
+// K-split regime of the one-column kernel; 0 = none, the v5.51 route mmvq_h1_qn; a large value = every row count)
+static int64_t gp100_b32_nc_maxrows() {
+    static const int64_t v = [] { const char * e = getenv("GGML_CUDA_B32_NC_MAXROWS"); return e ? (int64_t) atoll(e) : (int64_t) 2047; }();
+    return v;
+}
+
+bool ggml_cuda_gp100_q8_0_nc_take(const ggml_tensor * src0, const ggml_tensor * src1) {
+    return src0->type == GGML_TYPE_Q8_0 && src1->ne[1] >= 2 && src1->ne[1] <= 8 && src0->ne[1] <= gp100_b32_nc_maxrows();
+}
+
 bool ggml_cuda_gp100_mmvq_supported(const int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
                                     const ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion) {
     if (cc != GGML_CUDA_CC_PASCAL || GGML_CUDA_CC_IS_AMD(cc) || GGML_CUDA_CC_IS_MTHREADS(cc)) {
@@ -1286,7 +1446,7 @@ bool ggml_cuda_gp100_mmvq_supported(const int cc, const ggml_tensor * src0, cons
     const int64_t ncols = src1->ne[1];
     if (ncols < 1 || ncols > 8 || dst->ne[1] != ncols ||
         (ncols > 1 && (fusion || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K &&
-                                  src0->type != GGML_TYPE_IQ4_XS)))) {
+                                  src0->type != GGML_TYPE_IQ4_XS && !ggml_cuda_gp100_q8_0_nc_take(src0, src1))))) {
         // Q6_K has a multi-column kernel (gp100_mmvq_q6_K_nc) but it loses to the generic int8 path at 5 columns
         // in situ (7.68 vs 6.18 ms per verify batch), so Q6_K batches stay generic
         return false;
@@ -1420,6 +1580,14 @@ static void gp100_launch_nc(const void * W, const half * y, const float2 * ys, c
     if constexpr (type == GGML_TYPE_Q6_K) {
         constexpr int R6 = 4;
         gp100_mmvq_q6_K_nc<R6, NC><<<(nrows + 4*R6 - 1) / (4*R6), 128, 0, stream>>>(W, y, ys, s16, dst, nrows, nsb, stride_row, stride_dst);
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        // the one-column launch's geometry (gp100_dispatch: R = nrows < 2048 ? 1 : 4; K-split below 2048 rows), so every column is
+        // bit-identical to it; gp100_rows_override tables are not consulted (they hold no Qwen4 Q8_0 row counts)
+        if (nrows < 2048) {
+            gp100_mmvq_b32_nc<1, 4, NC><<<nrows, 128, 0, stream>>>(W, y, ys, dst, nrows, nsb, stride_row, stride_dst);
+        } else {
+            gp100_mmvq_b32_nc<4, 1, NC><<<(nrows + 15) / 16, 128, 0, stream>>>(W, y, ys, dst, nrows, nsb, stride_row, stride_dst);
+        }
     } else if constexpr (type == GGML_TYPE_IQ4_XS) {
         gp100_mmvq_iq4_xs_nc<R, NC><<<nblocks, 128, 0, stream>>>(W, y, ys, dst, nrows, nsb, stride_row, stride_dst);
     } else {
@@ -1449,6 +1617,7 @@ static void gp100_dispatch_nc(const ggml_type type, const void * W, const half *
         case GGML_TYPE_Q5_K: gp100_dispatch_nc_t<GGML_TYPE_Q5_K>(W, y, ys, s16, dst, nrows, nsb, stride_row, ncols, stride_dst, stream); break;
         case GGML_TYPE_IQ4_XS: gp100_dispatch_nc_t<GGML_TYPE_IQ4_XS>(W, y, ys, s16, dst, nrows, nsb, stride_row, ncols, stride_dst, stream); break;
         case GGML_TYPE_Q6_K: gp100_dispatch_nc_t<GGML_TYPE_Q6_K>(W, y, ys, s16, dst, nrows, nsb, stride_row, ncols, stride_dst, stream); break;
+        case GGML_TYPE_Q8_0: gp100_dispatch_nc_t<GGML_TYPE_Q8_0>(W, y, ys, s16, dst, nrows, nsb, stride_row, ncols, stride_dst, stream); break;
         default: GGML_ABORT("no GP100 multi-column kernel for this type");
     }
 }

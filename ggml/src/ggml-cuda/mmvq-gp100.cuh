@@ -37,3 +37,6 @@ char * ggml_cuda_gp100_act_cache_claim(ggml_backend_cuda_context & ctx, const gg
 // output (its inject rows are read later). false = not taken.
 bool ggml_cuda_gp100_hc_up(ggml_backend_cuda_context & ctx, const ggml_tensor * scale, ggml_tensor * scale_dst_unused,
                            const ggml_tensor * mm_up, ggml_tensor * hc_pre);
+
+// p100-series: Q8_0 2..8-column matmuls the GP100 path takes (gp100_mmvq_b32_nc; GGML_CUDA_B32_NC_MAXROWS)
+bool ggml_cuda_gp100_q8_0_nc_take(const ggml_tensor * src0, const ggml_tensor * src1);
