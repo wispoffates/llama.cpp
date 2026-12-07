@@ -4020,12 +4020,24 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 // graph_optimize of its own (ggml_backend_graph_alloc_deps).
 void ggml_cuda_hc_fold_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     // GGML_CUDA_HC_FOLD_DEPS=0: no dependencies (diagnostic: the fold then refuses wherever the allocator overlaps it)
-    static const bool deps_on = [] { const char * e = getenv("GGML_CUDA_HC_FOLD_DEPS"); return !e || atoi(e) != 0; }();
-    if ((ggml_cuda_hc_fuse_mask() & 35) != 35 || !deps_on) {
+    // GGML_CUDA_HC_FOLD_DEPS=2: also in prompt graphs (diagnostic: the 9564b99d4c behaviour, see below)
+    static const int deps_mode = [] { const char * e = getenv("GGML_CUDA_HC_FOLD_DEPS"); return e ? atoi(e) : 1; }();
+    if ((ggml_cuda_hc_fuse_mask() & 35) != 35 || deps_mode == 0) {
         return;
     }
     const int max_tok = (ggml_cuda_hc_fuse_mask() & 16) ? 8 : 1;
     ggml_tensor ** nd = cgraph->nodes;
+    // Decode-sized graphs only. A prompt graph crops its last layer to the output rows (qwen4exp crop_before_nextn), so
+    // that layer's hc_post sees 1 token and matches; with its dependencies, later prompt ubatches ran ~20 ms slower
+    // (phase HPD: pp3072 -3 %, pp1024 equal) for one fold per graph.
+    if (deps_mode == 1) {
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            if (nd[i]->op == GGML_OP_DSV4_HC_POST && nd[i]->ne[2] > max_tok) {
+                return;
+            }
+        }
+    }
+    int n_deps = 0;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * hp = nd[i];
         if (hp->op != GGML_OP_DSV4_HC_POST || hp->src[3] != nullptr || hp->ne[2] < 1 || hp->ne[2] > max_tok) {
@@ -4059,7 +4071,11 @@ void ggml_cuda_hc_fold_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optim
                 params->add_alloc_dep(params->user_data, t, nd[j]);
             }
         }
+        n_deps++;
         i = j;
+    }
+    if (n_deps > 0 && ggml_cuda_hc_debug_line()) {
+        fprintf(stderr, "hc-fuse fold deps: %d hc_post in a %d-node graph\n", n_deps, cgraph->n_nodes);
     }
 }
 
