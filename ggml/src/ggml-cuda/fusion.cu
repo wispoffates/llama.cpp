@@ -78,12 +78,12 @@ static int ggml_cuda_try_fuse_hc_norm(ggml_backend_cuda_context * cuda_ctx, ggml
 // anchored at the gate chain's first node: hc_post folds into the hc_norm launch above (each slice block recomputes its stream's
 // R' instead of reading it; R' is still stored). The chain must be contiguous up to the MUL -- the launch runs at the anchor, so a
 // node in between could otherwise see the norm output early or have its inputs overwritten. Returns the extra nodes consumed.
-// p100-series diagnostic: GGML_CUDA_FUSE_TRACE=1 logs (stderr, first 2000 lines) where the moe_weighted_reduction and hc_post gate
+// p100-series diagnostic: GGML_CUDA_FUSE_TRACE=1 logs (stderr, first 20000 lines) where the moe_weighted_reduction and hc_post gate
 // fusions refuse, with the graph's node count, and every graph that gets the hc_post fold's alloc deps (uncapped by HC_DEBUG's 64)
 static bool ggml_cuda_fuse_trace() {
     static int n = 0;
     static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_TRACE"); return e && atoi(e) != 0; }();
-    return on && n++ < 2000;
+    return on && n++ < 20000;
 }
 
 static bool ggml_cuda_can_fuse(const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops,
