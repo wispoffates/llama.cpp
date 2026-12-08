@@ -5,18 +5,18 @@
 > upstream commits and gated on real P100s (correctness, KL divergence, speed, serving) before each `p100-series-vX.Y` tag.
 > Other GPUs keep upstream's code paths.
 >
-> **Current release: [`p100-series-v5.51`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.51)** (on upstream [`59b716523`](https://github.com/ggml-org/llama.cpp/commit/59b716523), 2026-12-05; Qwen4 decode +8 %, fully gated).
+> **Current release: [`p100-series-v5.52`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.52)** (on upstream [`0c602eb62`](https://github.com/ggml-org/llama.cpp/commit/0c602eb62), 2026-12-08; Qwen4 decode +6 %, 2..8-token batches -30 %, fully gated).
 >
 > - What's in it and how to build: [P100-SERIES.md](P100-SERIES.md)
 > - Measured gains, step by step vs stock llama.cpp (decode up to 1.7x, plus better accuracy): [docs/p100/PERFORMANCE.md](docs/p100/PERFORMANCE.md)
 > - Much of this builds on other people's work: [CREDITS.md](CREDITS.md)
 > - Contributing (AI-written PRs welcome here): [CONTRIBUTING.md](CONTRIBUTING.md)
 >
-> Who wrote the 285 code patches in `p100-series-v5.51` (git authorship; carried commits link their originals):
+> Who wrote the 307 code patches in `p100-series-v5.52` (git authorship; carried commits link their originals):
 >
 > | Author | Patches | What |
 > |---|---|---|
-> | [wispoffates](https://github.com/wispoffates) (maintainer, with Claude Code) | 238 | Pascal kernels, two-GPU tensor-split engine, expert cache, Flash-Next, checkpoint staging, Qwen4 hyper-connection fusions; 13 of them also credit [qr0n](https://github.com/qr0n/p100-llama-cpp), [buun](https://github.com/spiritbuun/buun-llama-cpp), [Keoian](https://github.com/Keoian), [Tom1tk](https://github.com/Tom1tk/llama.cpp-Pascal), [AlexSkellington](https://github.com/AlexSkellington/llama.cpp-pascal) [sbendhiba](https://github.com/sbendhiba/llama-cpp-pascal-patches), [stew675](https://github.com/stew675/llama-cpp-rdna-boosts) or upstream PR [#33707](https://github.com/ggml-org/llama.cpp/pull/33707) as co-author / source |
+> | [wispoffates](https://github.com/wispoffates) (maintainer, with Claude Code) | 260 | Pascal kernels, two-GPU tensor-split engine, expert cache, Flash-Next, checkpoint staging, Qwen4 hyper-connection fusions and multi-token kernels; 21 of them also credit [qr0n](https://github.com/qr0n/p100-llama-cpp), [buun](https://github.com/spiritbuun/buun-llama-cpp), [Keoian](https://github.com/Keoian), [Tom1tk](https://github.com/Tom1tk/llama.cpp-Pascal), [AlexSkellington](https://github.com/AlexSkellington/llama.cpp-pascal), [sbendhiba](https://github.com/sbendhiba/llama-cpp-pascal-patches), [stew675](https://github.com/stew675/llama-cpp-rdna-boosts), [Megla123](https://github.com/Megla123/Scream-P100), [Kmic-68](https://github.com/Kmic-68/llama.cpp) or upstream PR [#33707](https://github.com/ggml-org/llama.cpp/pull/33707) as co-author / source |
 > | Kaden ([Kmic-68](https://github.com/Kmic-68/llama.cpp)) | 33 | the original sm_60 matvec rebuild, fp16 Q6_K verify matvecs, cuBLAS ALGO6, sampler prefilter, fp32 fold of the tile-FA accumulator |
 > | [drrros](https://github.com/ggml-org/llama.cpp/pull/29963) | 5 | pipeline parallelism with MoE experts in host memory (upstream PR #29963) |
 > | [Keoian](https://github.com/Keoian) (via Kmic-68) | 4 | faster repetition penalties, LoRA under tensor split, cheaper chat-turn checkpoints |
