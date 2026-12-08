@@ -179,6 +179,42 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Speed (Qwen4-35B-A3B UD-Q4_K_XL, production flags):** served decode 65.5-66.2 -> 70.8-71.6 t/s (+7.5..8.1 %), llama-bench tg128
     67.3 -> 72.6 (+7.8 %; +6.3 % at 16K depth), prefill unchanged; kernel launches -24 %. Other models unchanged.
   - Flash-Next (also qwen4exp) can take bits 2 and 4 but was not re-gated with them; set `GGML_CUDA_HC_FUSE=0` there to stay on v5.50's path.
+- Since v5.52 (upstream `0c602eb62`, 67 commits past v5.51's base; includes upstream's own #33707 and the id -1 skip #33618):
+  **Qwen4 multi-token batches** -- MTP verify, `--parallel 2` decode and the server's 4-token checkpoint batch -- get the one-token
+  kernels' layouts, plus a faster one-token step. gemma4, nemotron and glimmer give KL divergence identical to v5.51.
+  - **Hyper-connections on 2..8 tokens (`GGML_CUDA_HC_FUSE` bits 8 and 16, idea from buun `7b7fa9163`):** bit 8 = the hc mix tail
+    fusion (bit 4) for 2..8 tokens, bit 16 = the hc norm fusion (bit 2) for 2..8 tokens with the h1 multi-column activations.
+    **Bit 32** folds the gated hc_post into the hc_norm launch that follows it (needs bits 1 and 2; idea from Megla123/Scream-P100's
+    hc read); the graph keeps the fold's inputs allocated until its MUL (`GGML_CUDA_HC_FOLD_DEPS`, diagnostic: 0 none, 1 every chain =
+    default, 2 / 3 decode-sized only; under `-sm tensor` this runs through the meta backend's new graph_optimize hook,
+    `GGML_META_GRAPH_OPTIMIZE=0` = none). `GGML_CUDA_HC_FUSE=7` restores v5.51's fusions.
+  - **Multi-token MoE experts:** the GP100 MUL_MAT_ID kernels take up to `GGML_CUDA_GP100_ID_MT` tokens (default 8; 1 = v5.51, where
+    2..8-token batches ran `mul_mat_vec_q_moe` at x9.6 the one-token cost). Skipped expert slots (id -1) are zeroed / skipped in
+    every P100 MoE path (tile-mm, matvecs, weighted sum).
+  - **Q8_0 2..8-column matvecs** with at most `GGML_CUDA_B32_NC_MAXROWS` rows (default 2047; 0 = v5.51's `mmvq_h1_qn`) run on the
+    one-column GP100 geometry (`gp100_mmvq_b32_nc`). This also takes glimmer's small Q8_0 matmuls in its 2..4-token batches.
+  - **Activation cache:** the GP100 matvec activation prep is cached in `GGML_CUDA_GP100_ACT_CACHE_N` entries (default 4, 1 = v5.51);
+    the hc norm (`GGML_CUDA_HC_NORM_GP100=0` = off) and the h1 multi-column Q8_0 prep (`GGML_CUDA_MMVQ_H1_DUAL=0` = off) write it
+    directly, so consumers don't prep the same activation twice. Values are bit-identical to a fresh prep.
+  - **One-token kernels (ideas from Megla123/Scream-P100):** hc_up does one (row, block) dot per lane (`GGML_CUDA_HC_UP_REMAP=0` = the
+    v5.51 lane layout); MUL_MAT_ID with K = one super-block (Qwen4's routed ffn_down per card) uses one 8-lane group per row,
+    `GGML_CUDA_ID_GS1` 0 = v5.51, 1 / 2 = variants, 3 = Q6_K as 1 and K-quants as 2 (default). All bit-identical.
+  - **AllReduce host fence** (ported from Kmic-68 `6127d4059`): both GPUs enqueue their half of the in-kernel AllReduce before either
+    thread issues more work, which fixes a 2-GPU hang during lazy weight loads. `GGML_META_AR_FENCE=0` disables it (measurement only).
+  - **Cheaper graph rebuilds under `-sm tensor`:** the meta backend's split state shrinks with the CMake option
+    `GGML_META_MAX_DEVICES` (release builds use 2: 328 instead of 1096 bytes per tensor), its per-device tensors live inline: host
+    cost per rebuild 24.0 -> 18.1 ms (MTP drafting rebuilds often). Builds for more than two GPUs leave it unset (default 8).
+  - **Diagnostics (off by default):** `GGML_ALLOC_TRACE` (allocator plans), `GGML_CUDA_FUSE_TRACE` (fusion refusals, capped at 20000
+    lines), `LLAMA_GRAPH_TIMING=1` / `GGML_META_TIMING=1` (host time per graph build / allocation / meta rebuild, every 500 ubatches).
+  - **Numerics:** with every switch above at its v5.51 value (`GGML_CUDA_HC_FUSE=7 GGML_CUDA_GP100_ID_MT=1 GGML_CUDA_B32_NC_MAXROWS=0
+    GGML_CUDA_GP100_ACT_CACHE_N=1 GGML_CUDA_MMVQ_H1_DUAL=0 GGML_CUDA_HC_NORM_GP100=0 GGML_CUDA_HC_UP_REMAP=0 GGML_CUDA_ID_GS1=0
+    GGML_META_AR_FENCE=0 GGML_META_GRAPH_OPTIMIZE=0`) Qwen4 is bit-identical to v5.51 (KL divergence rows, served texts). With the
+    defaults, one-token decode and prompts are identical; 2..8-token batches round differently: against full-F32 references on an
+    8K set, `-ub 2` 0.01436 -> 0.01259 and `-ub 8` 0.01424 -> 0.01280 (closer). Served Qwen4 texts reword early (the 4-token
+    checkpoint batch), glimmer's late or in whitespace only.
+  - **Speed (Qwen4-35B-A3B UD-Q4_K_XL, production flags, gate G52):** llama-bench tg128 +6.0 % (+5.6 % at 16K depth), 2..8-token
+    batches -29..-30 % time; served decode +2.9..5.6 %, prompts +3..9 %; `--parallel 2` concurrent +31..39 %; with the MTP head
+    (n 3, ctx 65536, not the production config) +12.7 % vs v5.51 with MTP. gemma4 served +0.3..1.8 %, nemotron and glimmer flat.
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
@@ -358,7 +394,7 @@ llama-server --model Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf
 | lich-77 LRU cache base (step R9) | `--split-mode tensor --n-cpu-moe 999 --moe-lru-slots 256 --load-mode none`, no MTP (the MTP draft crashes at that commit) |
 | Kmic-68 fork | `--split-mode layer --flash-attn off --n-cpu-moe 36`, no MTP (its loader cannot read the standalone MTP head; flash attention on aborts in the QSA layers; fewer CPU expert layers run out of VRAM) |
 
-### Qwen4-35B-A3B (MoE, 256 experts top-8; since v5.50, gated since v5.51)
+### Qwen4-35B-A3B (MoE, 256 experts top-8; since v5.50, gated since v5.51; multi-token kernels since v5.52)
 
 - Models tested: ggml-org `Qwen4-35B-A3B-Q4_K_M.gguf` (36.0 GB, sha256 `064e8f1ca0dd...`) and unsloth `UD-Q4_K_XL` (2 shards, 24.7 +
   11.5 GB, MTP layer inside); vision projector unsloth `mmproj-F16.gguf`.
@@ -396,6 +432,6 @@ Split flags as in production: `-sm tensor` (Swift adds `-ts 49.3,50.7`), nemotro
 ## Builds
 
 - p100-series and every ladder step: `cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60 -DCMAKE_BUILD_TYPE=Release`, CUDA 12.4,
-  gcc 15.2 (Ubuntu 26.04 toolchain).
+  gcc 15.2 (Ubuntu 26.04 toolchain). Since v5.52 the p100-series release adds `-DGGML_META_MAX_DEVICES=2` (two-GPU builds only).
 - Kmic-68's fork (tip `d90ec36a3`): the same plus `-DGGML_CUDA_FA_QUANTS=all` (its documented flag) and a one-line `#include <algorithm>`
   in `src/llama-context.cpp` so it builds with gcc 15; no other change.
