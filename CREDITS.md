@@ -9,7 +9,7 @@ Commits written by the maintainer with AI help carry an `Assisted-by:` trailer.
 
 | Source | What we carry | License |
 |---|---|---|
-| [Kmic-68/llama.cpp](https://github.com/Kmic-68/llama.cpp) `p100-optimizations` (Kaden) | the sm_60 matvec rebuild (staged activations, vdr/geometry, cached q8_1 activation), fp16 Q6_K verify matvecs, cuBLAS ALGO6 prefill, the sampler top-k prefilter, MTP catch-up, q4_0 draft head and the per-KV-tile fp32 fold of the tile flash-attention accumulator -- split into individual commits authored by Kaden, each linking its original | MIT |
+| [Kmic-68/llama.cpp](https://github.com/Kmic-68/llama.cpp) `p100-optimizations` (Kaden) | the sm_60 matvec rebuild (staged activations, vdr/geometry, cached q8_1 activation), fp16 Q6_K verify matvecs, cuBLAS ALGO6 prefill, the sampler top-k prefilter, MTP catch-up, q4_0 draft head and the per-KV-tile fp32 fold of the tile flash-attention accumulator -- split into individual commits authored by Kaden, each linking its original; since v5.52 also the host fence after the in-kernel AllReduce enqueue (2-GPU lazy-load deadlock, `6127d4059`, ported) | MIT |
 | [Keoian](https://github.com/Keoian), contributions to Kmic-68/llama.cpp (PRs #7, #8, #14, #16) | repetition penalties visiting only the window's tokens, LoRA adapters under `-sm tensor`, keeping the just-restored checkpoint, no prompt split at the last user message (cherry-picked with their authorship), and the MTP hidden-row-by-position fix (ported to upstream's drafter, co-authored) | MIT |
 | [qr0n/p100-llama-cpp](https://github.com/qr0n/p100-llama-cpp) | GP100 fp16 matvec (patches 0007, 0008), recurrent-state clear with fill (0014), activation buffer sizing (0017) | MIT |
 | [KaneQuah/p100-optimization-q8](https://github.com/KaneQuah/p100-optimization-q8) (Kane) | the fused gated-delta-net decode chain (extended here to Flash-Next and MTP rollback slots), the sm_60 IQ matvec tuning and the per-expert MoE MMQ tile sizing (carried v5.37-v5.40; upstream #31047 does the same on every GPU since v5.41), cherry-picked with their authorship | MIT |
@@ -20,14 +20,15 @@ Commits written by the maintainer with AI help carry an `Assisted-by:` trailer.
 | [sacroferno/llama-cpp-nodp4a-opt](https://github.com/sacroferno/llama-cpp-nodp4a-opt) | the graph-allocator re-plan when a node's output flag changes after planning (patch 01, adapted) | MIT |
 | drrros, [ggml-org/llama.cpp#29963](https://github.com/ggml-org/llama.cpp/pull/29963) | pipeline parallelism with MoE experts in host memory | MIT |
 | wrj97, [ggml-org/llama.cpp#29509](https://github.com/ggml-org/llama.cpp/pull/29509) | draft KV kept out of context checkpoints | MIT |
-| 3219378872, [ggml-org/llama.cpp#33707](https://github.com/ggml-org/llama.cpp/pull/33707) | the SIGMOID -> SCALE -> DSV4_HC_POST fusion for Qwen4 files with merged `hc_*_down_inject` (ported, v5.51) | MIT |
+| 3219378872, [ggml-org/llama.cpp#33707](https://github.com/ggml-org/llama.cpp/pull/33707) | the SIGMOID -> SCALE -> DSV4_HC_POST fusion for Qwen4 files with merged `hc_*_down_inject` (ported in v5.51; merged upstream since v5.52's base, the series keeps its `GGML_CUDA_HC_FUSE` bit-1 switch) | MIT |
 | other open upstream PRs | carried until merged, each with its original author and PR number in the message | MIT |
 
 ## Ideas and measurements we learned from (no code copied)
 
 - [Niko1221/Strata](https://github.com/Niko1221/Strata) -- Flash-Next on consumer hardware: route-tail expert skip, QSA memory tricks (MIT)
-- [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) -- Flash-Next on 2x P100: lending expert-cache VRAM to big prompt chunks (`FNX_PF_LEND`), the idea behind v5.45's `LLAMA_MOE_LRU_LEND_MIB` (MIT)
+- [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) -- Flash-Next on 2x P100: lending expert-cache VRAM to big prompt chunks (`FNX_PF_LEND`), the idea behind v5.45's `LLAMA_MOE_LRU_LEND_MIB`; for v5.52 the hc read that applies the pending block output (our hc_post fold), one (row, block) dot per lane in hc_up, one 8-lane group per row for one-super-block MUL_MAT_ID and the next K chunk in flight during the dot (MIT)
 - [stew675/llama-cpp-rdna-boosts](https://github.com/stew675/llama-cpp-rdna-boosts) -- block 0010 (qwen4exp hyper-connections): folding the hc norm, its gamma and the mix tail into fewer launches, the idea behind v5.51's `GGML_CUDA_HC_FUSE` bits 2 and 4
+- [spiritbuun/buun-llama-cpp](https://github.com/spiritbuun/buun-llama-cpp) -- `7b7fa9163`: hc_up / hc_norm fusions over several tokens, the idea behind v5.52's 2..8-token hyper-connection kernels (`GGML_CUDA_HC_FUSE` bits 8 and 16)
 - [ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) -- fused up/gate and P2P reduce ideas, register-resident row sums (#2721)
 - [shinbunbun/llama-cpp-p100-patches](https://github.com/shinbunbun/llama-cpp-p100-patches) -- a measured, rebased patch series for P100; our maintenance model
 - [apollo-mg/Project-Apollo](https://github.com/apollo-mg/Project-Apollo), [vmelnic/pascal-llm](https://github.com/vmelnic/pascal-llm) -- P100 profiling findings and prior art (these repos have no license; we used findings only)
