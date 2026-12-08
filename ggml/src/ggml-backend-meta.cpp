@@ -2550,7 +2550,51 @@ static bool meta_match_ar_norm(const ggml_cgraph * g, const ggml_tensor * ar, me
     return true;
 }
 
+// p100-series (phase GRT, 12-08): GGML_META_TIMING=1 -> host time of meta graph_compute, split into the subgraph rebuild (simple
+// tensors + split states / subgraph boundaries / per-device cgraphs) and the rest, per call kind (rebuilt / reused), printed every
+// 500 rebuilds to stderr. Measures what a verify-width change costs in this backend.
+struct meta_timing {
+    uint64_t n_reb = 0, n_reuse = 0;
+    double   t_map = 0, t_split = 0, t_cg = 0, t_total_reb = 0, t_total_reuse = 0;   // ms
+};
+static bool meta_timing_on() {
+    static const bool on = [] { const char * e = getenv("GGML_META_TIMING"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static std::map<const void *, meta_timing> g_meta_timing;   // per meta backend (the main and the MTP draft context have their own)
+static thread_local int64_t g_meta_t_map = 0, g_meta_t_split = 0, g_meta_t_cg = 0;
+static thread_local bool    g_meta_rebuilt = false;
+
+static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t backend, struct ggml_cgraph * cgraph);
+
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    if (!meta_timing_on()) {
+        return ggml_backend_meta_graph_compute_impl(backend, cgraph);
+    }
+    g_meta_rebuilt = false;
+    g_meta_t_map = g_meta_t_split = g_meta_t_cg = 0;
+    const int64_t t0 = ggml_time_us();
+    const ggml_status st = ggml_backend_meta_graph_compute_impl(backend, cgraph);
+    const double dt = (ggml_time_us() - t0) / 1000.0;
+    meta_timing & T = g_meta_timing[backend];
+    if (g_meta_rebuilt) {
+        T.n_reb++;
+        T.t_total_reb += dt;
+        T.t_map += g_meta_t_map / 1000.0; T.t_split += g_meta_t_split / 1000.0; T.t_cg += g_meta_t_cg / 1000.0;
+        if (T.n_reb % 500 == 0) {
+            fprintf(stderr, "meta-timing %p: %llu rebuilt calls: host %.3f ms avg (simple tensors %.3f, subgraph split %.3f, per-device "
+                    "cgraphs %.3f); %llu reused calls: host %.3f ms avg; graph %d nodes\n",
+                    (const void *) backend, (unsigned long long) T.n_reb, T.t_total_reb / T.n_reb, T.t_map / T.n_reb, T.t_split / T.n_reb, T.t_cg / T.n_reb,
+                    (unsigned long long) T.n_reuse, T.n_reuse ? T.t_total_reuse / T.n_reuse : 0.0, cgraph->n_nodes);
+        }
+    } else {
+        T.n_reuse++;
+        T.t_total_reuse += dt;
+    }
+    return st;
+}
+
+static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
@@ -2570,7 +2614,10 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         assert(needs_rebuild);
     }
 
+    int64_t t_rb0 = 0, t_rb1 = 0, t_rb2 = 0;
     if (needs_rebuild) {
+        g_meta_rebuilt = true;
+        t_rb0 = ggml_time_us();
         std::set<ggml_backend_buffer_t> used_buffers;
         for (int i = 0; i < cgraph->n_leafs; i++) {
             if (ggml_backend_buffer_is_meta(cgraph->leafs[i]->buffer)) {
@@ -2611,6 +2658,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 GGML_ASSERT(bcj.nodes[i]);
             }
         }
+        t_rb1 = ggml_time_us();
 
         {
             // For MoE models it may make sense to delay the AllReduce in order to reduce I/O:
@@ -2829,6 +2877,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
         backend_ctx->uid         = cgraph->uid;
         backend_ctx->n_subgraphs = n_subgraphs;
+        t_rb2 = ggml_time_us();
 
         if (max_tmp_size > backend_ctx->max_tmp_size) {
             for (size_t j = 0; j < n_backends; j++) {
@@ -2887,6 +2936,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 cgraph_ij->uid = ggml_graph_next_uid();
             }
         }
+        const int64_t t_rb3 = ggml_time_us();
+        g_meta_t_map = t_rb1 - t_rb0; g_meta_t_split = t_rb2 - t_rb1; g_meta_t_cg = t_rb3 - t_rb2;
     }
 
     size_t iga = 0; // i graph aux
