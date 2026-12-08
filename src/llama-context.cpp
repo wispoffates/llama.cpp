@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include <map>
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -444,6 +445,11 @@ llama_context::llama_context(
     // only the PLE conv uses it, skip the probe for the other models
     cparams.fused_conv_2d_dw = true;
     cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
+    // p100-series: LLAMA_PLE_CONV_DW=0 keeps the im2col + mul_mat PLE conv of v5.53 (A/B and rollback of upstream #34164)
+    if (const char * e = getenv("LLAMA_PLE_CONV_DW"); e != nullptr && atoi(e) == 0) {
+        cparams.fused_conv_2d_dw = false;
+        cparams.auto_fcdw        = false;
+    }
 
     // only the Inkling 2 depth mix uses it, skip the probe for the other models
     cparams.fused_out_prod = true;
@@ -2270,6 +2276,48 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+// p100-series (phase GRT, 12-08): LLAMA_GRAPH_TIMING=1 -> per context, host time of each process_ubatch step for reused vs rebuilt
+// graphs (reset + build_graph, sched alloc, set_inputs, compute issue) and the rebuilds per ubatch width, printed every 500 ubatches.
+// What a verify-width change costs end to end on the host (the meta backend's own split: GGML_META_TIMING).
+struct llama_graph_timing {
+    uint64_t n = 0, n_reuse = 0, n_build = 0;
+    double   t_build = 0, t_alloc = 0, t_in_b = 0, t_cmp_b = 0, t_in_r = 0, t_cmp_r = 0;   // ms
+    std::map<uint32_t, std::pair<uint64_t, uint64_t>> by_width;   // n_tokens -> (reused, rebuilt)
+};
+static bool llama_graph_timing_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_GRAPH_TIMING"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static void llama_graph_timing_add(const void * ctx, const uint32_t n_tokens, const bool reused, const int64_t t0, const int64_t t_built,
+                                   const int64_t t_alloc, const int64_t t_in, const int64_t t_cmp) {
+    static std::map<const void *, llama_graph_timing> all;
+    llama_graph_timing & T = all[ctx];
+    T.n++;
+    auto & w = T.by_width[n_tokens];
+    if (reused) {
+        T.n_reuse++; w.first++;
+        T.t_in_r  += (t_in - t0) / 1000.0;
+        T.t_cmp_r += (t_cmp - t_in) / 1000.0;
+    } else {
+        T.n_build++; w.second++;
+        T.t_build += (t_built - t0) / 1000.0;
+        T.t_alloc += (t_alloc - t_built) / 1000.0;
+        T.t_in_b  += (t_in - t_alloc) / 1000.0;
+        T.t_cmp_b += (t_cmp - t_in) / 1000.0;
+    }
+    if (T.n % 500 == 0) {
+        std::string ws;
+        for (const auto & kv : T.by_width) {
+            ws += " " + std::to_string(kv.first) + ":" + std::to_string(kv.second.first) + "/" + std::to_string(kv.second.second);
+        }
+        const double nb = T.n_build ? (double) T.n_build : 1.0, nr = T.n_reuse ? (double) T.n_reuse : 1.0;
+        LLAMA_LOG_WARN("graph-timing %p: %llu ubatches; rebuilt %llu: reset+build %.3f, sched alloc %.3f, inputs %.3f, compute issue %.3f ms avg; "
+                       "reused %llu: inputs %.3f, compute issue %.3f ms avg; width reused/rebuilt:%s\n", ctx, (unsigned long long) T.n,
+                       (unsigned long long) T.n_build, T.t_build / nb, T.t_alloc / nb, T.t_in_b / nb, T.t_cmp_b / nb,
+                       (unsigned long long) T.n_reuse, T.t_in_r / nr, T.t_cmp_r / nr, ws.c_str());
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     // [TAG_PIPELINE_RESERVE] with pipeline parallelism, reserve the worst-case graph of sched_reserve again after a different graph
     // (e.g. a small batch with host weights), otherwise every ubatch of the prompt reallocates the compute buffers
@@ -2283,6 +2331,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 LLAMA_LOG_ERROR("%s: failed to reserve the worst-case graph\n", __func__);
             }
         }
+    }
+
+    // [TAG_TOKEN_SPLIT_RESERVE] a token-split graph (a large prompt batch) has other nodes than the regular graphs, so its plan replaced the
+    // worst-case plan. Without a new worst-case plan every regular batch plans only for itself, and batches of different shapes (two
+    // sequences decoding, drafts of varying length) keep replacing each other's plan. Reserve the largest regular graph once.
+    if (token_split_planned > 0 && ubatch.n_tokens < token_split_planned && gtype == ctx_type_to_graph_type(cparams.ctx_type)) {
+        const uint32_t n_tokens_reserve = std::min(cparams.n_ctx, cparams.n_ubatch);
+        const auto mctx_reserve = memory ? memory->init_full() : nullptr;
+        if ((memory && !mctx_reserve) || !graph_reserve(n_tokens_reserve, n_seqs_worst_case, std::min(n_tokens_reserve, cparams.n_outputs_max), mctx_reserve.get(),
+                    false, nullptr, false)) {
+            LLAMA_LOG_ERROR("%s: failed to reserve the worst-case graph without the token split\n", __func__);
+        }
+        token_split_planned = 0;
     }
 
     // p100-series (phase LND): the expert-cache pools lend their VRAM to large prompt batches and take it back before any batch
@@ -2327,9 +2388,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+    const bool    gt_on = llama_graph_timing_on();
+    const int64_t gt_t0 = gt_on ? ggml_time_us() : 0;
+    int64_t gt_built = gt_t0, gt_alloc = gt_t0;
+    bool    gt_reused = false;
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+        gt_reused = true;
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
@@ -2364,6 +2430,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        if (gt_on) {
+            gt_built = ggml_time_us();
+        }
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
@@ -2373,8 +2442,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+        if (gt_on) {
+            gt_alloc = ggml_time_us();
+        }
 
         gf_res_prev_active = res;
+
+        if (res->token_split_min > 0) {
+            token_split_planned = res->token_split_min; // [TAG_TOKEN_SPLIT_RESERVE]
+        }
     }
 
     // set the input data for the input tensors
@@ -2391,7 +2467,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const int64_t gt_in = gt_on ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (gt_on) {
+        llama_graph_timing_add(this, ubatch.n_tokens, gt_reused, gt_t0, gt_built, gt_alloc, gt_in, ggml_time_us());
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3716,7 +3796,8 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
+        bool token_split) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -3752,6 +3833,7 @@ ggml_cgraph * llama_context::graph_reserve(
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
 
     res->reset();
+    res->token_split_allow = token_split;
 
     auto * gf = model.build_graph(gparams);
 
@@ -3795,6 +3877,7 @@ ggml_cgraph * llama_context::graph_reserve(
         if (worst_case) {
             n_seqs_worst_case = n_seqs;
         }
+        token_split_planned = res->token_split_min;
         copy_experts.in_flight = false; // the reserve synchronizes the scheduler
     }
 
