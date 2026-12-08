@@ -22,3 +22,6 @@ bool ggml_cuda_hybrid_mmvq_enabled();
 bool ggml_cuda_hybrid_glu_enabled();
 
 int ggml_cuda_pascal_moe_glu_mode();
+
+// p100-series (QNC2): an unfused dense MUL_MAT(src0, src1) -> dst on this device takes the GP100 path (mmvq.cu)
+bool ggml_cuda_mmvq_dense_takes_gp100(int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);

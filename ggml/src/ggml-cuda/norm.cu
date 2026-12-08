@@ -1,6 +1,7 @@
 #include "norm.cuh"
 #include "mmvq-gp100.cuh"
 #include "mmvq-h1.cuh"
+#include "mmvq.cuh"
 #include "unary.cuh"
 #include <cstdint>
 
@@ -2056,10 +2057,13 @@ static __global__ void rms_mul_prep_f32(const float * x, const int64_t x_stride,
 // bit-identical. The down matmul then takes the h1 multi-column path (mmvq_h1_qn: K = hc*n_embd >= 1024), whose activation is
 // mmvq_h1_prep's -- per 32 values s = max|x| (1 if 0), x/s in fp16 -- over the flat [K, T] input, i.e. over this output: written
 // here into the h1 cache entry the matmul looks up, so it launches no prep. Values are prepped in the same expression as there.
-template <int vpt, bool fold>
+// G (p100-series QNC2): the prep writes gp100_prep_act's layout instead (y, ys, s16 over the flat [K, T] output, K = hc*n_embd), for a
+// down matmul on gp100_mmvq_b32_nc; same expressions and shuffle order as gp100_prep_act -> bit-identical to the matmul's own prep.
+template <int vpt, bool fold, bool G>
 static __global__ void rms_mul_prep_h1_f32(const float * x, const int64_t x_stride, const int64_t x_stride_tok,
         const float * __restrict__ w, const int64_t w_stride, float * dst, const int n_embd, const float eps,
-        __half * __restrict__ XH, float * __restrict__ XS, const hc_post_fold_args F) {
+        __half * __restrict__ XH, float * __restrict__ XS, const hc_post_fold_args F,
+        half * __restrict__ gy = nullptr, float2 * __restrict__ gys = nullptr, float * __restrict__ gs16 = nullptr) {
 #if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
     extern __shared__ float rmp_smem[];
     float * s_sum = rmp_smem;          // block_reduce scratch (32)
@@ -2114,9 +2118,37 @@ static __global__ void rms_mul_prep_h1_f32(const float * x, const int64_t x_stri
     }
     __syncthreads();
 
-    // mmvq_h1_prep over this slice: 32-value group g, lane l = value g*32 + l
+    // mmvq_h1_prep (or, G, gp100_prep_act) over this slice: 32-value group g, lane l = value g*32 + l
     const int l  = tid % WARP_SIZE;
     const int ng = sl4 / 8;
+    if constexpr (G) {
+        for (int g = tid / WARP_SIZE; g < ng; g += bsz / WARP_SIZE) {
+            const float v = row[g*32 + l];
+            const int64_t b = (r0 + 4*lo4 + g*32) / 32;
+            float a = fabsf(v);
+            float sm = v;
+#pragma unroll
+            for (int o = 1; o < 16; o <<= 1) {
+                a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, o));
+                sm += __shfl_xor_sync(0xFFFFFFFF, sm, o);
+            }
+            if (l % 16 == 0) {
+                gs16[2 * b + l / 16] = sm;
+            }
+            a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, 16));
+            sm += __shfl_xor_sync(0xFFFFFFFF, sm, 16);
+            int e = 0;
+            if (a > 0.0f) {
+                frexpf(a, &e);
+            }
+            const int kk = 15 - e;
+            gy[b * 32 + l] = __float2half_rn(ldexpf(v, kk));
+            if (l == 0) {
+                gys[b] = make_float2(ldexpf(1.0f, 24 - kk), sm);
+            }
+        }
+        return;
+    }
     for (int g = tid / WARP_SIZE; g < ng; g += bsz / WARP_SIZE) {
         const float v = row[g*32 + l];
         float m = fabsf(v);
@@ -2132,7 +2164,7 @@ static __global__ void rms_mul_prep_h1_f32(const float * x, const int64_t x_stri
         }
     }
 #else
-    GGML_UNUSED_VARS(x, x_stride, x_stride_tok, w, w_stride, dst, n_embd, eps, XH, XS, F);
+    GGML_UNUSED_VARS(x, x_stride, x_stride_tok, w, w_stride, dst, n_embd, eps, XH, XS, F, gy, gys, gs16);
     NO_DEVICE_CODE;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
 }
@@ -2147,6 +2179,32 @@ static bool hc_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     const char * pa = (const char *) a->data;
     const char * pb = (const char *) b->data;
     return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
+}
+
+// p100-series (QNC2): the 2..8-token dense matmul that reads the hc norm output `mul` ([K, T], K = hc*n_embd) within the next 16 nodes
+// (itself or a RESHAPE / VIEW of it at offset 0), or nullptr
+static const ggml_tensor * hc_norm_reader(const ggml_cgraph * cgraph, const int i_mul, const ggml_tensor * mul, const int64_t K, const int64_t T) {
+    for (int j = i_mul + 1; j < cgraph->n_nodes && j < i_mul + 16; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (t->op != GGML_OP_MUL_MAT) {
+            continue;
+        }
+        const ggml_tensor * s1 = t->src[1];
+        const ggml_tensor * k  = s1;
+        while (k->view_src != nullptr && k->view_offs == 0 && (k->op == GGML_OP_RESHAPE || k->op == GGML_OP_VIEW)) {
+            k = k->view_src;
+        }
+        if (k == mul && s1->data == mul->data && s1->type == GGML_TYPE_F32 && t->type == GGML_TYPE_F32 && s1->ne[0] == K &&
+                s1->ne[1] == T && s1->ne[2] == 1 && s1->ne[3] == 1 && s1->nb[1] == (size_t) K*sizeof(float)) {
+            return t;
+        }
+    }
+    return nullptr;
+}
+
+static bool hc_norm_gp100_on() {   // GGML_CUDA_HC_NORM_GP100=0: 2..8 tokens keep the h1 layout (the state before QNC2)
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_HC_NORM_GP100"); return !e || atoi(e) != 0; }();
+    return on;
 }
 
 bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, ggml_tensor * mul,
@@ -2247,17 +2305,32 @@ bool ggml_cuda_hc_rms_mul_prep(ggml_backend_cuda_context & ctx, const ggml_tenso
     float eps;
     memcpy(&eps, rms->op_params, sizeof(float));
     if (T > 1) {
+        // p100-series (QNC2): the down matmul takes the GP100 2..8-column path (gp100_mmvq_b32_nc, Q8_0 <= 2047 rows) -> fill the
+        // GP100 cache layout for it (bit-identical to its own prep); otherwise the h1 entry as before
+        const ggml_tensor * mm = hc_norm_reader(cgraph, i_mul, mul, n_embd*hc, T);
+        if (mm != nullptr && hc_norm_gp100_on() && ggml_cuda_mmvq_dense_takes_gp100(ctx.device, mm->src[0], mm->src[1], mm)) {
+            size_t off_ys, off_s16;
+            char * g = ggml_cuda_gp100_act_cache_claim_cols(ctx, mul, n_embd*hc, T, n_embd*hc, &off_ys, &off_s16);
+            if (g != nullptr) {
+                auto kg = fold ? (plan.vpt == 1 ? rms_mul_prep_h1_f32<1, true, true>  : rms_mul_prep_h1_f32<2, true, true>)
+                               : (plan.vpt == 1 ? rms_mul_prep_h1_f32<1, false, true> : rms_mul_prep_h1_f32<2, false, true>);
+                kg<<<dim3((unsigned) S, (unsigned) hc, (unsigned) T), plan.bs, smem, ctx.stream()>>>((const float *) x->data,
+                    x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), (const float *) w->data, w->nb[1]/sizeof(float), (float *) mul->data,
+                    (int) n_embd, eps, nullptr, nullptr, F, (half *) g, (float2 *) (g + off_ys), (float *) (g + off_s16));
+                return true;
+            }
+        }
         __half * xh;
         float  * xs;
         if (!ggml_cuda_mmvq_h1_claim_cols(ctx, cgraph, i_mul, mul, n_embd*hc, T, &xh, &xs)) {
             GGML_CUDA_HC_REFUSE("hc_norm: no h1 %lld-column matvec reads the output\n", (long long) T);
             return false;
         }
-        auto kern = fold ? (plan.vpt == 1 ? rms_mul_prep_h1_f32<1, true>  : rms_mul_prep_h1_f32<2, true>)
-                         : (plan.vpt == 1 ? rms_mul_prep_h1_f32<1, false> : rms_mul_prep_h1_f32<2, false>);
+        auto kern = fold ? (plan.vpt == 1 ? rms_mul_prep_h1_f32<1, true, false>  : rms_mul_prep_h1_f32<2, true, false>)
+                         : (plan.vpt == 1 ? rms_mul_prep_h1_f32<1, false, false> : rms_mul_prep_h1_f32<2, false, false>);
         kern<<<dim3((unsigned) S, (unsigned) hc, (unsigned) T), plan.bs, smem, ctx.stream()>>>((const float *) x->data,
             x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), (const float *) w->data, w->nb[1]/sizeof(float), (float *) mul->data,
-            (int) n_embd, eps, xh, xs, F);
+            (int) n_embd, eps, xh, xs, F, nullptr, nullptr, nullptr);
         return true;
     }
     size_t off_ys, off_s16;
