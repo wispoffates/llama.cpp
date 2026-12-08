@@ -401,7 +401,11 @@ extern "C" {
     // Meta backend
     //
 
-#define GGML_BACKEND_META_MAX_DEVICES 8 // p100-series: 8 (was 16): a split state is 16*MAX*8 bytes and is copied per lookup; 8 covers the 8-card box
+// p100-series: 8 (was 16): a split state is 16*MAX*8 bytes and is copied per lookup (by value, several times per tensor while a graph
+// is (re)built); 8 covers the 8-card box. CMake GGML_META_MAX_DEVICES sets it for the whole build (2 for a 2-GPU box: 328 vs 1096 bytes).
+#ifndef GGML_BACKEND_META_MAX_DEVICES
+#define GGML_BACKEND_META_MAX_DEVICES 8
+#endif
 
     enum ggml_backend_meta_split_axis {
         // tensor split by tensor dimensions:
