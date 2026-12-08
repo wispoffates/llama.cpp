@@ -224,6 +224,11 @@ if (GGML_SCHED_NO_REALLOC)
     target_compile_definitions(ggml-base PUBLIC GGML_SCHED_NO_REALLOC)
 endif()
 
+# p100-series: smaller meta split states for boxes with few GPUs (ggml-backend.h); PUBLIC so llama and the tools see the same struct
+if (NOT "${GGML_META_MAX_DEVICES}" STREQUAL "")
+    target_compile_definitions(ggml-base PUBLIC GGML_BACKEND_META_MAX_DEVICES=${GGML_META_MAX_DEVICES})
+endif()
+
 if (GGML_OPENMP_FETCH)
     if (NOT GGML_OPENMP)
         message(FATAL_ERROR "GGML_OPENMP_FETCH requires GGML_OPENMP")
