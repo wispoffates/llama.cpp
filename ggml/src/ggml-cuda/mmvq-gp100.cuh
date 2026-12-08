@@ -32,6 +32,11 @@ static inline bool ggml_cuda_gp100_mmvq_fusable_type(const ggml_type type) {
 char * ggml_cuda_gp100_act_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * key, int64_t K,
                                        size_t * off_ys, size_t * off_s16);
 
+// p100-series (QNC2): the same for ncols columns of K values at a column stride of sx floats (the layout gp100_prep makes for a
+// 2..8-column matvec: y [ncols][K], ys [ncols][K/32], s16 [ncols][K/16], contiguous). The caller's kernel must write every column.
+char * ggml_cuda_gp100_act_cache_claim_cols(ggml_backend_cuda_context & ctx, const ggml_tensor * key, int64_t K, int64_t ncols,
+                                            int64_t sx, size_t * off_ys, size_t * off_s16);
+
 // qwen4exp hyper-connection on GP100: SCALE(down matmul output) -> view lo -> SILU -> MUL_MAT(w_up, Q8_0) -> DSV4_HC_PRE (gated,
 // hc = 4) in one launch, for 1 token or 2..8 tokens (the latter bit-identical to the unfused integer chain); also writes the SCALE
 // output (its inject rows are read later). false = not taken.
