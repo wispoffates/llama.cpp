@@ -3,6 +3,7 @@
 #include "unary.cuh"
 #include "convert.cuh"
 #include "mmvq.cuh"
+#include "mmvq-gp100.cuh"
 #include "ggml-impl.h"
 
 #include <atomic>
@@ -37,8 +38,13 @@
 static constexpr int H1_QK = 32;   // values per block (q4_0 and q8_0)
 
 // per 32-value block: s = max|x| (1 if 0), x' = x/s as half. One thread per value, grid (ceil(K/256), rows of x).
+// G (p100-series QNC2): also write gp100_prep_act's layout (y = x*2^k as half, ys = {2^(24-k), block sum}, s16 = half-block sums) for
+// the GP100 2..8-column matvecs that read the same activation (ssm_beta_alpha after qkv_gate, attn_k / attn_v after attn_q); the
+// shuffle order is gp100_prep_act's, so the values are bit-identical to its own prep.
+template <bool G>
 static __global__ void mmvq_h1_prep(const float * __restrict__ X, const int64_t sx, __half * __restrict__ XH, float * __restrict__ XS,
-                                    const int K) {
+                                    const int K, half * __restrict__ gy = nullptr, float2 * __restrict__ gys = nullptr,
+                                    float * __restrict__ gs16 = nullptr) {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= K) {
         return;   // K % 32 == 0: whole warps leave together
@@ -54,6 +60,28 @@ static __global__ void mmvq_h1_prep(const float * __restrict__ X, const int64_t 
     XH[c*K + i] = __float2half(v/s);
     if ((i & 31) == 0) {
         XS[c*(K/32) + i/32] = s;
+    }
+    if constexpr (G) {
+        const int     l = i & 31;
+        const int64_t b = c*(K/32) + i/32;
+        float t = v;
+#pragma unroll
+        for (int o = 1; o < 16; o <<= 1) {
+            t += __shfl_xor_sync(0xFFFFFFFF, t, o);
+        }
+        if (l % 16 == 0) {
+            gs16[2 * b + l / 16] = t;
+        }
+        t += __shfl_xor_sync(0xFFFFFFFF, t, 16);
+        int e = 0;
+        if (m > 0.0f) {
+            frexpf(m, &e); // m = max|x| of the block (any shuffle order gives the same max)
+        }
+        const int k = 15 - e;
+        gy[b * 32 + l] = __float2half_rn(ldexpf(v, k));
+        if (l == 0) {
+            gys[b] = make_float2(ldexpf(1.0f, 24 - k), t);
+        }
     }
 }
 
@@ -697,7 +725,18 @@ bool ggml_cuda_mmvq_h1_try(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     float  * xs = (float *) ((char *) entry.buf + (size_t) nrows*K*sizeof(__half));
     if (!hit) {
         const dim3 pg((unsigned) ((K + 255)/256), (unsigned) nrows);
-        mmvq_h1_prep<<<pg, 256, 0, stream>>>((const float *) src1->data, sx, xh, xs, (int) K);
+        // p100-series (QNC2): a dense 2..8-column activation is also made in the GP100 layout (one launch for both kernel families;
+        // q8_0 only: a model with q8_0 h1 matrices has q8_0 GP100 siblings; GGML_CUDA_MMVQ_H1_DUAL=0 off)
+        static const bool dual_on = [] { const char * e = getenv("GGML_CUDA_MMVQ_H1_DUAL"); return !e || atoi(e) != 0; }();
+        size_t off_ys = 0, off_s16 = 0;
+        char * g = dual_on && !ids && nxr > 1 && type == GGML_TYPE_Q8_0 && cc == GGML_CUDA_CC_PASCAL ?
+            ggml_cuda_gp100_act_cache_claim_cols(ctx, src1, K, nrows, sx, &off_ys, &off_s16) : nullptr;
+        if (g != nullptr) {
+            mmvq_h1_prep<true><<<pg, 256, 0, stream>>>((const float *) src1->data, sx, xh, xs, (int) K,
+                (half *) g, (float2 *) (g + off_ys), (float *) (g + off_s16));
+        } else {
+            mmvq_h1_prep<false><<<pg, 256, 0, stream>>>((const float *) src1->data, sx, xh, xs, (int) K);
+        }
     }
     constexpr int RB = MMVQ_H1_WPB*MMVQ_H1_RPW;
     if (!ids && nxr > 1) {
@@ -812,7 +851,7 @@ bool ggml_cuda_mmvq_h1_glu_try(ggml_backend_cuda_context & ctx, const ggml_tenso
     float  * xs = (float *) ((char *) entry.buf + (size_t) K*sizeof(__half));
     if (!hit) {
         const dim3 pg((unsigned) ((K + 255)/256), 1);
-        mmvq_h1_prep<<<pg, 256, 0, stream>>>((const float *) src1->data, 0, xh, xs, (int) K);
+        mmvq_h1_prep<false><<<pg, 256, 0, stream>>>((const float *) src1->data, 0, xh, xs, (int) K);
     }
     constexpr int RB = (MMVQ_H1_WPB/2)*MMVQ_H1_RPW; // rows per block: half the warps take up, half gate
     const dim3 grid((unsigned) ((M + RB - 1)/RB));
