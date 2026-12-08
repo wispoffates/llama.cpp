@@ -1623,28 +1623,73 @@ static void gp100_dispatch_nc(const ggml_type type, const void * W, const half *
 }
 
 // Several matmuls in a row often read the same activations (qkv, ssm_alpha and ssm_beta; the four attention
-// projections; ffn gate and up when they are not fused). The converted activations are kept in a persistent
-// per-(device, stream) buffer and reused when the next matmul has the same src1 tensor, data pointer and K
-// within the same graph evaluation: between a tensor's producer and its last consumer its data cannot change.
+// projections; ffn gate and up when they are not fused). The converted activations are kept in persistent per-(device, stream)
+// buffers and reused when a later matmul reads the same tensor, data pointer, K, columns and column stride within the same graph
+// evaluation: between a tensor's producer and its last consumer its data cannot change.
+// p100-series (QNC2): GP100_ACT_CACHE_N entries round robin (was 1). With one entry the MoE down projection's prep evicted the
+// shared-expert input that gate / up had just prepped, and the dense 2..8-column matvecs that share src1 with an h1 matvec or a
+// fused norm found nothing; the h1 multi-column prep and the fused hc norm now fill an entry here too (ggml_cuda_gp100_act_cache_claim_cols).
+// Keys are the base tensor of a RESHAPE / VIEW at offset 0 (the MoE input reshape, the hc down matmul's reshape of the norm output);
+// an in-place op's result (a view with new contents) keeps its own identity. GGML_CUDA_GP100_ACT_CACHE_N=1: the old single entry.
 struct gp100_act_cache {
     char *                buf   = nullptr;
     const ggml_tensor *   src1  = nullptr;
     const void *          data  = nullptr;
     int64_t               K     = 0;
     int64_t               ncols = 0;
+    int64_t               sx    = 0;   // column stride in floats (0: one column)
     uint64_t              epoch = 0;
 };
+static constexpr int     GP100_ACT_CACHE_MAXN = 4;
 static constexpr int64_t GP100_ACT_CACHE_MAX_K = 8 * 17408; // up to 8 columns of the widest K in this model
 static constexpr size_t  GP100_OFF_YS  = GGML_PAD(GP100_ACT_CACHE_MAX_K * sizeof(half), 256);
 static constexpr size_t  GP100_OFF_S16 = GP100_OFF_YS + GGML_PAD(GP100_ACT_CACHE_MAX_K / 32 * sizeof(float2), 256);
 static constexpr size_t  GP100_ACT_BYTES = GP100_OFF_S16 + GP100_ACT_CACHE_MAX_K / 16 * sizeof(float);
 
-static gp100_act_cache & gp100_cache(ggml_backend_cuda_context & ctx) {
-    static gp100_act_cache caches[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
-    gp100_act_cache & c = caches[ctx.device][ctx.curr_stream_no];
+struct gp100_act_caches {
+    gp100_act_cache e[GP100_ACT_CACHE_MAXN];
+    int             next = 0;
+};
+
+static int gp100_cache_n() {
+    static const int n = [] {
+        const char * e = getenv("GGML_CUDA_GP100_ACT_CACHE_N");
+        const int v = e ? atoi(e) : GP100_ACT_CACHE_MAXN;
+        return v < 1 ? 1 : v > GP100_ACT_CACHE_MAXN ? GP100_ACT_CACHE_MAXN : v;
+    }();
+    return n;
+}
+
+static const ggml_tensor * gp100_cache_key(const ggml_tensor * t) {
+    while (t->view_src != nullptr && t->view_offs == 0 && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW)) {
+        t = t->view_src;
+    }
+    return t;
+}
+
+// the entry holding (key, data, K, ncols, sx) of this graph evaluation (hit), or the next one round robin, now labelled with it
+static gp100_act_cache & gp100_cache_slot(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int64_t K,
+                                          const int64_t ncols, const int64_t sx, bool & hit) {
+    static gp100_act_caches caches[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
+    gp100_act_caches & cs = caches[ctx.device][ctx.curr_stream_no];
+    const int n = gp100_cache_n();
+    const ggml_tensor * key = gp100_cache_key(src1);
+    const int64_t sxk = ncols > 1 ? sx : 0;
+    for (int i = 0; i < n; i++) {
+        gp100_act_cache & c = cs.e[i];
+        if (c.buf != nullptr && c.src1 == key && c.data == src1->data && c.K == K && c.ncols == ncols && c.sx == sxk &&
+                c.epoch == ctx.graph_epoch) {
+            hit = true;
+            return c;
+        }
+    }
+    hit = false;
+    gp100_act_cache & c = cs.e[cs.next];
+    cs.next = (cs.next + 1) % n;
     if (c.buf == nullptr) {
         CUDA_CHECK(cudaMalloc(&c.buf, GP100_ACT_BYTES));
     }
+    c.src1 = key; c.data = src1->data; c.K = K; c.ncols = ncols; c.sx = sxk; c.epoch = ctx.graph_epoch;
     return c;
 }
 
@@ -1653,24 +1698,19 @@ static bool gp100_cache_enabled() {
     return !no_cache;
 }
 
-// fp16 activations of src1's first ncols columns (K each), from the cache when the previous matmul already made them
+// fp16 activations of src1's first ncols columns (K each), from the cache when an earlier matmul already made them
 // off_ys / off_s16 return where ys and s16 start: the fixed cache layout, or one sized for K * ncols when that exceeds the cache
 static char * gp100_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int64_t K, const int ncols,
                          ggml_cuda_pool_alloc<char> & tmp, size_t & off_ys, size_t & off_s16, int64_t col_stride = -1) {
     cudaStream_t stream = ctx.stream();
     const int    nb32   = K / 32;
+    const int64_t sx    = col_stride >= 0 ? col_stride : (int64_t) (src1->nb[1] / sizeof(float));
     char * base;
     bool   hit = false;
     off_ys  = GP100_OFF_YS;
     off_s16 = GP100_OFF_S16;
     if (gp100_cache_enabled() && K * ncols <= GP100_ACT_CACHE_MAX_K) {
-        gp100_act_cache & c = gp100_cache(ctx);
-        // a reshape/view at offset 0 of the cached tensor is the same activation (qwen4exp: the down matmul reads a reshape of the
-        // fused hc_post + norm output, ggml_cuda_gp100_act_cache_claim)
-        const bool same = c.src1 == src1 || (src1->view_src != nullptr && src1->view_src == c.src1 && src1->view_offs == 0);
-        hit = same && c.data == src1->data && c.K == K && c.ncols == ncols && c.epoch == ctx.graph_epoch;
-        c.src1 = src1; c.data = src1->data; c.K = K; c.ncols = ncols; c.epoch = ctx.graph_epoch;
-        base = c.buf;
+        base = gp100_cache_slot(ctx, src1, K, ncols, sx, hit).buf;
     } else {
         // sized for THIS matmul (qr0n 0017): a fixed GP100_ACT_BYTES overflows once K * ncols > GP100_ACT_CACHE_MAX_K
         // (dense 2..8-column Q4_K/Q5_K/IQ4_XS with K > 17408; no production model gets there, hardening)
@@ -1682,8 +1722,7 @@ static char * gp100_prep(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
     if (!hit) {
         const int nblk = nb32 * ncols;
         gp100_prep_act<<<(nblk + 3) / 4, 128, 0, stream>>>((const float *) src1->data, (half *) base, (float2 *) (base + off_ys),
-                                                           (float *) (base + off_s16), nblk, nb32,
-                                                           col_stride >= 0 ? col_stride : (int64_t) (src1->nb[1] / sizeof(float)));
+                                                           (float *) (base + off_s16), nblk, nb32, sx);
     }
     return base;
 }
@@ -2342,17 +2381,22 @@ bool ggml_cuda_gp100_hc_up(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     return true;
 }
 
-char * ggml_cuda_gp100_act_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const int64_t K,
-                                       size_t * off_ys, size_t * off_s16) {
-    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL || !gp100_cache_enabled() || K % 32 != 0 ||
-        K > GP100_ACT_CACHE_MAX_K) {
+char * ggml_cuda_gp100_act_cache_claim_cols(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const int64_t K, const int64_t ncols,
+                                            const int64_t sx, size_t * off_ys, size_t * off_s16) {
+    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL || !gp100_cache_enabled() || K % 32 != 0 || ncols < 1 ||
+        K * ncols > GP100_ACT_CACHE_MAX_K) {
         return nullptr;
     }
-    gp100_act_cache & c = gp100_cache(ctx);
-    c.src1 = key; c.data = key->data; c.K = K; c.ncols = 1; c.epoch = ctx.graph_epoch;
+    bool hit;
+    gp100_act_cache & c = gp100_cache_slot(ctx, key, K, ncols, sx, hit);
     *off_ys  = GP100_OFF_YS;
     *off_s16 = GP100_OFF_S16;
     return c.buf;
+}
+
+char * ggml_cuda_gp100_act_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const int64_t K,
+                                       size_t * off_ys, size_t * off_s16) {
+    return ggml_cuda_gp100_act_cache_claim_cols(ctx, key, K, 1, 0, off_ys, off_s16);
 }
 
 bool ggml_cuda_gp100_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul) {
@@ -2374,10 +2418,10 @@ bool ggml_cuda_gp100_rms_norm_mul(ggml_backend_cuda_context & ctx, ggml_tensor *
     float eps;
     memcpy(&eps, rms_norm->op_params, sizeof(float));
 
-    gp100_act_cache & c = gp100_cache(ctx);
+    bool hit;
+    gp100_act_cache & c = gp100_cache_slot(ctx, mul, K, 1, 0, hit);
     const int nb32 = K / 32;
     gp100_rms_norm_mul_prep<<<(nb32 + 3) / 4, 128, 0, ctx.stream()>>>((const float *) x->data, (const float *) w->data, (float *) mul->data,
         (half *) c.buf, (float2 *) (c.buf + GP100_OFF_YS), (float *) (c.buf + GP100_OFF_S16), K, eps);
-    c.src1 = mul; c.data = mul->data; c.K = K; c.ncols = 1; c.epoch = ctx.graph_epoch;
     return true;
 }

@@ -2092,6 +2092,13 @@ static bool ggml_cuda_hybrid_mmvq_take(const ggml_tensor * src0, const ggml_tens
     }
 }
 
+// p100-series (QNC2): would an unfused MUL_MAT(src0, src1) -> dst take the GP100 dense path? (ggml_cuda_mul_mat_vec_q's own test;
+// the fused hc norm uses it to fill the activation layout of the kernel that will read its output)
+bool ggml_cuda_mmvq_dense_takes_gp100(const int device, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    return ggml_cuda_hybrid_mmvq_take(src0, src1) &&
+           ggml_cuda_gp100_mmvq_supported(ggml_cuda_info().devices[device].cc, src0, src1, nullptr, dst, nullptr);
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
