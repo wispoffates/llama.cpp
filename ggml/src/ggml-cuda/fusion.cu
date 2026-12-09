@@ -575,6 +575,13 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
+    // p100-series: the fused kernel never writes the norm or mul results, so neither may be read again as the MUL's other
+    // operand or as the rope's frequency factors (#33234 reuse=RMS_NORM / reuse=MUL cases). The 3-op path refused these through
+    // ggml_can_fuse()'s use count; the 5-op set_rows subgraph check counts uses inside the subgraph as internal and accepted them.
+    if (mul->src[0] == mul->src[1] || rope->src[2] == rms_norm || rope->src[2] == mul) {
+        return false;
+    }
+
     //if rms norm is the B operand, then we don't handle broadcast
     if (rms_norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], rms_norm)) {
         return false;
