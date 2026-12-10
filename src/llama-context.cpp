@@ -400,6 +400,11 @@ llama_context::llama_context(
     // only the PLE conv uses it, skip the probe for the other models
     cparams.fused_conv_2d_dw = true;
     cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
+    // p100-series: LLAMA_PLE_CONV_DW=0 keeps the im2col + mul_mat PLE conv of v5.53 (A/B and rollback of upstream #34164)
+    if (const char * e = getenv("LLAMA_PLE_CONV_DW"); e != nullptr && atoi(e) == 0) {
+        cparams.fused_conv_2d_dw = false;
+        cparams.auto_fcdw        = false;
+    }
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
