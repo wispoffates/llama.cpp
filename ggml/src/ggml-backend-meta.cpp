@@ -143,8 +143,19 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
         /* .buffer_from_host_ptr  = */ false, // Not implemented.
         /* .events                = */ false, // Not implemented.
         /* .mmap_support          = */ true,
-        /* .fast_async_host_input = */ false,
+        /* .fast_async_host_input = */ true,
     };
+    // p100-series: the scheduler's async host-input copy (#30685) for -sm tensor when every simple device has it (per input it also
+    // needs ggml_backend_meta_tensor_set_async_ok); GGML_META_ASYNC_INPUT=0 keeps the blocking per-input copy of v5.54
+    {
+        static const bool async_input_off = [] {
+            const char * e = getenv("GGML_META_ASYNC_INPUT");
+            return e != nullptr && atoi(e) == 0;
+        }();
+        if (async_input_off) {
+            props->caps.fast_async_host_input = false;
+        }
+    }
     for (ggml_backend_dev_t simple_dev : meta_dev_ctx->simple_devs) {
         ggml_backend_dev_props tmp_props;
         ggml_backend_dev_get_props(simple_dev, &tmp_props);
@@ -153,6 +164,7 @@ static void ggml_backend_meta_device_get_props(ggml_backend_dev_t dev, ggml_back
         props->caps.buffer_from_host_ptr = props->caps.buffer_from_host_ptr && tmp_props.caps.buffer_from_host_ptr;
         props->caps.events               = props->caps.events               && tmp_props.caps.events;
         props->caps.mmap_support         = props->caps.mmap_support         && tmp_props.caps.mmap_support;
+        props->caps.fast_async_host_input = props->caps.fast_async_host_input && tmp_props.caps.fast_async_host_input;
     }
 }
 
@@ -3314,6 +3326,29 @@ static const ggml_backend_i ggml_backend_meta_i = {
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {
     return backend != nullptr && backend->iface.get_name == ggml_backend_meta_i.get_name;
+}
+
+// p100-series: can ggml_backend_meta_set_tensor_async write this tensor without its asserts firing (contiguous, one segment, a split
+// axis, mirrored or unsplit)? The scheduler takes the async host-input path for a meta split only then, other inputs keep the
+// blocking copy.
+bool ggml_backend_meta_tensor_set_async_ok(const struct ggml_tensor * tensor) {
+    if (!ggml_is_contiguous(tensor)) {
+        return false;
+    }
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    if (split_state.n_segments != 1 || split_state.nr[0] != 1) {
+        return false;
+    }
+    switch (split_state.axis) {
+        case GGML_BACKEND_SPLIT_AXIS_0:
+        case GGML_BACKEND_SPLIT_AXIS_1:
+        case GGML_BACKEND_SPLIT_AXIS_2:
+        case GGML_BACKEND_SPLIT_AXIS_MIRRORED:
+        case GGML_BACKEND_SPLIT_AXIS_NONE:
+            return true;
+        default:
+            return false;
+    }
 }
 
 static ggml_backend_t ggml_backend_meta_device_init_backend(ggml_backend_dev_t dev, const char * params) {
