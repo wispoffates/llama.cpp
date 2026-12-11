@@ -1281,6 +1281,7 @@ struct ggml_backend_sched {
     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
     int  input_trace_left; // p100-series: GGML_SCHED_INPUT_TRACE graphs still to log
+    bool (*input_batch)(bool begin); // p100-series: a backend's staged host-input batch ("ggml_backend_input_batch"), or NULL
     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
@@ -2452,11 +2453,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
+        // p100-series (A3): the async host-input copies of this split go into one staged upload per device; when every one was
+        // staged, no host data is read after this point and the synchronize below is skipped
+        const bool input_batch = sched->input_batch != nullptr && split->n_inputs > 0 && sched->fast_async_host_input[split_backend_id] &&
+                sched->events[split_backend_id][sched->cur_copy] == NULL && sched->input_batch(true);
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
             }
+        }
+        if (input_batch && !sched->input_batch(false)) {
+            host_read_pending = false;
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
@@ -2619,6 +2627,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
     {
         const char * e = getenv("GGML_SCHED_INPUT_TRACE");
         sched->input_trace_left = e != nullptr ? atoi(e) : 0;
+    }
+    sched->input_batch = nullptr;
+    for (size_t r = 0; r < ggml_backend_reg_count() && sched->input_batch == nullptr; r++) {
+        sched->input_batch = (bool (*)(bool)) ggml_backend_reg_get_proc_address(ggml_backend_reg_get(r), "ggml_backend_input_batch");
     }
 
     ggml_backend_sched_set_graph_size(sched, graph_size);
