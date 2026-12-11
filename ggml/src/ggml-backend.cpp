@@ -2298,7 +2298,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             (!ggml_backend_is_meta(split_backend) || ggml_backend_meta_tensor_set_async_ok(input_cpy));
     // p100-series: GGML_SCHED_INPUT_TRACE=N logs the path of every split input of the first N graph computes
     if (sched->input_trace_left > 0) {
-        GGML_LOG_INFO("%s: sched input split %d '%s' %zu B %s -> %s\n", __func__, (int) (split - sched->splits), input->name,
+        GGML_LOG_WARN("%s: sched input split %d '%s' %zu B %s -> %s\n", __func__, (int) (split - sched->splits), input->name,
             ggml_nbytes(input), ggml_backend_buffer_name(input_buf), async_ok ? "async" : "blocking");
     }
     if (async_ok) {
@@ -2456,7 +2456,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         if (split_id == 0 && sched->input_trace_left > 0 && sched->n_splits > 0) {
-            GGML_LOG_INFO("%s: sched input trace: graph with %d splits\n", __func__, sched->n_splits);
+            GGML_LOG_WARN("%s: sched input trace: graph with %d splits\n", __func__, sched->n_splits);
         }
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
