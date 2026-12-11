@@ -213,6 +213,7 @@ struct ggml_backend_cuda_context {
     // a cuBLAS fp16 GEMM producing that tensor leaves its fp16 result in cublas_defer_buf[k] and sets cublas_deferred[k]
     void *              cublas_f16_cache      = nullptr;
     void *              tile_mm_cache         = nullptr;   // tile-mm.cu: prepared activations (+ MUL_MAT_ID routing), per graph_epoch
+    void *              input_batch           = nullptr;   // p100-series: staged host-input batch (ggml_cuda_ib, ggml-cuda.cu)
     const ggml_tensor * cublas_defer[2]       = { nullptr, nullptr };
     void *              cublas_defer_buf[2]   = { nullptr, nullptr };
     size_t              cublas_defer_cap[2]   = { 0, 0 };
