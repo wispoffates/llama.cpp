@@ -230,6 +230,22 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
     in served gemma4 decode (same machine code; the AllReduce waits moved), so v5.52's checking kernels stay.
   - **Speed (gate G53, production flags):** served decode gemma4 -0.1..+0.2 % (8 arms), Qwen4, nemotron and glimmer within +-0.4 %;
     llama-bench within +-1 %.
+- Since v5.54 (upstream `62e9a6c56`, 66 commits past v5.53's base): a rebase release with one new switch. On gemma4, nemotron and
+  glimmer the kernels and launch counts match v5.53, KL divergence is identical on every set and served texts are identical (gates
+  G54 + G54C). Qwen4 changes only through upstream #34164.
+  - **Qwen4 PLE conv (#34164):** the n-gram conv is now one direct depthwise conv (F16 weights, fp32 sums) instead of im2col + a
+    matmul. KL divergence against the F32 reference moves within its error bars in both directions (decode 0.0127 -> 0.0087, 4-token
+    verify 0.0251 -> 0.0224, two-sequence 2-token decode 0.0178 -> 0.0223); served prompts +2..6 %, decode unchanged.
+    `LLAMA_PLE_CONV_DW=0` keeps the previous conv and gives v5.53's outputs bit for bit (every Qwen4 set, served text and chat turn).
+  - **QSA through K/V row lists (#33007):** the row-list flash attention needs tensor cores, so on Pascal the startup probe turns it
+    off and Qwen4's QSA layers keep the mask that the series' sparse tile FA reads (identical with `LLAMA_KV_ROWS_DISABLE=1`).
+  - **Adapted:** #33256's per-split host weight copies sit beside the series' pipeline-parallel host weights (#29963): one host-weight
+    check that also follows views, user inputs are still uploaded once per device. #33963's MoE-cache join runs before the series'
+    deferred-node skips in the CUDA graph loop. The series' port of #33707 (hc_post gate fusion) gave way to upstream's identical
+    fusion (now also BF16, #34062), and its RMS_NORM + MUL + ROPE reuse refusal to upstream's broader #34163.
+  - **Declined, unchanged:** #33868, #34076, #34030, #30572 (reasons under v5.53).
+  - **Speed (gate G54, production flags):** served decode gemma4 -0.4..+0.6 % (8 arms), nemotron and glimmer within +-0.7 %, Qwen4
+    decode flat and prompts +2..6 %; llama-bench gemma4 prompt +1.5 %, nemotron and glimmer flat.
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
