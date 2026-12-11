@@ -1280,6 +1280,7 @@ struct ggml_backend_sched {
 
     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
     bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
+    int  input_trace_left; // p100-series: GGML_SCHED_INPUT_TRACE graphs still to log
     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
@@ -2291,9 +2292,16 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
-    if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+    const bool async_ok = sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
-            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
+            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0 &&
+            (!ggml_backend_is_meta(split_backend) || ggml_backend_meta_tensor_set_async_ok(input_cpy));
+    // p100-series: GGML_SCHED_INPUT_TRACE=N logs the path of every split input of the first N graph computes
+    if (sched->input_trace_left > 0) {
+        GGML_LOG_INFO("%s: sched input split %d '%s' %zu B %s -> %s\n", __func__, (int) (split - sched->splits), input->name,
+            ggml_nbytes(input), ggml_backend_buffer_name(input_buf), async_ok ? "async" : "blocking");
+    }
+    if (async_ok) {
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
         return true;
     }
@@ -2447,6 +2455,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     }
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+        if (split_id == 0 && sched->input_trace_left > 0 && sched->n_splits > 0) {
+            GGML_LOG_INFO("%s: sched input trace: graph with %d splits\n", __func__, sched->n_splits);
+        }
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
@@ -2529,6 +2540,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (sched->input_trace_left > 0) {
+        sched->input_trace_left--;
     }
 
     return GGML_STATUS_SUCCESS;
@@ -2624,6 +2639,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
+    {
+        const char * e = getenv("GGML_SCHED_INPUT_TRACE");
+        sched->input_trace_left = e != nullptr ? atoi(e) : 0;
+    }
 
     ggml_backend_sched_set_graph_size(sched, graph_size);
 
@@ -2644,7 +2663,8 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
         struct ggml_backend_dev_props props;
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
-        sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
+        sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL;
+        // p100-series: meta (-sm tensor) included; its device caps decide, per input see ggml_backend_sched_copy_input
 
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
