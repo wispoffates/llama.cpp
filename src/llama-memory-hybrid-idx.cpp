@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
@@ -369,6 +370,29 @@ namespace {
 // The last padded pool is always unused.
 uint32_t kpool_pad(uint32_t n_pool) {
     return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+}
+
+// LLAMA_KPOOL_ALIGN=0: pad the graph's pool list by the pool count alone (the upstream shape)
+bool kpool_align() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_KPOOL_ALIGN");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+// The graph's pool list length. A pool completes at every kpool-th cell, so kpool_pad(n_pool) steps when the cache
+// holds a multiple of 64*kpool cells, one token BEFORE n_kv (padded to 256) steps: with kpool 4 (qwen4exp) that is two
+// graph rebuilds per 256 decoded tokens (phase HGP: 8-10 ms each). Inside an n_kv window take the length the window
+// can reach, but at most one pad step above the pool count (a unified cache whose other sequences make n_kv large must
+// not score thousands of padded pools), so a single sequence keeps one shape until n_kv itself steps.
+// The extra entries are padding like the ones before: dummy rows, masked to -inf, never selected as live slots.
+uint32_t kpool_pad_graph(uint32_t n_pool, uint32_t n_kv, uint32_t kpool) {
+    const uint32_t p = kpool_pad(n_pool);
+    if (!kpool_align() || kpool == 0) {
+        return p;
+    }
+    return std::max(p, std::min(kpool_pad(n_kv / kpool), p + 64u));
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
@@ -814,7 +838,7 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
-    return kpool_pad(kpool_cur().n_pool_ub);
+    return kpool_pad_graph(kpool_cur().n_pool_ub, get_idx()->get_n_kv(), mem->get_kpool());
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
@@ -844,7 +868,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+    GGML_ASSERT(n_pool == kpool_pad_graph(st.n_pool_ub, n_kv, kpool));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
