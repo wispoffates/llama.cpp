@@ -103,6 +103,12 @@ public:
     bool kpool_reserve_stale() const { return kpool_stale; }
     void kpool_reserve_done() { kpool_stale = false; }
 
+    // Per-cell scratch of the k-pool state (generation-tagged, so it is never cleared). A batch context takes it in apply()
+    // and returns it when destroyed, so a decode step does not refill one entry per cache cell (~1 MiB at 256K cells).
+    struct kpool_scratch;
+    std::unique_ptr<kpool_scratch> kpool_scratch_take();
+    void kpool_scratch_give(std::unique_ptr<kpool_scratch> scr);
+
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
     using stale_pos_t = std::array<llama_pos, LLAMA_MAX_SEQ>;
@@ -131,6 +137,9 @@ private:
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
+
+    // see kpool_scratch_take(); null while a context holds it
+    std::unique_ptr<kpool_scratch> kpool_scr;
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
@@ -248,6 +257,9 @@ private:
 
     // The ubatch kpool_st was built for, guards against reads before apply.
     size_t i_kpool = SIZE_MAX;
+
+    // The memory's per-cell scratch while this context holds it (returned by the destructor), see kpool_scratch_take().
+    std::unique_ptr<llama_memory_hybrid_idx::kpool_scratch> kpool_scr;
 
     // Whether this context tracks k-pool states.
     bool kpool_track() const;
