@@ -153,6 +153,9 @@ private:
     // for worker_t
     void worker_loop();
     void worker_stop();
+
+    // lazy yield: wake the worker for a yield only once a task is queued (mutex_tasks must be held), see yield_to_queue()
+    void worker_wake_locked();
 };
 
 // struct for managing server responses
