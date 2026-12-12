@@ -358,6 +358,8 @@ struct llama_memory_hybrid_idx_context::kpool_state {
     std::vector<uint32_t> is_new;
     std::vector<uint32_t> rep_gen; // per global cell, the generation that last marked a pool with that rep
     uint32_t generation = 0;
+    std::vector<uint32_t> rep_seen; // set_input_kpool: per global cell, seen_gen when it is the rep of a live pool
+    uint32_t seen_gen = 0;
 
     uint32_t n_pool_real = 0;
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
@@ -370,6 +372,15 @@ namespace {
 // The last padded pool is always unused.
 uint32_t kpool_pad(uint32_t n_pool) {
     return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+}
+
+// LLAMA_KPOOL_SCRATCH=0: every batch context allocates and zero-fills its own per-cell k-pool scratch (the upstream way)
+bool kpool_scratch_keep() {
+    static const bool on = [] {
+        const char * e = getenv("LLAMA_KPOOL_SCRATCH");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
 }
 
 // LLAMA_KPOOL_ALIGN=0: pad the graph's pool list by the pool count alone (the upstream shape)
@@ -402,6 +413,25 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
     return it != cells.end() && it->second == cell && it->first == pos ? it - cells.begin() : -1;
 }
 
+}
+
+struct llama_memory_hybrid_idx::kpool_scratch {
+    std::vector<uint32_t> is_new;
+    std::vector<uint32_t> rep_gen;
+    uint32_t generation = 0;
+    std::vector<uint32_t> rep_seen;
+    uint32_t seen_gen = 0;
+};
+
+std::unique_ptr<llama_memory_hybrid_idx::kpool_scratch> llama_memory_hybrid_idx::kpool_scratch_take() {
+    return std::move(kpool_scr);
+}
+
+void llama_memory_hybrid_idx::kpool_scratch_give(std::unique_ptr<kpool_scratch> scr) {
+    // contexts that overlap each built their own; keep one
+    if (!kpool_scr) {
+        kpool_scr = std::move(scr);
+    }
 }
 
 llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
@@ -615,7 +645,18 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
     mem_idx_stale_batch = mem->mem_idx_stale_get();
 }
 
-llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() = default;
+llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() {
+    // hand the per-cell scratch back to the memory for the next batch (generations keep counting up, so the old marks
+    // never look current); LLAMA_KPOOL_SCRATCH=0 drops it as before
+    if (kpool_scr && kpool_st && mem != nullptr) {
+        kpool_scr->is_new     = std::move(kpool_st->is_new);
+        kpool_scr->rep_gen    = std::move(kpool_st->rep_gen);
+        kpool_scr->generation = kpool_st->generation;
+        kpool_scr->rep_seen   = std::move(kpool_st->rep_seen);
+        kpool_scr->seen_gen   = kpool_st->seen_gen;
+        mem->kpool_scratch_give(std::move(kpool_scr));
+    }
+}
 
 bool llama_memory_hybrid_idx_context::next() {
     // Clear only after a successful ubatch.
@@ -648,6 +689,17 @@ bool llama_memory_hybrid_idx_context::apply() {
         mem->kpool_layout_update();
         if (!kpool_st) {
             kpool_st = std::make_unique<kpool_state>();
+            if (kpool_scratch_keep()) {
+                kpool_scr = mem->kpool_scratch_take();
+                if (!kpool_scr) {
+                    kpool_scr = std::make_unique<llama_memory_hybrid_idx::kpool_scratch>();
+                }
+                kpool_st->is_new     = std::move(kpool_scr->is_new);
+                kpool_st->rep_gen    = std::move(kpool_scr->rep_gen);
+                kpool_st->generation = kpool_scr->generation;
+                kpool_st->rep_seen   = std::move(kpool_scr->rep_seen);
+                kpool_st->seen_gen   = kpool_scr->seen_gen;
+            }
         }
         kpool_build_state(get_ubatch());
         i_kpool  = i_cur;
@@ -955,7 +1007,18 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     // the reps of all pools, the padded new entries must not write them
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
-    std::vector<uint8_t> is_rep(n_new_g > n_new ? n_cells : 0, 0);
+    // generation-tagged in the scratch, so a decode step does not allocate and zero one byte per cache cell
+    auto & scr = *kpool_st;
+    const bool track_rep = n_new_g > n_new;
+    if (track_rep) {
+        if (scr.rep_seen.size() < (size_t) n_cells) {
+            scr.rep_seen.resize(n_cells, 0);
+        }
+        if (++scr.seen_gen == 0) {
+            std::fill(scr.rep_seen.begin(), scr.rep_seen.end(), 0);
+            scr.seen_gen = 1;
+        }
+    }
 
     uint32_t i_new  = 0;
     uint32_t ip_all = 0;
@@ -968,8 +1031,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
             // The pooled key lives in the last member's row.
             const uint32_t rep = sq.cells[j + kpool - 1].second;
-            if (!is_rep.empty()) {
-                is_rep[gcell(sq, rep)] = 1;
+            if (track_rep) {
+                scr.rep_seen[gcell(sq, rep)] = scr.seen_gen;
             }
 
             if (st.is_new[ip_all] == st.generation) {
@@ -1013,7 +1076,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     if (n_new_g > n_new) {
         int64_t pad_cell = 0;
         for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
-            while (pad_cell < n_cells && is_rep[pad_cell]) {
+            while (pad_cell < n_cells && scr.rep_seen[pad_cell] == scr.seen_gen) {
                 ++pad_cell;
             }
             GGML_ASSERT(pad_cell < n_cells);
