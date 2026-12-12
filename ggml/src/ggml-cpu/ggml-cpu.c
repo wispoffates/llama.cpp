@@ -4066,6 +4066,13 @@ int ggml_cpu_has_sme2(void) {
 }
 
 void ggml_cpu_init(void) {
+    // every ggml_graph_compute() calls this: after the first call only the flag is read (the init below allocated and freed
+    // a ggml_context and took two global locks per graph, several us per decode token with a CPU split)
+    static atomic_int initialized = 0;
+    if (atomic_load_explicit(&initialized, memory_order_acquire)) {
+        return;
+    }
+
     // needed to initialize ggml_time
     {
         struct ggml_init_params params = { 0, NULL, false };
@@ -4143,4 +4150,6 @@ void ggml_cpu_init(void) {
     }
 
     ggml_critical_section_end();
+
+    atomic_store_explicit(&initialized, 1, memory_order_release);
 }
