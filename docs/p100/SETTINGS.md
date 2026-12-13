@@ -246,6 +246,24 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Declined, unchanged:** #33868, #34076, #34030, #30572 (reasons under v5.53).
   - **Speed (gate G54, production flags):** served decode gemma4 -0.4..+0.6 % (8 arms), nemotron and glimmer within +-0.7 %, Qwen4
     decode flat and prompts +2..6 %; llama-bench gemma4 prompt +1.5 %, nemotron and glimmer flat.
+- Since v5.55 (same upstream base as v5.54, `62e9a6c56`): less host work between two tokens, no numeric change. KL divergence is
+  identical to v5.54 on every set, and so are the served texts, chat turns and MTP drafts (gate G55); with all switches below off the
+  KL divergence is the same again. New kernel `k_ggml_cuda_ib_scatter`; host-to-device copies -60..-76 % under `-sm tensor`. Nemotron
+  (`-sm layer`) keeps v5.54's launches.
+  - **Async host inputs for `-sm tensor`:** the meta backend uploads a split's inputs without a synchronize of both GPUs per input
+    (upstream #30685 left it on the blocking path). `GGML_META_ASYNC_INPUT=0` restores the blocking copy; `GGML_SCHED_INPUT_TRACE=N`
+    logs the path of every input for the first N graphs.
+  - **Staged input batch:** small inputs are packed into one pinned upload and one scatter kernel per device.
+    `GGML_CUDA_INPUT_BATCH=0` turns it off; `GGML_CUDA_INPUT_BATCH_MAX` is the largest input that is staged (default 256 KiB).
+  - **Lazy server yield:** the server's worker thread is woken during a decode only when a task arrives (about 100 us per token less
+    handshake in our VM). `LLAMA_SERVER_LAZY_YIELD=0` restores the wake-up on every token.
+  - **Qwen4 graph rebuilds:** the QSA pool list now grows together with the KV window: one rebuild per 256 tokens instead of two.
+    `LLAMA_KPOOL_ALIGN=0` restores the old step.
+  - **Qwen4 pool scratch:** the per-cell scratch is kept across batches instead of allocated and zeroed for every token.
+    `LLAMA_KPOOL_SCRATCH=0` restores that. `ggml_cpu_init` also returns early after its first call (no switch).
+  - **Speed (gate G55, production flags):** served decode gemma4 +1.8..+3.3 % (8 arms), llama-bench gemma4 +1.6 %, nemotron and glimmer
+    flat. Qwen4 was not resolved in the gate (its n-gram table was not resident in the page cache); the mirrored A/B runs of the
+    single steps gave decode +2.7, +0.6, +0.9 and +0.3 %.
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
