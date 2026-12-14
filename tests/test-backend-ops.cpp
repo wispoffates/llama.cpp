@@ -17710,6 +17710,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // ... and its MoE form (MUL_MAT_ID, one token): qwen35moe ffn_up/ffn_gate (shared input) and ffn_down (one column per
     // expert), a partial row block, a large-magnitude input, plus the fused gate/up/SWIGLU form (GGML_CUDA_HYBRID_GLU=1)
+    // p100-series: routed gate / up / SWIGLU at 2..8 tokens (Qwen4-35B-A3B shape per card), and the shared expert's 256 -> 2048 down matmul
+    for (int n : {2, 3, 4, 8}) {
+        for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, n, 256, 2048, true, 64, 8, false, false, true, false, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, n, 256, 2048, true, 64, 8, true,  false, true, false, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, n, 256, {1, 1}, {1, 1}));
+    }
     for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         for (bool b : {false, true}) {
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 32, 8, b, 512, 1, 2048));
