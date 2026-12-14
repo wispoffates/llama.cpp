@@ -438,6 +438,13 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
+// p100-series: largest token count whose routed gate / up / GLU run in one GP100 MUL_MAT_ID launch (the multi-token kernels compute every
+// (token, slot) pair as the one-token launch does, so the fusion is bit-identical). GGML_CUDA_GLU_ID_MT=1 = one token only
+static int64_t ggml_cuda_gp100_glu_id_max_tok() {
+    static const int64_t n = [] { const char * e = getenv("GGML_CUDA_GLU_ID_MT"); const int v = e ? atoi(e) : 8; return (int64_t) (v < 1 ? 1 : v > 8 ? 8 : v); }();
+    return n;
+}
+
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
@@ -463,7 +470,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     if (cc < GGML_CUDA_CC_VOLTA && !pascal_moe_glu &&
                                      !(cc == GGML_CUDA_CC_PASCAL && ggml_cuda_hybrid_glu_enabled() && ggml_cuda_hybrid_mmvq_enabled() &&
                                        (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
-                                       (tensor->op == GGML_OP_MUL_MAT ? dst->ne[1] == 1 : dst->ne[2] == 1))) {
+                                       (tensor->op == GGML_OP_MUL_MAT ? dst->ne[1] == 1 : dst->ne[2] <= ggml_cuda_gp100_glu_id_max_tok()))) {
         return false;
     }
     //we only support fusion for ncols_dst = 1
