@@ -2,13 +2,13 @@
 //
 // Before: hc_post + norm + gamma + activation prep | down_inject matvec | scale + silu + up matvec + collapse = three launches whose
 // down matvec walks all hc streams (K = hc * n_embd = 8192) from global memory. Here the down matvec is cut by STREAM instead:
-//   A  block (row group x, stream y) makes its stream's normalised row and its fp16 activations in shared memory (the same numbers
-//      rms_mul_prep_f32 makes) and dots its rows over the stream's n_embd columns only -> one partial sum per (stream, token, row)
-//   B  adds the hc partials in order, then the hc_up chain (gp100_hc_up_q8_0): scale, silu, up matvec, sigmoid collapse
-// The stream split and the column grouping follow Megla123/Scream-P100 engine-q4e (k_hcA / k_hcB, MIT); the arithmetic is ours
-// (gp100_mmvq_b32's fp16 block sums), so a block's sum is the same number as before and only the order in which the 256 block sums
-// of a down row are added changes. Every token of a batch runs the one-token arithmetic: the result for a token does not depend on
-// how many tokens share the batch (the 2..8-token hc_up chain it replaces goes through 8-bit activations).
+//   A  block (row group x, stream y) makes its stream's normalised row in shared memory (the same bits as the norm launch it replaces)
+//      and dots its rows over the stream's n_embd columns only -> one partial sum per (stream, token, row)
+//   B  adds the hc partials in order, then scale, silu, up matvec and the sigmoid collapse; a thread serves one 32-weight block of
+//      its column in all 4 streams
+// The stream split and the column grouping follow Megla123/Scream-P100 engine-q4e (k_hcA / k_hcB, MIT). Both matvecs accumulate in
+// fp32 from fp32 activations (no per-launch fp16 / int8 activation prep), so they are closer to the exact product than the fp16
+// (one token) and 8-bit (2..8 tokens) paths they replace, and a token's result does not depend on how many tokens share the batch.
 // Idea-from: Megla123 (Scream-P100 engine-q4e)
 
 #include "hc-mix.cuh"
@@ -22,7 +22,6 @@ static_assert(sizeof(hcm_block) == 34, "block_q8_0 is 34 bytes");
 static constexpr int HCM_HC     = 4;      // streams
 static constexpr int HCM_N      = 2048;   // n_embd
 static constexpr int HCM_LO     = 256;    // low rank = K of the up matrix
-static constexpr int HCM_SEG_U4 = 68;     // 32 blocks of 34 bytes
 static constexpr int HCM_NB     = HCM_N / 32;
 
 struct hcm_args {
@@ -41,189 +40,161 @@ struct hcm_args {
     float   eps, gin, gout;
 };
 
-// the 32 weights + 128 of a staged block as subnormal halves times the activations, in fp16 (gp100_mmvq_b32<Q8_0>'s block sum)
-static __device__ __forceinline__ void hcm_unpack(const uint4 * stage, const int lane, uint32_t * pw, float & d) {
-    const uint8_t  * bb  = (const uint8_t *) stage + sizeof(hcm_block) * lane;
-    const uint32_t * w   = (const uint32_t *) ((uintptr_t) bb & ~(uintptr_t) 3);
-    const uint32_t   shf = ((uintptr_t) bb & 3) * 8;
-    d = __half2float(__ushort_as_half((unsigned short) (__funnelshift_r(w[0], w[1], shf) & 0xFFFF)));
-    const int      qo  = (shf + 16) / 32;
-    const uint32_t qsh = (shf + 16) % 32;
-#pragma unroll
-    for (int k = 0; k < 8; k++) {
-        const uint32_t q = __funnelshift_r(w[qo + k], w[qo + k + 1], qsh) ^ 0x80808080u;
-        pw[2*k + 0] = __byte_perm(q, 0, 0x4140);
-        pw[2*k + 1] = __byte_perm(q, 0, 0x4342);
-    }
+// Shared-memory rows carry 4 spare floats after every 32: the lanes of a warp read 32 floats apart, which without them is one and the
+// same bank for all 32 lanes (the 64-byte stride of fp16 activations is two) and made the first version of these kernels serialise.
+static constexpr int HCM_PAD = 36;
+static __device__ __forceinline__ int hcm_at(const int i) { return i + 4*(i / 32); }
+
+// the block at p (2-byte aligned) from three 16-byte loads
+struct hcm_raw { uint4 v[3]; int off; };
+
+static __device__ __forceinline__ hcm_raw hcm_load(const hcm_block * p) {
+    const uint4 * a = (const uint4 *) ((uintptr_t) p & ~(uintptr_t) 15);
+    hcm_raw r;
+    r.v[0] = __ldg(a); r.v[1] = __ldg(a + 1); r.v[2] = __ldg(a + 2);
+    r.off  = (int) ((uintptr_t) p & 15);   // 0, 2 .. 14: the 34 bytes end inside the third load
+    return r;
 }
 
-static __device__ __forceinline__ float hcm_dot(const uint32_t * pw, const half * y, const float2 sc) {
-    const uint4 * yp = (const uint4 *) y;
-    const uint4 yv[4] = { yp[0], yp[1], yp[2], yp[3] };
-    const half2 * Y = (const half2 *) yv;
-    half2 acc = __float2half2_rn(0.0f);
+// -> the fp16 scale and the 8 words of 4 weights, biased by +128
+static __device__ __forceinline__ float hcm_words(const hcm_raw & r, uint32_t * q) {
+    uint32_t w[12] = { r.v[0].x, r.v[0].y, r.v[0].z, r.v[0].w, r.v[1].x, r.v[1].y, r.v[1].z, r.v[1].w, r.v[2].x, r.v[2].y, r.v[2].z, r.v[2].w };
+#pragma unroll
+    for (int i = 0; i < 10; i++) {
+        w[i] = (r.off & 8) ? w[i + 2] : w[i];
+    }
+#pragma unroll
+    for (int i = 0; i < 9; i++) {
+        w[i] = (r.off & 4) ? w[i + 1] : w[i];
+    }
+    const bool h = (r.off & 2) != 0;
 #pragma unroll
     for (int k = 0; k < 8; k++) {
-        acc = __hfma2(*(const half2 *) &pw[2*k + 0], Y[2*k + 0], acc);
-        acc = __hfma2(*(const half2 *) &pw[2*k + 1], Y[2*k + 1], acc);
+        q[k] = (h ? w[k + 1] : __funnelshift_r(w[k], w[k + 1], 16)) ^ 0x80808080u;
     }
-    const float s = __half2float(__hadd(__low2half(acc), __high2half(acc)));
-    return fmaf(s, sc.x, -128.0f * sc.y);
+    return __half2float(__ushort_as_half((unsigned short) ((h ? w[0] >> 16 : w[0]) & 0xFFFF)));
 }
 
-// gp100_prep_act on one 32-value group held by a warp: fp16 activations, {rescale, sum}
-static __device__ __forceinline__ void hcm_prep(const float v, half * y, float2 * ys, const int lane) {
-    float a = fabsf(v);
-    float s = v;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-        a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, o));
-        s += __shfl_xor_sync(0xFFFFFFFF, s, o);
-    }
-    int e = 0;
-    if (a > 0.0f) {
-        frexpf(a, &e);
-    }
-    const int k = 15 - e;
-    y[lane] = __float2half_rn(ldexpf(v, k));
-    if (lane == 0) {
-        *ys = make_float2(ldexpf(1.0f, 24 - k), s);
-    }
+// 4 biased weights -> float, exact: the byte in the mantissa of 2^23, then minus 2^23 + 128
+static __device__ __forceinline__ float4 hcm_f4(const uint32_t q) {
+    constexpr float B = 8388608.0f + 128.0f;
+    return make_float4(__int_as_float(__byte_perm(q, 0x4B000000u, 0x7650)) - B, __int_as_float(__byte_perm(q, 0x4B000000u, 0x7651)) - B,
+                       __int_as_float(__byte_perm(q, 0x4B000000u, 0x7652)) - B, __int_as_float(__byte_perm(q, 0x4B000000u, 0x7653)) - B);
 }
 
 // ---- A: WPB warps, one row of the down matrix each ----
 template <int T, bool FOLD, int WPB>
 static __global__ void __launch_bounds__(WPB * 32) hc_mix_down(const hcm_args A) {
 #if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
-    constexpr int N4  = HCM_N / 4;            // float4 per row; also the thread count of the norm launch this reproduces
+    constexpr int N4  = HCM_N / 4;                       // float4 per row
     constexpr int BSZ = WPB * 32;
-    constexpr int VPT = N4 / BSZ;
-    static_assert(VPT >= 1 && N4 % BSZ == 0, "8 or 16 warps");
-    __shared__ __align__(16) half y[T][HCM_N];
-    __shared__ float2 ys[T][HCM_NB];
-    __shared__ float  wsum[T][N4 / 32];
-    __shared__ uint4  stage[WPB][HCM_SEG_U4 + 1];   // during the norm: scratch for the normalised row
+    constexpr int NI  = (T*N4 + BSZ - 1) / BSZ;          // float4 of the T rows per thread
+    constexpr int XP  = HCM_NB * HCM_PAD;                // one padded row
+    __shared__ __align__(16) float xs[T * XP];
+    __shared__ float wsum[T][N4 / 32];
+    __shared__ float scale[T];
     const int tid  = threadIdx.x;
     const int lane = tid % 32;
     const int warp = tid / 32;
     const int c    = blockIdx.y;
+    const int r    = blockIdx.x * WPB + warp;
 
-    float4 xs[T][VPT];
+    float4 x[NI], g[NI];
 #pragma unroll
-    for (int t = 0; t < T; t++) {
-        float gp = 0.0f;
-        if constexpr (FOLD) {   // hc_post_fold_gate (norm.cu)
-            gp = A.gout * (1.0f / (1.0f + expf(-(A.gin * A.post[c*A.sp0 + t*A.sp1]))));
-        }
-#pragma unroll
-        for (int k = 0; k < VPT; k++) {
-            const int i = tid + k*BSZ;
-            if constexpr (FOLD) {
+    for (int k = 0; k < NI; k++) {
+        const int j = tid + k*BSZ, t = j / N4, i = j % N4;
+        if (j < T*N4) {
+            if constexpr (FOLD) {   // hc_post_fold_gate (norm.cu)
+                const float  gp = A.gout * (1.0f / (1.0f + expf(-(A.gin * A.post[c*A.sp0 + t*A.sp1]))));
                 const float4 av = ((const float4 *) (A.a + t*A.sa1))[i];
                 const float4 rv = ((const float4 *) (A.res + c*A.sr1 + t*A.sr2))[i];
-                xs[t][k] = make_float4(__fmaf_rn(gp, av.x, rv.x), __fmaf_rn(gp, av.y, rv.y), __fmaf_rn(gp, av.z, rv.z), __fmaf_rn(gp, av.w, rv.w));
+                x[k] = make_float4(__fmaf_rn(gp, av.x, rv.x), __fmaf_rn(gp, av.y, rv.y), __fmaf_rn(gp, av.z, rv.z), __fmaf_rn(gp, av.w, rv.w));
             } else {
-                xs[t][k] = ((const float4 *) (A.x + c*A.sx1 + t*A.sx2))[i];
+                x[k] = ((const float4 *) (A.x + c*A.sx1 + t*A.sx2))[i];
             }
+            g[k] = ((const float4 *) (A.w + c*A.sw1))[i];
+        } else {
+            x[k] = g[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
     }
-    float4 wv[VPT];
+    // the sum of squares in rms_norm's order (a thread per float4, N4 threads: warps first, then the 16 warp sums), so the norm, its
+    // product with gamma and R' are the same bits as before
 #pragma unroll
-    for (int k = 0; k < VPT; k++) {
-        wv[k] = ((const float4 *) (A.w + c*A.sw1))[tid + k*BSZ];
+    for (int k = 0; k < NI; k++) {
+        const int j = warp*32 + k*BSZ;
+        float v = 0.0f;
+        v += x[k].x*x[k].x + x[k].y*x[k].y + x[k].z*x[k].z + x[k].w*x[k].w;
+        v = warp_reduce_sum(v);
+        if (lane == 0 && j < T*N4) {
+            wsum[j / N4][(j % N4) / 32] = v;
+        }
     }
-    // the sum of squares in rms_mul_prep_f32's order: there a thread holds one float4 (N4 threads), warps first, then the warps' sums
-#pragma unroll
-    for (int t = 0; t < T; t++) {
-#pragma unroll
-        for (int k = 0; k < VPT; k++) {
-            float v = 0.0f;
-            v += xs[t][k].x*xs[t][k].x + xs[t][k].y*xs[t][k].y + xs[t][k].z*xs[t][k].z + xs[t][k].w*xs[t][k].w;
-            v = warp_reduce_sum(v);
-            if (lane == 0) {
-                wsum[t][warp + k*WPB] = v;
-            }
+    __syncthreads();
+    if (warp < T) {
+        const float v = warp_reduce_sum(lane < N4 / 32 ? wsum[warp][lane] : 0.0f);
+        if (lane == 0) {
+            scale[warp] = rsqrtf(v / HCM_N + A.eps);
         }
     }
     __syncthreads();
 #pragma unroll
-    for (int t = 0; t < T; t++) {
-        const float scale = rsqrtf(warp_reduce_sum(lane < N4 / 32 ? wsum[t][lane] : 0.0f) / HCM_N + A.eps);
-#pragma unroll
-        for (int k = 0; k < VPT; k++) {
-            const int i = tid + k*BSZ;
-            float4 r = make_float4(scale*xs[t][k].x, scale*xs[t][k].y, scale*xs[t][k].z, scale*xs[t][k].w);
-            r.x *= wv[k].x; r.y *= wv[k].y; r.z *= wv[k].z; r.w *= wv[k].w;
-            // one block of the stream stores its slice of R' and of the MUL output: 1 / gridDim.x of the row would leave uneven
-            // pieces (33 blocks), so block 0 stores all
-            if (blockIdx.x == 0) {
-                ((float4 *) (A.xn + ((int64_t) t*HCM_HC + c)*HCM_N))[i] = r;
+    for (int k = 0; k < NI; k++) {
+        const int j = tid + k*BSZ, t = j / N4, i = j % N4;
+        if (j < T*N4) {
+            const float sc = scale[t];
+            float4 y = make_float4(sc*x[k].x, sc*x[k].y, sc*x[k].z, sc*x[k].w);
+            y.x *= g[k].x; y.y *= g[k].y; y.z *= g[k].z; y.w *= g[k].w;
+            *(float4 *) (xs + t*XP + hcm_at(4*i)) = y;
+            if (blockIdx.x == 0) {   // every block of the stream holds the row: the first one stores it
+                ((float4 *) (A.xn + ((int64_t) t*HCM_HC + c)*HCM_N))[i] = y;
                 if constexpr (FOLD) {
-                    ((float4 *) (A.out + c*A.so1 + t*A.so2))[i] = xs[t][k];
+                    ((float4 *) (A.out + c*A.so1 + t*A.so2))[i] = x[k];
                 }
             }
-            xs[t][k] = r;
         }
     }
-    // activations, token by token: the f32 row goes through the stage (WPB * 1104 >= 8192 bytes), every warp then preps its groups
-    static_assert(WPB * (HCM_SEG_U4 + 1) * 16 >= HCM_N * 4, "the stage holds one f32 row");
-    float4 * row = (float4 *) &stage[0][0];
-    for (int t = 0; t < T; t++) {
-#pragma unroll
-        for (int k = 0; k < VPT; k++) {
-            row[tid + k*BSZ] = xs[t][k];
-        }
-        __syncthreads();
-        for (int g = warp; g < HCM_NB; g += WPB) {
-            hcm_prep(((const float *) row)[g*32 + lane], &y[t][g*32], &ys[t][g], lane);
-        }
-        __syncthreads();
-    }
-
-    const int r = blockIdx.x * WPB + warp;
+    __syncthreads();
     if (r >= A.M) {
         return;
     }
-    const uint4 * src = (const uint4 *) (A.W + (int64_t) r*A.stride_row + c*HCM_NB);
+    const hcm_block * row = A.W + (int64_t) r*A.stride_row + c*HCM_NB + lane;
+    hcm_raw v[2];   // lane l: blocks l and l + 32 of the stream's 64, loaded together
+    v[0] = hcm_load(row);
+    v[1] = hcm_load(row + 32);
     float sum[T];
 #pragma unroll
     for (int t = 0; t < T; t++) {
         sum[t] = 0.0f;
     }
-    // both 32-block chunks of the stream's 64 blocks are loaded up front (in flight together), staged in turn
-    uint4 v[2][3];
 #pragma unroll
-    for (int j = 0; j < 2; j++) {
-        v[j][0] = __ldg(src + j*HCM_SEG_U4 + lane);
-        v[j][1] = __ldg(src + j*HCM_SEG_U4 + lane + 32);
-        v[j][2] = lane < HCM_SEG_U4 - 64 ? __ldg(src + j*HCM_SEG_U4 + lane + 64) : make_uint4(0, 0, 0, 0);
-    }
-#pragma unroll
-    for (int j = 0; j < 2; j++) {
-        __syncwarp();
-        stage[warp][lane]      = v[j][0];
-        stage[warp][lane + 32] = v[j][1];
-        if (lane + 64 < HCM_SEG_U4 + 1) {
-            stage[warp][lane + 64] = v[j][2];
-        }
-        __syncwarp();
-        uint32_t pw[16];
-        float d;
-        hcm_unpack(stage[warp], lane, pw, d);
-        const int b = j*32 + lane;
+    for (int b = 0; b < 2; b++) {
+        uint32_t q[8];
+        const float d = hcm_words(v[b], q);
+        float acc[T];
 #pragma unroll
         for (int t = 0; t < T; t++) {
-            sum[t] = fmaf(d, hcm_dot(pw, &y[t][b*32], ys[t][b]), sum[t]);
+            acc[t] = 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+            const float4 f = hcm_f4(q[k]);
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+                const float4 y = *(const float4 *) (xs + t*XP + (b*32 + lane)*HCM_PAD + 4*k);
+                acc[t] = fmaf(f.x, y.x, acc[t]); acc[t] = fmaf(f.y, y.y, acc[t]);
+                acc[t] = fmaf(f.z, y.z, acc[t]); acc[t] = fmaf(f.w, y.w, acc[t]);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            sum[t] = fmaf(d, acc[t], sum[t]);
         }
     }
 #pragma unroll
     for (int t = 0; t < T; t++) {
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            sum[t] += __shfl_xor_sync(0xFFFFFFFF, sum[t], o);
-        }
+        const float s = warp_reduce_sum(sum[t]);
         if (lane == 0) {
-            A.part[(c*T + t)*A.M + r] = sum[t];
+            A.part[(c*T + t)*A.M + r] = s;
         }
     }
 #else
@@ -233,32 +204,18 @@ static __global__ void __launch_bounds__(WPB * 32) hc_mix_down(const hcm_args A)
 }
 
 // ---- B: 4 warps of 4 columns; lane = (column in the warp, block of the row), one row per stream ----
-// Rows e .. e + 3 of one stream are 32 consecutive blocks, staged as one gp100_mmvq_b32 segment. Same block sums, reduction tree and
-// collapse as gp100_hc_up_q8_0<4, 8, REMAP>, but a thread serves its column's 4 streams: a quarter of the blocks rebuild the silu row.
 template <int T>
 static __global__ void __launch_bounds__(128) hc_mix_up(const float * __restrict__ part, const int M, const float scale_lo,
         const float bias_lo, float * __restrict__ scaled_out, const hcm_block * __restrict__ W, const int stride_row,
         const float * __restrict__ xn, float * __restrict__ dst, const float pre_scale) {
 #if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
     constexpr int NB = HCM_LO / 32;
-    __shared__ uint4 stage[4][HCM_HC][HCM_SEG_U4 + 1];
-    __shared__ __align__(16) half y[T][HCM_LO];
-    __shared__ float2 ys[T][NB];
-    const int tid  = threadIdx.x;
-    const int lane = tid % 32;
-    const int warp = tid / 32;
-    const int e0   = blockIdx.x*16 + warp*4;
-    const int e    = e0 + lane / NB;
-    const int pb   = lane % NB;
+    constexpr int LP = NB * HCM_PAD;
+    __shared__ __align__(16) float lo[T * LP];
+    const int tid = threadIdx.x;
+    const int pb  = tid % NB;
+    const int e   = blockIdx.x*16 + tid / NB;
 
-    uint4 v[HCM_HC][3];
-#pragma unroll
-    for (int s = 0; s < HCM_HC; s++) {
-        const uint4 * src = (const uint4 *) (W + (int64_t) (e0 + s*HCM_N)*stride_row);
-        v[s][0] = __ldg(src + lane);
-        v[s][1] = __ldg(src + lane + 32);
-        v[s][2] = lane < HCM_SEG_U4 - 64 ? __ldg(src + lane + 64) : make_uint4(0, 0, 0, 0);
-    }
     auto raw = [&](const int t, const int j) {
         const float * p = part + t*M + j;
         const int64_t ps = (int64_t) T*M;
@@ -270,49 +227,59 @@ static __global__ void __launch_bounds__(128) hc_mix_up(const float * __restrict
             scaled_out[t*M + j] = scale_lo * raw(t, j) + bias_lo;
         }
     }
-    for (int g = warp; g < T*NB; g += 4) {
-        const int t = g / NB, b = g % NB;
-        hcm_prep(ggml_cuda_op_silu_single(scale_lo * raw(t, b*32 + lane) + bias_lo), &y[t][b*32], &ys[t][b], lane);
+#pragma unroll
+    for (int k = 0; k < (T*HCM_LO) / 128; k++) {
+        const int i = tid + k*128, t = i / HCM_LO, j = i % HCM_LO;
+        lo[t*LP + hcm_at(j)] = ggml_cuda_op_silu_single(scale_lo * raw(t, j) + bias_lo);
     }
+    hcm_raw v[HCM_HC];
 #pragma unroll
     for (int s = 0; s < HCM_HC; s++) {
-        stage[warp][s][lane]      = v[s][0];
-        stage[warp][s][lane + 32] = v[s][1];
-        if (lane + 64 < HCM_SEG_U4 + 1) {
-            stage[warp][s][lane + 64] = v[s][2];
-        }
+        v[s] = hcm_load(W + (int64_t) (e + s*HCM_N)*stride_row + pb);
     }
     __syncthreads();
 
-    float acc[T];
-#pragma unroll
-    for (int t = 0; t < T; t++) {
-        acc[t] = 0.0f;
-    }
+    float p[HCM_HC][T];
 #pragma unroll
     for (int s = 0; s < HCM_HC; s++) {
-        uint32_t pw[16];
-        float d;
-        hcm_unpack(stage[warp][s], lane, pw, d);
+        uint32_t q[8];
+        const float d = hcm_words(v[s], q);
+        float acc[T];
 #pragma unroll
         for (int t = 0; t < T; t++) {
-            float p = fmaf(d, hcm_dot(pw, &y[t][pb*32], ys[t][pb]), 0.0f);
+            acc[t] = 0.0f;
+        }
 #pragma unroll
-            for (int o = NB / 2; o > 0; o >>= 1) {
-                p += __shfl_xor_sync(0xFFFFFFFF, p, o);
+        for (int k = 0; k < 8; k++) {
+            const float4 f = hcm_f4(q[k]);
+#pragma unroll
+            for (int t = 0; t < T; t++) {
+                const float4 y = *(const float4 *) (lo + t*LP + pb*HCM_PAD + 4*k);
+                acc[t] = fmaf(f.x, y.x, acc[t]); acc[t] = fmaf(f.y, y.y, acc[t]);
+                acc[t] = fmaf(f.z, y.z, acc[t]); acc[t] = fmaf(f.w, y.w, acc[t]);
             }
-            if (pb == 0) {
-                const float xv = xn[((int64_t) t*HCM_HC + s)*HCM_N + e];
-                const float wv = 1.0f / (1.0f + expf(-p));
-                acc[t] += xv * wv;
+        }
+#pragma unroll
+        for (int t = 0; t < T; t++) {
+            p[s][t] = d * acc[t];
+#pragma unroll
+            for (int o = 1; o < NB; o <<= 1) {
+                p[s][t] += __shfl_xor_sync(0xFFFFFFFF, p[s][t], o);
             }
         }
     }
-    if (pb == 0) {
+    if (pb != 0) {
+        return;
+    }
 #pragma unroll
-        for (int t = 0; t < T; t++) {
-            dst[(int64_t) t*HCM_N + e] = pre_scale * acc[t];
+    for (int t = 0; t < T; t++) {   // dsv4_hc_pre_f32<gated>
+        float acc = 0.0f;
+#pragma unroll
+        for (int s = 0; s < HCM_HC; s++) {
+            const float wv = 1.0f / (1.0f + expf(-p[s][t]));
+            acc += xn[((int64_t) t*HCM_HC + s)*HCM_N + e] * wv;
         }
+        dst[(int64_t) t*HCM_N + e] = pre_scale * acc;
     }
 #else
     GGML_UNUSED_VARS(part, M, scale_lo, bias_lo, scaled_out, W, stride_row, xn, dst, pre_scale);
@@ -325,15 +292,16 @@ int ggml_cuda_hc_mix_max_tok() {   // GGML_CUDA_HC_MIX: 0 = off (three launches)
     return n;
 }
 
-static int hcm_wpb() {   // warps per block of the first launch: 8 (default) or 16
-    static const int n = [] { const char * e = getenv("GGML_CUDA_HC_MIX_WPB"); return e && atoi(e) == 16 ? 16 : 8; }();
+static int hcm_wpb() {   // warps per block of the first launch: 8, 16 (default) or 32
+    static const int n = [] { const char * e = getenv("GGML_CUDA_HC_MIX_WPB"); const int v = e ? atoi(e) : 16; return v == 8 || v == 32 ? v : 16; }();
     return n;
 }
 
 template <int T>
 static void hcm_launch(const hcm_args & A, const bool fold, const ggml_cuda_hc_mix_nodes & n, cudaStream_t stream) {
     const int wpb = hcm_wpb();
-    auto ka = wpb == 16 ? (fold ? hc_mix_down<T, true, 16> : hc_mix_down<T, false, 16>)
+    auto ka = wpb == 32 ? (fold ? hc_mix_down<T, true, 32> : hc_mix_down<T, false, 32>)
+            : wpb == 16 ? (fold ? hc_mix_down<T, true, 16> : hc_mix_down<T, false, 16>)
                         : (fold ? hc_mix_down<T, true,  8> : hc_mix_down<T, false,  8>);
     ka<<<dim3((unsigned) ((A.M + wpb - 1) / wpb), HCM_HC), wpb * 32, 0, stream>>>(A);
     const ggml_tensor * W = n.mm_up->src[0];
