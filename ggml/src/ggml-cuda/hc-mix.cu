@@ -292,8 +292,8 @@ int ggml_cuda_hc_mix_max_tok() {   // GGML_CUDA_HC_MIX: 0 = off (three launches)
     return n;
 }
 
-static int hcm_wpb() {   // warps per block of the first launch: 8, 16 (default) or 32
-    static const int n = [] { const char * e = getenv("GGML_CUDA_HC_MIX_WPB"); const int v = e ? atoi(e) : 16; return v == 8 || v == 32 ? v : 16; }();
+static int hcm_wpb() {   // warps per block of the first launch: 8, 16 or 32 (default)
+    static const int n = [] { const char * e = getenv("GGML_CUDA_HC_MIX_WPB"); const int v = e ? atoi(e) : 32; return v == 8 || v == 16 ? v : 32; }();
     return n;
 }
 
