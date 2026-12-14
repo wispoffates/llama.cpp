@@ -5875,6 +5875,72 @@ struct test_dsv4_hc_chain : public test_case {
 };
 
 
+// p100-series: two qwen4exp hyper-connection mixers (build_hc_mix with the merged down_inject) with their gated combines: the fusions
+// behind GGML_CUDA_HC_MIX / GGML_CUDA_HC_FUSE. Both mixed outputs and the last residual stream feed the result.
+struct test_hc_mixer : public test_case {
+    const ggml_type wtype;
+    const int64_t   n_embd;
+    const int64_t   n_lr;
+    const int64_t   n_tokens;
+
+    test_hc_mixer(ggml_type wtype = GGML_TYPE_Q8_0, int64_t n_embd = 2048, int64_t n_lr = 256, int64_t n_tokens = 1)
+        : wtype(wtype), n_embd(n_embd), n_lr(n_lr), n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_MIXER";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(wtype, n_embd, n_lr, n_tokens);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t hc = 4;
+        ggml_tensor * embd = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_set_name(embd, "embd");
+        ggml_tensor * res_hc = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, embd, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
+        ggml_tensor * sum = nullptr;
+        for (int l = 0; l < 3; ++l) {
+            ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+            ggml_set_name(w_norm, "norm");
+            ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, res_hc, 1e-6f), w_norm);
+            xn = ggml_reshape_2d(ctx, xn, hc*n_embd, n_tokens);
+            ggml_tensor * w_di = ggml_new_tensor_2d(ctx, wtype, hc*n_embd, n_lr + hc);
+            ggml_set_name(w_di, "down");
+            ggml_tensor * li = ggml_scale(ctx, ggml_mul_mat(ctx, w_di, xn), 1.0f/hc);
+            ggml_tensor * lo = ggml_view_2d(ctx, li, n_lr, n_tokens, li->nb[1], 0);
+            ggml_tensor * inject = ggml_view_2d(ctx, li, hc, n_tokens, li->nb[1], ggml_row_size(li->type, n_lr));
+            ggml_tensor * w_up = ggml_new_tensor_2d(ctx, wtype, n_lr, hc*n_embd);
+            ggml_set_name(w_up, "up");
+            ggml_tensor * gate = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
+            ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+                    ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f/hc);
+            ggml_tensor * w = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
+            res_hc = ggml_dsv4_hc_post(ctx, ggml_scale(ctx, mixed, 0.5f), res_hc, w, nullptr);
+            sum = sum ? ggml_add(ctx, sum, mixed) : mixed;
+        }
+        ggml_tensor * out = ggml_add(ctx, res_hc, ggml_reshape_3d(ctx, sum, n_embd, 1, n_tokens));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            const std::string name = ggml_get_name(t);
+            const float a = name == "down" ? 0.05f : name == "up" ? 0.2f : 1.5f;   // gates spread over the sigmoid's range
+            init_tensor_uniform(t, -a, a);
+        }
+    }
+};
+
 // GGML_OP_SSM_CONV
 struct test_ssm_conv : public test_case {
     const ggml_type type;
@@ -18096,6 +18162,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, {sh.first, sh.second, 1, 1}, 1e-6f, false, true, true));
         test_cases.emplace_back(new test_norm(GGML_TYPE_F32, {sh.first, sh.second, 1, 1}, false, 1e-6f));
     }
+
+    // p100-series: qwen4exp mixers, Qwen4-35B-A3B shape (2048, 256) at 1..8 tokens and as a prompt, Flash-Next-like shape unfused
+    for (int n : {1, 2, 3, 4, 5, 6, 8, 64}) {
+        test_cases.emplace_back(new test_hc_mixer(GGML_TYPE_Q8_0, 2048, 256, n));
+    }
+    test_cases.emplace_back(new test_hc_mixer(GGML_TYPE_Q8_0, 2560, 320, 1));
 
     // p100-series (exp/hcperf): Flash-Next hyper-connection matmuls (qwen4exp hc_mix, hc = 4 x n_embd 2560 = 10240, low rank 320), both
     // GPUs compute them in full (mirrored): down 10240 -> 320, inject 10240 -> 4, up 320 -> 10240; BF16 as shipped vs F16 / Q8_0, at

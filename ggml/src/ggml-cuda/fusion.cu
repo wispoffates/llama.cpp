@@ -6,6 +6,7 @@
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
+#include "hc-mix.cuh"
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
@@ -213,6 +214,101 @@ static int ggml_cuda_try_fuse_hc_up(ggml_backend_cuda_context * cuda_ctx, ggml_c
         return 0;
     }
     return ggml_cuda_gp100_hc_up(*cuda_ctx, scale, nullptr, mm, cgraph->nodes[j_pre]) ? n - 1 : 0;
+}
+
+// p100-series (GGML_CUDA_HC_MIX): the whole mixer, [[SCALE ->] SIGMOID -> SCALE -> DSV4_HC_POST ->] RMS_NORM -> MUL(gamma) ->
+// MUL_MAT(down_inject) -> SCALE -> SILU(view lo) -> MUL_MAT(up) -> DSV4_HC_PRE, with no-op views in between, in two launches
+// (ggml_cuda_hc_mix) instead of the three of the hc_post + norm, down matvec and hc_up fusions. The nodes must be consecutive. hc_post,
+// the MUL, SCALE and HC_PRE are all stored, the down matmul's own output is not. Returns the extra nodes consumed, 0 = not fused.
+static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
+    if (ggml_cuda_hc_mix_max_tok() == 0) {
+        return 0;
+    }
+    ggml_tensor ** nd = cgraph->nodes;
+    ggml_cuda_hc_mix_nodes m;
+    int r = i;
+    if (nd[i]->op != GGML_OP_RMS_NORM) {
+        if (nd[i]->op == GGML_OP_SCALE &&
+                ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+            m.gate_in  = nd[i];
+            m.gate_out = nd[i + 2];
+            m.hp       = nd[i + 3];
+            r          = i + 4;
+        } else if (nd[i]->op == GGML_OP_UNARY &&
+                ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+            m.gate_out = nd[i + 1];
+            m.hp       = nd[i + 2];
+            r          = i + 3;
+        } else {
+            return 0;
+        }
+    }
+    auto next = [&](int j) {
+        while (j < cgraph->n_nodes && ggml_cuda_hc_noop(nd[j])) {
+            j++;
+        }
+        return j;
+    };
+    auto base = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+    r = next(r);
+    if (r >= cgraph->n_nodes || nd[r]->op != GGML_OP_RMS_NORM || (m.hp && nd[r]->src[0] != m.hp)) {
+        return 0;
+    }
+    m.rms = nd[r];
+    int j = next(r + 1);
+    if (j >= cgraph->n_nodes || nd[j]->op != GGML_OP_MUL || (nd[j]->src[0] != m.rms && nd[j]->src[1] != m.rms)) {
+        return 0;
+    }
+    m.mul = nd[j];
+    j = next(j + 1);
+    if (j >= cgraph->n_nodes || nd[j]->op != GGML_OP_MUL_MAT || base(nd[j]->src[1]) != m.mul || nd[j]->src[1]->data != m.mul->data) {
+        return 0;
+    }
+    m.mm_down = nd[j];
+    j = next(j + 1);
+    if (j >= cgraph->n_nodes || nd[j]->op != GGML_OP_SCALE || nd[j]->src[0] != m.mm_down) {
+        GGML_CUDA_HC_REFUSE("hc_mix: after the down matmul comes %s\n", j < cgraph->n_nodes ? ggml_op_desc(nd[j]) : "end");
+        return 0;
+    }
+    m.scale = nd[j];
+    const int64_t T = m.scale->ne[1];
+    j = next(j + 1);
+    if (j >= cgraph->n_nodes || nd[j]->op != GGML_OP_UNARY || ggml_get_unary_op(nd[j]) != GGML_UNARY_OP_SILU) {
+        return 0;
+    }
+    const ggml_tensor * silu = nd[j];
+    const ggml_tensor * lo   = silu->src[0];   // the first rows of every token of the SCALE output
+    if (base(lo) != m.scale || lo->data != m.scale->data || lo->nb[0] != sizeof(float) || lo->ne[1] != T || (T > 1 && lo->nb[1] != m.scale->nb[1]) ||
+            lo->ne[2] != 1 || lo->ne[3] != 1 || !ggml_is_contiguous(silu)) {
+        return 0;
+    }
+    j = next(j + 1);
+    if (j >= cgraph->n_nodes || nd[j]->op != GGML_OP_MUL_MAT || base(nd[j]->src[1]) != silu) {
+        return 0;
+    }
+    m.mm_up = nd[j];
+    j = next(j + 1);
+    if (j >= cgraph->n_nodes || nd[j]->op != GGML_OP_DSV4_HC_PRE || base(nd[j]->src[1]) != m.mm_up || base(nd[j]->src[0]) != m.mul) {
+        return 0;
+    }
+    m.hc_pre = nd[j];
+    const int n = j - i + 1;
+    if (n >= 32) {
+        return 0;
+    }
+    std::vector<ggml_op> ops;
+    std::vector<int>     outs;
+    for (int k = i; k <= j; k++) {
+        ops.push_back(nd[k]->op);
+        if (nd[k] == m.hp || nd[k] == m.mul || nd[k] == m.scale || nd[k] == m.hc_pre || ggml_cuda_hc_noop(nd[k])) {
+            outs.push_back(k);
+        }
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops.data(), outs.data(), (int) outs.size())) {
+        GGML_CUDA_HC_REFUSE("hc_mix: subgraph (uses outside / flags)\n");
+        return 0;
+    }
+    return ggml_cuda_hc_mix(*cuda_ctx, m) ? n - 1 : 0;
 }
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
@@ -3357,6 +3453,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             if (ggml_cuda_mmvq_h1_add_rms_norm_mul_try(*cuda_ctx, cgraph, i) || ggml_cuda_op_add_rms_norm_mul(*cuda_ctx, node, rms, mul)) {
                 return 2;
             }
+        }
+    }
+
+    // p100-series (GGML_CUDA_HC_MIX): the whole hyper-connection mixer in two launches, before its partial fusions
+    if (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_UNARY || node->op == GGML_OP_SCALE) {
+        if (int n = ggml_cuda_try_fuse_hc_mix(cuda_ctx, cgraph, i)) {
+            return n;
         }
     }
 
