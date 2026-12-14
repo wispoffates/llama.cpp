@@ -264,6 +264,16 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Speed (gate G55, production flags):** served decode gemma4 +1.8..+3.3 % (8 arms), llama-bench gemma4 +1.6 %, nemotron and glimmer
     flat. Qwen4 was not resolved in the gate (its n-gram table was not resident in the page cache); the mirrored A/B runs of the
     single steps gave decode +2.7, +0.6, +0.9 and +0.3 %.
+- Since v5.56 (upstream `0f8f3d7b9`, 73 commits past v5.55's base): a rebase release with no new switches and no change on the gated
+  models. KL divergence, served texts, chat turns, MTP drafts and the kernel census (same kernels, same launch counts) are identical to
+  v5.55 (gate G56).
+  - **Adapted:** #34398 grows the scheduler in place (`set_graph_size`) where the series created a new one; #34597's flash attention
+    mask scan for masks shared by every sequence is merged with the series' bounded scan.
+  - **Tried and dropped:** summing the selected router weights in SUM_ROWS order inside the fused top-k MoE kernel. It did not make the
+    fused and separate router kernels agree, and KL divergence against the F32 references showed no winner.
+  - **Declined, unchanged:** #33868, #34076, #34030, #30572 (reasons under v5.53).
+  - **Speed (production flags):** served decode gemma4 -0.5..+0.2 % (6 runs per build, texts identical); llama-bench gemma4, nemotron and
+    glimmer within +-0.4 %.
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
