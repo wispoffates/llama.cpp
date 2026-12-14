@@ -14369,6 +14369,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, false, false));
         }
     }
+    // p100-series: qwen4exp mixers, Qwen4-35B-A3B shape (2048, 256) at 1..8 tokens and as a prompt, Flash-Next-like shape unfused
+    for (int n : {1, 2, 3, 4, 5, 6, 8, 64}) {
+        test_cases.emplace_back(new test_hc_mixer(GGML_TYPE_Q8_0, 2048, 256, n));
+    }
+    test_cases.emplace_back(new test_hc_mixer(GGML_TYPE_Q8_0, 2560, 320, 1));
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
@@ -18832,12 +18837,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, {sh.first, sh.second, 1, 1}, 1e-6f, false, true, true));
         test_cases.emplace_back(new test_norm(GGML_TYPE_F32, {sh.first, sh.second, 1, 1}, false, 1e-6f));
     }
-
-    // p100-series: qwen4exp mixers, Qwen4-35B-A3B shape (2048, 256) at 1..8 tokens and as a prompt, Flash-Next-like shape unfused
-    for (int n : {1, 2, 3, 4, 5, 6, 8, 64}) {
-        test_cases.emplace_back(new test_hc_mixer(GGML_TYPE_Q8_0, 2048, 256, n));
-    }
-    test_cases.emplace_back(new test_hc_mixer(GGML_TYPE_Q8_0, 2560, 320, 1));
 
     // p100-series (exp/hcperf): Flash-Next hyper-connection matmuls (qwen4exp hc_mix, hc = 4 x n_embd 2560 = 10240, low rank 320), both
     // GPUs compute them in full (mirrored): down 10240 -> 320, inject 10240 -> 4, up 320 -> 10240; BF16 as shipped vs F16 / Q8_0, at
