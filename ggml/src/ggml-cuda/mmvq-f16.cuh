@@ -1,6 +1,11 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-fastdiv.cuh"
+#include "common-math.cuh"
 
 // fp16 multi-column q6_K matvec for Pascal (MTP verify widths). Returns false if it does not handle
 // the shape, in which case the caller runs the integer path. See mmvq-f16.cu.

@@ -212,29 +212,6 @@ static bin_bcast_config get_bin_bcast_config(const ggml_tensor * src0, const ggm
                                               size_t size0, size_t size1, size_t size_dst) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    {
-        const bool extras_flat[] = { true,
-            (ggml_is_contiguous(dst->src[I + 1]) && ggml_are_same_shape(dst->src[I + 1], dst))... };
-        bool flat = src0_dd != nullptr && src1_dd != nullptr &&
-                    ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
-                    ggml_are_same_shape(src0, dst) && ggml_are_same_shape(src1, dst);
-        for (size_t k = 0; k < sizeof(extras_flat)/sizeof(bool); ++k) {
-            flat = flat && extras_flat[k];
-        }
-
-        const int64_t ne_flat = ggml_nelements(dst);
-        if (flat && ne_flat <= int64_t(std::numeric_limits<uint32_t>::max())) {
-            const int     block_size = 256;
-            const int64_t block_num  = (ne_flat + block_size - 1) / block_size;
-            const ggml_cuda_kernel_launch_params launch_params =
-                ggml_cuda_kernel_launch_params((dim3) block_num, block_size, 0, stream);
-            ggml_cuda_kernel_launch(k_bin_bcast_flat<bin_op, src0_t, src1_t, dst_t, type_for_index<const src1_t *, I>...>,
-                launch_params, src0_dd, src1_dd, dst_dd, (uint32_t) ne_flat,
-                (const src1_t *) dst->src[I + 1]->data...);
-            return;
-        }
-    }
-
     int nr0 = ne10 / ne0;
     int nr1 = ne11 / ne1;
     int nr2 = ne12 / ne2;
@@ -394,6 +371,30 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
                                   const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
                                   cudaStream_t stream, std::index_sequence<I...>) {
     constexpr int block_size = bin_bcast_config::block_size;
+    // p100-series: same-shape contiguous operands -> one flat launch (no broadcast index math)
+    {
+        const bool extras_flat[] = { true,
+            (ggml_is_contiguous(dst->src[I + 1]) && ggml_are_same_shape(dst->src[I + 1], dst))... };
+        bool flat = src0_dd != nullptr && src1_dd != nullptr &&
+                    ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+                    ggml_are_same_shape(src0, dst) && ggml_are_same_shape(src1, dst);
+        for (size_t k = 0; k < sizeof(extras_flat)/sizeof(bool); ++k) {
+            flat = flat && extras_flat[k];
+        }
+
+        const int64_t ne_flat = ggml_nelements(dst);
+        if (flat && ne_flat <= int64_t(std::numeric_limits<uint32_t>::max())) {
+            const int     flat_bs   = 256;
+            const int64_t block_num = (ne_flat + flat_bs - 1) / flat_bs;
+            const ggml_cuda_kernel_launch_params launch_params =
+                ggml_cuda_kernel_launch_params((dim3) block_num, flat_bs, 0, stream);
+            ggml_cuda_kernel_launch(k_bin_bcast_flat<bin_op, src0_t, src1_t, dst_t, type_for_index<const src1_t *, I>...>,
+                launch_params, src0_dd, src1_dd, dst_dd, (uint32_t) ne_flat,
+                (const src1_t *) dst->src[I + 1]->data...);
+            return;
+        }
+    }
+
     const bin_bcast_config cfg = get_bin_bcast_config(src0, src1, dst, sizeof(src0_t), sizeof(src1_t), sizeof(dst_t));
 
     if (cfg.block_nums.z > 65535 || cfg.block_nums.y > 65535) {
