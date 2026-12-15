@@ -2189,7 +2189,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
-    mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    // p100-series: with a separate draft model (--model-draft) the target's own MTP layers are never used -- skip them (Qwen4
+    // UD-Q4_K_XL: blk.40 = ~0.6 GB of VRAM over the two cards); the draft model sets load_mtp itself (common_speculative_init_result)
+    mparams.load_mtp                    = params.load_mtp || (std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end()
+                                                              && !params.speculative.has_dft());
 
     return mparams;
 }
