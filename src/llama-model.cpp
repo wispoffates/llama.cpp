@@ -2271,7 +2271,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // Default 81920 rows in q4_0: ~112 MiB per GPU of 2 (OPTLOG 226). 0 turns it off.
     static const int64_t draft_vocab = [] { const char * e = getenv("LLAMA_MTP_DRAFT_VOCAB"); return e ? (int64_t) atoll(e) : (int64_t) 81920; }();
     if (draft_vocab > 0 && output && hparams.n_layer_nextn > 0 && output->buffer && output->ne[1] > draft_vocab &&
-            (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE)) {
+            (arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN4EXP)) {
         const int64_t nd = draft_vocab;
         const auto * w = ml.get_weight(ggml_get_name(output));
         if (w != nullptr) {
