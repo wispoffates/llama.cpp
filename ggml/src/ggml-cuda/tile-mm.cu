@@ -859,7 +859,7 @@ bool ggml_cuda_tile_mm_id_try(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), max_tiles); // filled by the helper, unused here
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1, ids_dst, tile_spec.get(), (int) n_experts, (int) n_tokens,
                                        (int) n_used, (int) nch, bn, si1, sis1, /*write_inverse =*/ false,
-                                       (float *) dst->data, (int) M, (int64_t) (dst->nb[1]/sizeof(float)), (int64_t) (dst->nb[2]/sizeof(float)), stream);
+                                       (float *) dst->data, (int) M, (int64_t) (dst->nb[1]/sizeof(float)), (int64_t) (dst->nb[2]/sizeof(float)), GGML_TYPE_F32, stream);
         tile_mm_id_tiles<<<1, 256, (n_experts + 1)*sizeof(int), stream>>>((const int32_t *) ids->data, si1, (int) n_tokens, (int) n_used,
                                        (int) n_experts, bn, bounds, tiles + 1, tiles);
         const dim3 pb(WARP_SIZE, 4), pg((nwin + 3)/4, (unsigned) total);

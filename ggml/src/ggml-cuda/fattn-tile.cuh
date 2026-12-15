@@ -867,7 +867,8 @@ static __device__ __forceinline__ void flash_attn_tile_iter(
     constexpr int stride_tile_V = std::is_same_v<T_vec_dot, half2> ? DV/2 : DV;
 #pragma unroll
     for (int k0 = 0; k0 < nbatch_fa; k0 += nbatch_V) {
-        if constexpr (bias_indexed) {
+        if constexpr (bias_indexed || !std::is_same_v<T_V, half2>) {
+            // indexed bias, or quantized V (upstream #31234): the generic loader (dequantizes while loading)
             flash_attn_load_tile<warp_size, nwarps, nbatch_V, DV, stride_tile_V, false, oob_check, false, bias_indexed, false, T_V, T_vec_dot>
                 (V_h2, KV_tmp, DV/2, stride_V2, k_VKQ_0 + k0, k_VKQ_sup - k0, rows);
         } else if constexpr (sparse) {
