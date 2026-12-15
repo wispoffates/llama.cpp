@@ -3420,6 +3420,13 @@ common_speculative_init_result::common_speculative_init_result(
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
         mparams.load_mtp = true;   // the draft model is its MTP layer (the target skips its own when a draft model is given)
+
+        // the MTP context only drafts a few rows a round (catch-ups are split into ubatches by llama_decode), but its
+        // compute buffer is reserved for n_ubatch x n_ctx: honour --spec-draft-n-ubatch to spare VRAM at long contexts
+        if (params.speculative.draft.n_ubatch > 0) {
+            cparams.n_ubatch = std::min<uint32_t>(cparams.n_ubatch, params.speculative.draft.n_ubatch);
+            LOG_INF("%s: MTP draft context n_ubatch = %u\n", __func__, cparams.n_ubatch);
+        }
     }
 
     // the draft context holds as many tokens per sequence as the target context
