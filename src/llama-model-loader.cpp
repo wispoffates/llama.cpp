@@ -689,6 +689,35 @@ llama_model_loader::llama_model_loader(
             }
 
             bool allow_override_tensor = false;
+            // p100-series LLAMA_SHARD_MTP_OVERRIDE=1: an extra shard holding one block (blk.<k>.*) plus, optionally, its own output /
+            // token_embd copies -- a standalone MTP head GGUF -- replaces that block of the model (e.g. Qwen4's 12-07 MTP weights over
+            // the old blk.40 of a 12-04 main GGUF) and its output / token_embd are skipped: the model keeps its own
+            std::string layer_override_prefix;
+            if (idx >= n_backbone) {
+                static const bool mtp_override = [] { const char * e = getenv("LLAMA_SHARD_MTP_OVERRIDE"); return e && atoi(e) != 0; }();
+                if (mtp_override) {
+                    std::string pfx;
+                    bool ok = true;
+                    for (int64_t i = 0; i < gguf_get_n_tensors(ctx_gguf.get()) && ok; ++i) {
+                        const std::string n = gguf_get_tensor_name(ctx_gguf.get(), i);
+                        if (n == "output.weight" || n == "token_embd.weight") {
+                            continue;
+                        }
+                        const size_t d1 = n.find('.'), d2 = d1 == std::string::npos ? d1 : n.find('.', d1 + 1);
+                        if (n.rfind("blk.", 0) != 0 || d2 == std::string::npos) {
+                            ok = false;
+                            break;
+                        }
+                        const std::string p0 = n.substr(0, d2 + 1);
+                        ok = pfx.empty() || pfx == p0;
+                        pfx = p0;
+                    }
+                    if (ok && !pfx.empty()) {
+                        layer_override_prefix = pfx;
+                        LLAMA_LOG_INFO("%s: LLAMA_SHARD_MTP_OVERRIDE: %s replaces the model's %s* tensors\n", __func__, fname_split, pfx.c_str());
+                    }
+                }
+            }
             if (idx < n_backbone) {
                 const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
                 if (kid < 0) {
@@ -727,10 +756,13 @@ llama_model_loader::llama_model_loader(
             const uint16_t file_idx = files.size() - 1;
             for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur; cur = ggml_get_next_tensor(ctx, cur)) {
                 const std::string tensor_name = cur->name;
+                if (!layer_override_prefix.empty() && tensor_name.rfind(layer_override_prefix, 0) != 0) {
+                    continue;   // the head's own output / token_embd: the model keeps its own
+                }
                 auto it = weights_map.find(tensor_name);
                 if (it != weights_map.end()) {
                     // only override tensors of the model, not of another extra shard
-                    if (!allow_override_tensor || it->second.idx >= n_backbone_files) {
+                    if (!(allow_override_tensor || !layer_override_prefix.empty()) || it->second.idx >= n_backbone_files) {
                         throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
                     }
                     LLAMA_LOG_INFO("%s: tensor '%s' overridden by %s\n", __func__, tensor_name.c_str(), fname_split);
