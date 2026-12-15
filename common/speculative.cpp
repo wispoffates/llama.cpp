@@ -3419,6 +3419,7 @@ common_speculative_init_result::common_speculative_init_result(
 
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        mparams.load_mtp = true;   // the draft model is its MTP layer (the target skips its own when a draft model is given)
     }
 
     // the draft context holds as many tokens per sequence as the target context
