@@ -361,6 +361,11 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
 
 // a BF16 rope written as F32 (flash attention reads Q as F32)
 static bool ggml_cuda_should_fuse_rope_cpy(const ggml_tensor * rope, const ggml_tensor * cpy) {
+    // p100-series: rope.cu keeps the v5.11 F32 kernels (+ #28175 guard, see norm.cu); the BF16 rope -> F32 cast output of
+    // upstream #33356 is not ported, so this fusion stays off (the fused rope entry points take only a SET_ROWS output)
+    if (true) {
+        return false;
+    }
     if (rope->op != GGML_OP_ROPE || cpy->op != GGML_OP_CPY || cpy->src[0] != rope) {
         return false;
     }
@@ -386,10 +391,10 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
-    // x is F32 or BF16, the norm weight is F32
+    // x is F32 (p100-series: our fused kernel in rope.cu is F32-only; upstream #33356 also takes BF16), the norm weight is F32
     const ggml_type     type    = rms_norm->src[0]->type;
     const ggml_tensor * mul_src = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
-    if ((type != GGML_TYPE_F32 && type != GGML_TYPE_BF16) || rms_norm->type != type ||
+    if (type != GGML_TYPE_F32 || rms_norm->type != type ||
         mul_src->type != GGML_TYPE_F32 || mul->type != type || rope->type != type) {
         return false;
     }
