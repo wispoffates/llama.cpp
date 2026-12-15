@@ -20,13 +20,14 @@ Commits written by the maintainer with AI help carry an `Assisted-by:` trailer.
 | [sacroferno/llama-cpp-nodp4a-opt](https://github.com/sacroferno/llama-cpp-nodp4a-opt) | the graph-allocator re-plan when a node's output flag changes after planning (patch 01, adapted) | MIT |
 | drrros, [ggml-org/llama.cpp#29963](https://github.com/ggml-org/llama.cpp/pull/29963) | pipeline parallelism with MoE experts in host memory | MIT |
 | wrj97, [ggml-org/llama.cpp#29509](https://github.com/ggml-org/llama.cpp/pull/29509) | draft KV kept out of context checkpoints | MIT |
+| shootingsyh, [ggml-org/llama.cpp#34770](https://github.com/ggml-org/llama.cpp/pull/34770) | the reserve-time KV pool estimate counting streams instead of sequences under a unified KV cache (since v5.57, cherry-picked with their authorship) | MIT |
 | 3219378872, [ggml-org/llama.cpp#33707](https://github.com/ggml-org/llama.cpp/pull/33707) | the SIGMOID -> SCALE -> DSV4_HC_POST fusion for Qwen4 files with merged `hc_*_down_inject` (ported in v5.51; merged upstream since v5.52's base, the series keeps its `GGML_CUDA_HC_FUSE` bit-1 switch) | MIT |
 | other open upstream PRs | carried until merged, each with its original author and PR number in the message | MIT |
 
 ## Ideas and measurements we learned from (no code copied)
 
 - [Niko1221/Strata](https://github.com/Niko1221/Strata) -- Flash-Next on consumer hardware: route-tail expert skip, QSA memory tricks (MIT)
-- [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) -- Flash-Next on 2x P100: lending expert-cache VRAM to big prompt chunks (`FNX_PF_LEND`), the idea behind v5.45's `LLAMA_MOE_LRU_LEND_MIB`; for v5.52 the hc read that applies the pending block output (our hc_post fold), one (row, block) dot per lane in hc_up, one 8-lane group per row for one-super-block MUL_MAT_ID and the next K chunk in flight during the dot (MIT)
+- [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) -- Flash-Next on 2x P100: lending expert-cache VRAM to big prompt chunks (`FNX_PF_LEND`), the idea behind v5.45's `LLAMA_MOE_LRU_LEND_MIB`; for v5.52 the hc read that applies the pending block output (our hc_post fold), one (row, block) dot per lane in hc_up, one 8-lane group per row for one-super-block MUL_MAT_ID and the next K chunk in flight during the dot; for v5.57 the MTP "fold" of their q4e engine (the catch-up rides on the next draft: one draft pass a round) and its reduced draft vocabulary (MIT)
 - [stew675/llama-cpp-rdna-boosts](https://github.com/stew675/llama-cpp-rdna-boosts) -- block 0010 (qwen4exp hyper-connections): folding the hc norm, its gamma and the mix tail into fewer launches, the idea behind v5.51's `GGML_CUDA_HC_FUSE` bits 2 and 4
 - [spiritbuun/buun-llama-cpp](https://github.com/spiritbuun/buun-llama-cpp) -- `7b7fa9163`: hc_up / hc_norm fusions over several tokens, the idea behind v5.52's 2..8-token hyper-connection kernels (`GGML_CUDA_HC_FUSE` bits 8 and 16)
 - [ikawrakow/ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) -- fused up/gate and P2P reduce ideas, register-resident row sums (#2721)
