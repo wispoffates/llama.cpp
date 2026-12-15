@@ -3883,9 +3883,11 @@ static int ggml_cuda_convert_chain_end(const ggml_cgraph * cgraph, int j) {
 }
 
 void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    // p100-series: off by default -- our norm kernels (norm.cu, v5.56) do not write the q8_1 rows of #34122, so the scratch would only
+    // cost VRAM (ggml_cuda_convert_lookup finds nothing and the matmul quantizes as before). GGML_CUDA_CONVERT_SCRATCH=1 reserves it.
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
-        return env == nullptr || atoi(env) != 0;
+        return env != nullptr && atoi(env) != 0;
     }();
 
     // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
