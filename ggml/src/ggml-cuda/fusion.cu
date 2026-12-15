@@ -6,6 +6,7 @@
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
+#include "hc-mix.cuh"
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
@@ -20,11 +21,22 @@
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
+#include "mmvq-gp100.cuh"
+// p100-series fusions
+#include "convert.cuh"
+#include "mmvq-f16.cuh"
+#include "mmvq-h1.cuh"
+#include "tile-mm.cuh"
+
+#include <atomic>
 
 #include <algorithm>
 #include <cstring>
 #include <initializer_list>
 #include <unordered_map>
+
+
+#include "fusion-hc-p100.cuh"
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
@@ -153,6 +165,13 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
+// p100-series: largest token count whose routed gate / up / GLU run in one GP100 MUL_MAT_ID launch (the multi-token kernels compute every
+// (token, slot) pair as the one-token launch does, so the fusion is bit-identical). GGML_CUDA_GLU_ID_MT=1 = one token only
+static int64_t ggml_cuda_gp100_glu_id_max_tok() {
+    static const int64_t n = [] { const char * e = getenv("GGML_CUDA_GLU_ID_MT"); const int v = e ? atoi(e) : 8; return (int64_t) (v < 1 ? 1 : v > 8 ? 8 : v); }();
+    return n;
+}
+
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
@@ -167,8 +186,18 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
                              (dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
 
-    // fusion is not universally faster on Pascal
-    if (cc < GGML_CUDA_CC_VOLTA) {
+    // fusion is not universally faster on Pascal, except through the hybrid sm_60 kernels (GGML_CUDA_HYBRID_GLU=0 turns that off)
+    // p100-series (opt-in GGML_CUDA_PASCAL_MOE_GLU): low-bit MoE experts (Flash-Next gate/up = IQ2_S / IQ2_XXS / IQ1_M) through the
+    // generic kernels' has_fusion variants -- the multi-token MoE kernel computes gate and up in one loop (two independent weight
+    // streams for a latency-bound kernel) and applies the GLU before the store: 1 launch instead of gate + up + GLU
+    const int moe_glu = cc == GGML_CUDA_CC_PASCAL && tensor->op == GGML_OP_MUL_MAT_ID ? ggml_cuda_pascal_moe_glu_mode() : 0;
+    const bool low_bit_moe = src0->type == GGML_TYPE_IQ2_S || src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS ||
+                             src0->type == GGML_TYPE_IQ1_M || src0->type == GGML_TYPE_IQ1_S;
+    const bool pascal_moe_glu = moe_glu > 0 && low_bit_moe && (dst->ne[2] > 1 || moe_glu >= 2);
+    if (cc < GGML_CUDA_CC_VOLTA && !pascal_moe_glu &&
+                                     !(cc == GGML_CUDA_CC_PASCAL && ggml_cuda_hybrid_glu_enabled() && ggml_cuda_hybrid_mmvq_enabled() &&
+                                       (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K) &&
+                                       (tensor->op == GGML_OP_MUL_MAT ? dst->ne[1] == 1 : dst->ne[2] <= ggml_cuda_gp100_glu_id_max_tok()))) {
         return false;
     }
     //we only support fusion for ncols_dst = 1
@@ -185,11 +214,24 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
         return false;
     }
 
+    if (pascal_moe_glu && use_mul_mat_vec_q) {
+        static bool logged = false;   // proof in the server log that the opt-in path fires (stderr: INFO is filtered there)
+        if (!logged) {
+            logged = true;
+            fprintf(stderr, "p100-series: Pascal MoE gate/up/GLU fusion active (mode %d, first: %s, %lld tokens)\n",
+                    moe_glu, ggml_type_name(src0->type), (long long) dst->ne[2]);
+        }
+    }
     return use_mul_mat_vec_q;
 }
 
 static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
     if (routed_idx + 2 >= graph->n_nodes || shared_idx + 2 >= graph->n_nodes || shared_idx < routed_idx + 3) {
+        return false;
+    }
+    // Pascal: the hybrid sm_60 matvec has no shared-expert slot, and its re-enabled gate/up fusion would otherwise let
+    // this match through (e.g. Ornith: routed and shared experts both Q5_K 2048x512). Routed and shared run separately.
+    if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_PASCAL) {
         return false;
     }
     const int nodes[] = { routed_idx, routed_idx + 1, routed_idx + 2, shared_idx, shared_idx + 1, shared_idx + 2 };
@@ -354,6 +396,11 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
 
 // a BF16 rope written as F32 (flash attention reads Q as F32)
 static bool ggml_cuda_should_fuse_rope_cpy(const ggml_tensor * rope, const ggml_tensor * cpy) {
+    // p100-series: rope.cu keeps the v5.11 F32 kernels (+ #28175 guard, see norm.cu); the BF16 rope -> F32 cast output of
+    // upstream #33356 is not ported, so this fusion stays off (the fused rope entry points take only a SET_ROWS output)
+    if (true) {
+        return false;
+    }
     if (rope->op != GGML_OP_ROPE || cpy->op != GGML_OP_CPY || cpy->src[0] != rope) {
         return false;
     }
@@ -379,10 +426,10 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
-    // x is F32 or BF16, the norm weight is F32
+    // x is F32 (p100-series: our fused kernel in rope.cu is F32-only; upstream #33356 also takes BF16), the norm weight is F32
     const ggml_type     type    = rms_norm->src[0]->type;
     const ggml_tensor * mul_src = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
-    if ((type != GGML_TYPE_F32 && type != GGML_TYPE_BF16) || rms_norm->type != type ||
+    if (type != GGML_TYPE_F32 || rms_norm->type != type ||
         mul_src->type != GGML_TYPE_F32 || mul->type != type || rope->type != type) {
         return false;
     }
@@ -416,9 +463,11 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
+    // the fused kernel handles the norm/neox rope modes, and MROPE / IMROPE (#32500 port; GGML_CUDA_NORM_ROPE_MROPE=0 turns those off)
     const int mode = ((const int32_t *) rope->op_params)[2];
-    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX &&
-        mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
+    static const bool fuse_mrope = [] { const char * e = getenv("GGML_CUDA_NORM_ROPE_MROPE"); return !(e && atoi(e) == 0); }();
+    const bool mrope_ok = fuse_mrope && (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE);
+    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX && !mrope_ok) {
         return false;
     }
 
@@ -427,6 +476,10 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         memcpy(sections, (const int32_t *) rope->op_params + 11, sizeof(int) * 4);
         const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
         if ((sections[0] <= 0 && sections[1] <= 0 && sections[2] <= 0) || sect_dims <= 0) {
+            return false;
+        }
+        // p100-series: the #28175 guard kernel (grid.y/z > 65535) has no MROPE path
+        if (rms_norm->src[0]->ne[2] > UINT16_MAX || rms_norm->src[0]->ne[3] > UINT16_MAX) {
             return false;
         }
     }
@@ -676,6 +729,52 @@ static bool ggml_cuda_topk_moe_group_fusion(const struct ggml_cgraph * cgraph, i
     args.n_group_used = n_group_used;
     return true;
 }
+
+// true if nodes[idx] is not a graph output and all its uses are by nodes[lo..hi]
+static bool ggml_cuda_uses_within(const ggml_cgraph * cgraph, int idx, int lo, int hi) {
+    const ggml_tensor * t = cgraph->nodes[idx];
+    if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return false;
+    }
+    int n = 0;
+    for (int j = lo; j <= hi; ++j) {
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            n += cgraph->nodes[j]->src[s] == t;
+        }
+    }
+    return n == ggml_node_get_use_count(cgraph, idx);
+}
+
+// indices of the next n nodes after node_idx that are not views/no-ops (within `window` positions)
+static int ggml_cuda_next_real_nodes(const ggml_cgraph * cgraph, int node_idx, int * idx, int n, int window = 32) {
+    int found = 0;
+    for (int j = node_idx + 1; j < cgraph->n_nodes && j <= node_idx + window && found < n; ++j) {
+        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            idx[found++] = j;
+        }
+    }
+    return found;
+}
+
+// rs_replay (#31669): build_rs wraps every gather in ~9 view / empty nodes (states reshape, zero-fill view + its empty fill, output
+// view, extra-state view + destination view + empty cpy, reshape_4d), so the state gather, the 3 pending gathers and the gdn span
+// ~40 graph positions; the matchers still check every real node they skip
+// (GGML_CUDA_GDN_WINDOW=<positions> overrides it, e.g. 32 = the generic window, for an A/B)
+static int ggml_cuda_gdn_window() {
+    static const int w = [] { const char * e = getenv("GGML_CUDA_GDN_WINDOW"); return e ? std::max(1, atoi(e)) : 128; }();
+    return w;
+}
+#define GGML_CUDA_GDN_WINDOW ggml_cuda_gdn_window()
+
+// a and b are the same tensor memory or do not overlap
+static bool ggml_cuda_same_or_disjoint(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    return a0 == b0 || a0 + ggml_nbytes(a) <= b0 || b0 + ggml_nbytes(b) <= a0;
+}
+
+#include "fusion-gdn-p100.cuh"
+
 
 static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, ggml_cuda_topk_moe_args & args) {
     args.sigmoid         = false;
@@ -931,6 +1030,41 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
     return is_ok;
 }
 
+// p100-series: the fused top-k MoE router rounds differently from the unfused softmax / argsort / get_rows / norm chain, and for
+// batches of more than TOPK_MOE_ROWS_PER_BLOCK rows the fusion was refused whenever its outputs overlapped a live input -- so which
+// path ran depended on where the allocator put the router logits. Flash-Next's output then changed with buffer placement (first
+// request after load != later ones; upstream #31243 moved the layout). Instead of falling back, stage the outputs in pool memory and
+// copy them into place after the kernel has read everything: always fused, placement-independent. GGML_CUDA_TOPK_MOE_STAGE=0 = old
+// fallback.
+static bool ggml_cuda_topk_moe_fused_or_staged(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int node_idx, int n_ops,
+                                               const int * out_nodes, const ggml_tensor * logits, ggml_tensor * weights, ggml_tensor * ids,
+                                               const ggml_tensor * clamp, const ggml_tensor * scale, const ggml_tensor * bias,
+                                               const ggml_cuda_topk_moe_args & args) {
+    // one block reads all logits before it writes, so logits may alias the out nodes (#34089 passes this as may_alias)
+    const ggml_tensor * logits_may_alias = ggml_nrows(cgraph->nodes[node_idx]) <= TOPK_MOE_ROWS_PER_BLOCK ? cgraph->nodes[node_idx]->src[0] : nullptr;
+    if (ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, n_ops, out_nodes, 2, logits_may_alias)) {
+        ggml_cuda_op_topk_moe(ctx, logits, weights, ids, clamp, scale, bias, args);
+        return true;
+    }
+    static const bool stage = [] { const char * e = getenv("GGML_CUDA_TOPK_MOE_STAGE"); return !e || atoi(e) != 0; }();
+    if (!stage) {
+        return false;
+    }
+    // ids is a view into the argsort-shaped buffer (row stride n_expert): copy its whole span, which the unfused argsort writes too
+    const size_t nb_w = ggml_nbytes(weights);
+    const size_t nb_i = ggml_nbytes(ids);
+    ggml_cuda_pool_alloc<char> w_tmp(ctx.pool(), nb_w);
+    ggml_cuda_pool_alloc<char> i_tmp(ctx.pool(), nb_i);
+    ggml_tensor w_staged = *weights;
+    ggml_tensor i_staged = *ids;
+    w_staged.data = w_tmp.ptr;
+    i_staged.data = i_tmp.ptr;
+    ggml_cuda_op_topk_moe(ctx, logits, &w_staged, &i_staged, clamp, scale, bias, args);
+    CUDA_CHECK(cudaMemcpyAsync(weights->data, w_tmp.ptr, nb_w, cudaMemcpyDeviceToDevice, ctx.stream()));
+    CUDA_CHECK(cudaMemcpyAsync(ids->data,     i_tmp.ptr, nb_i, cudaMemcpyDeviceToDevice, ctx.stream()));
+    return true;
+}
+
 // The long form spans 2*k + 1 nodes. ggml_can_fuse_subgraph() accepts at most
 // 31 nodes, so k <= 15; larger values use the per-operation path.
 static constexpr int MOE_WEIGHTED_REDUCTION_MAX_EXPERTS = 15;
@@ -1122,7 +1256,15 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
             const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(ffn_up, ffn_gate) && ggml_cuda_should_fuse_mul_mat_vec_q(ffn_up);
             int out_nodes[] = { node_idx + 2 };
-            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1, src1_quantized ? ffn_up->src[1] : nullptr);
+            // p100-series: with quantized dense weights the fused launch is MMVQ (integer path) or the Pascal h1 / hybrid kernels, which
+            // read a q8_1 / fp16 copy of the shared activation made by an earlier kernel, never src1 itself -> the GLU output may reuse
+            // src1's buffer (the allocator does exactly that once gate/up are its last readers). #34089's src1_quantized does not cover
+            // it: ggml_cuda_should_fuse_mul_mat_vec_q() refuses q4_0 / q8_0 on Pascal (h1 GLU path), so gemma4's dense GEGLU FFN was
+            // rejected again (Q53 census: mmvq_h1_q_glu gone, +34k mmvq_h1_q + 17k gelu launches)
+            const bool p100_dense_q = is_equal(mul_mat_glu_ops, ops) && ggml_is_quantized(ffn_up->src[0]->type) &&
+                                      ffn_up->src[1] == ffn_gate->src[1];
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1,
+                                                        src1_quantized || p100_dense_q ? ffn_up->src[1] : nullptr);
         }
     }
 
@@ -1225,6 +1367,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     }
 
     // scale_out*sigmoid(post) as the hc_post weights (qwen4exp hc_combine when inject was already scaled in hc_mix)
+    // (= upstream #33707, merged via #34062; p100-series ports it since v5.4x, off with GGML_CUDA_HC_FUSE bit 1 clear)
     std::initializer_list<enum ggml_op> hc_post_gate_ops_3 = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
     if (is_equal(hc_post_gate_ops_3, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
@@ -1278,7 +1421,8 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         // the mul operand is a norm weight, which model files store as F32;
         // the add operand is an F32 bias or a residual with the type of x
         const ggml_type type = rms_norm->type;
-        if ((type != GGML_TYPE_F32 && type != GGML_TYPE_BF16) || rms_norm->src[0]->type != type) {
+        // p100-series: our rms_norm kernels (norm.cu) are F32 only
+        if (type != GGML_TYPE_F32 || rms_norm->src[0]->type != type) {
             return false;
         }
 
@@ -2173,6 +2317,10 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
 }
 
 // try and fuse nodes and return the number of nodes to skip
+
+
+#include "fusion-shexp-p100.cuh"
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
@@ -2180,26 +2328,43 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 
-    if (node->op == GGML_OP_GET_ROWS) {
-        if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
-            return n;
+    if (ggml_cuda_info().devices[cuda_ctx->device].cc >= GGML_CUDA_CC_VOLTA) {
+        if (node->op == GGML_OP_GET_ROWS) {
+            if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
+                return n;
+            }
         }
-    }
 
-    if (node->op == GGML_OP_CONCAT || ggml_cuda_is_cast(node)) {
-        if (int n = ggml_cuda_try_fuse_ssm_conv_state(cuda_ctx, cgraph, i)) {
-            return n;
+        if (node->op == GGML_OP_CONCAT || ggml_cuda_is_cast(node)) {
+            if (int n = ggml_cuda_try_fuse_ssm_conv_state(cuda_ctx, cgraph, i)) {
+                return n;
+            }
         }
-    }
 
-    if (node->op == GGML_OP_RMS_NORM) {
-        if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
-            return n;
+        if (node->op == GGML_OP_RMS_NORM) {
+            if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
+                return n;
+            }
         }
     }
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
+
+    // p100-series: GLU read only by an h1s (fp16 short-K) MUL_MAT_ID: no launch, the matvec computes it
+    if (node->op == GGML_OP_GLU && ggml_cuda_mmvq_h1s_glu_defer(*cuda_ctx, cgraph, i)) {
+        return -1;
+    }
+
+    // p100-series: GEGLU feeding an integer-path MUL_MAT_ID also writes the matvec's q8_1 activation (one launch less)
+    if (node->op == GGML_OP_GLU && ggml_cuda_geglu_q8_1_try(*cuda_ctx, cgraph, i)) {
+        return -1;
+    }
+
+    // p100-series: flash attention feeding an h1 matvec: let the combine kernel write the h1 prep (FA itself runs normally)
+    if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+        ggml_cuda_mmvq_h1_fa_wants(*cuda_ctx, cgraph, i);
+    }
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
@@ -2225,11 +2390,67 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             const int output_idx = i + match.node_count - 1;
-            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
+            // p100-series: the fused kernel reads only experts, expert_scale and weights (the elided mul / views / adds may alias
+            // dst freely). dst must never overlap experts; for one token the kernel stages weights + expert_scale in shared memory
+            // before writing, so those may alias dst (their buffer is reused once the unfused graph's mul has read them)
+            auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+                const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;
+                return a0 < b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b) && b0 < a0 + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+            };
+            const ggml_tensor * dst = cgraph->nodes[output_idx];
+            const bool one_token = match.experts->ne[2] * match.experts->ne[3] == 1;
+            const bool mem_ok = !overlaps(dst, match.experts) &&
+                (one_token || (!overlaps(dst, match.weights) && (match.expert_scale == nullptr || !overlaps(dst, match.expert_scale))));
+            if (mem_ok) {
                 ggml_cuda_op_moe_weighted_reduction(
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
                 return match.node_count - 1;
             }
+            if (ggml_cuda_fuse_trace()) {
+                fprintf(stderr, "fuse-trace moe_wr refused: graph %d nodes, node %d, T %lld, dst overlaps experts %d weights %d scale %d\n",
+                        cgraph->n_nodes, i, (long long) (match.experts->ne[2] * match.experts->ne[3]), (int) overlaps(dst, match.experts),
+                        (int) overlaps(dst, match.weights), match.expert_scale ? (int) overlaps(dst, match.expert_scale) : -1);
+            }
+        }
+    }
+
+    // p100-series: shared-expert tail (qwen35moe / qwen4exp): SIGMOID(gate) -> MUL(shexp, broadcast) -> ADD(moe_out) -> ADD(residual)
+    // [-> RMS_NORM -> MUL(w), the next pre-norm] in one launch instead of 3 (+ the norm's), same roundings as unfused
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID) {
+        const int n_fused = ggml_cuda_shexp_gate_try(*cuda_ctx, cgraph, i);
+        if (n_fused > 0) {
+            return n_fused - 1;
+        }
+    }
+
+    // p100-series: GGML_CUDA_GDN_FUSE=0 turns the GDN decode-chain fusions off
+    static const bool gdn_fuse = [] { const char * e = getenv("GGML_CUDA_GDN_FUSE"); return !e || atoi(e) != 0; }();
+    static const int  gdn_mask = [] { const char * e = getenv("GGML_CUDA_GDN_FUSE_MASK"); return e ? atoi(e) : 31; }();
+
+    if (gdn_fuse && node->op == GGML_OP_RMS_NORM) {
+        int nodes_to_skip = (gdn_mask & 1) ? ggml_cuda_try_gdn_fusion(cuda_ctx, cgraph, i) : 0;
+        if (nodes_to_skip == 0 && (gdn_mask & 2)) {
+            nodes_to_skip = ggml_cuda_try_rms_norm_mul_gated_fusion(cuda_ctx, cgraph, i);
+        }
+        if (nodes_to_skip > 0) {
+            return nodes_to_skip;
+        }
+    } else if (gdn_fuse && node->op == GGML_OP_GET_ROWS) {
+        int nodes_to_skip = (gdn_mask & 4) ? ggml_cuda_try_ssm_conv_state_fusion(cuda_ctx, cgraph, i) : 0;
+        if (nodes_to_skip == 0 && (gdn_mask & 8)) {
+            nodes_to_skip = ggml_cuda_try_ssm_conv_replay_fusion(cuda_ctx, cgraph, i);
+        }
+        if (nodes_to_skip == 0 && (gdn_mask & 16)) {
+            nodes_to_skip = ggml_cuda_try_gdn_state_fusion(cuda_ctx, cgraph, i);
+        }
+        if (nodes_to_skip > 0) {
+            return nodes_to_skip;
+        }
+    } else if (gdn_fuse && node->op == GGML_OP_CONCAT && (gdn_mask & 4)) {
+        // #30139: the conv state is read from the cache, so the conv-state chain starts at its concat
+        const int nodes_to_skip = ggml_cuda_try_ssm_conv_state_fusion(cuda_ctx, cgraph, i);
+        if (nodes_to_skip > 0) {
+            return nodes_to_skip;
         }
     }
 
@@ -2277,9 +2498,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * denom   = nullptr;
             const ggml_tensor * scale   = nullptr;
 
-            // one block reads all logits before it writes, so logits may alias the out nodes
-            const ggml_tensor * logits_may_alias = ggml_nrows(node) <= TOPK_MOE_ROWS_PER_BLOCK ? logits : nullptr;
-
             if (!args.delayed_softmax) {
                 int out_nodes[2];  // nodes which can't be elided
 
@@ -2319,8 +2537,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
                 if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
                         ggml_cuda_should_use_topk_moe(node, logits, weights, ids) &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, logits_may_alias)) {
-                    ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
+                        ggml_cuda_topk_moe_fused_or_staged(*cuda_ctx, cgraph, i, ops.size(), out_nodes, logits, weights, ids, denom, scale, bias, args)) {
                     return ops.size() - 1;
                 }
             } else if (!args.norm && !args.prob_bias) {
@@ -2334,8 +2551,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 int out_nodes[2] = { i + 1, i + 5 };
                 if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
                         ggml_cuda_should_use_topk_moe(softmax, logits, weights, ids) &&
-                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, logits_may_alias)) {
-                    ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
+                        ggml_cuda_topk_moe_fused_or_staged(*cuda_ctx, cgraph, i, ops.size(), out_nodes, logits, weights, ids, denom, scale, bias, args)) {
                     return ops.size() - 1;
                 }
             }
@@ -2561,6 +2777,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
+            // Pascal, q4_0 / q8_0, one column: gate + up + GLU in one h1 launch (bit-identical to the three; mmvq-h1.cu)
+            if (ggml_cuda_mmvq_h1_glu_ok(up, gate, glu)) {
+                ggml_cuda_mmvq_h1_glu_try(*cuda_ctx, src0, src1, gate->src[0], ggml_get_glu_op(glu), glu);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
@@ -2594,6 +2818,36 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (fused_mul_mat_vec) {
         return fused_node_count - 1;
+    }
+
+    // p100-series: one token of MUL_MAT_ID with a per-expert weight scale (#28898: the scale is the matmul's src scale) followed by
+    // the weighted expert sum -> the scale goes into the sum kernel (expert_scale[ids[slot]], the same single multiply before the
+    // router weight as ggml_cuda_op_mul_mat_scale -> same bits): one launch less per MoE layer (gemma4 decode).
+    // GGML_CUDA_FUSE_MOE_SCALE=0 disables.
+    if (node->op == GGML_OP_MUL_MAT_ID && scaled_mm && ggml_cuda_info().devices[cuda_ctx->device].cc == GGML_CUDA_CC_PASCAL) {
+        static const bool wr_scale = [] { const char * s = getenv("GGML_CUDA_FUSE_MOE_SCALE"); return !s || atoi(s) != 0; }();
+        const ggml_tensor * scale = ggml_get_src_scale(node, 0);
+        const ggml_tensor * ids   = node->src[2];
+        ggml_cuda_moe_weighted_reduction_match wr;
+        if (wr_scale && node->ne[2] == 1 && node->ne[3] == 1 && i + 1 < cgraph->n_nodes &&
+                scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) && ggml_nelements(scale) == node->src[0]->ne[2] &&
+                node->type == GGML_TYPE_F32 && node->nb[0] == sizeof(float) && ids->type == GGML_TYPE_I32 &&
+                ids->ne[0] == node->ne[1] && ids->ne[1] == node->ne[2] &&
+                ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, wr) && wr.experts == node && wr.expert_scale == nullptr &&
+                ggml_node_get_use_count(cgraph, i) == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                (cgraph->nodes[i + 1]->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_is_contiguous(node)) {
+            const ggml_tensor * wdst = cgraph->nodes[i + wr.node_count];
+            auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+                const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;
+                return a0 < b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b) && b0 < a0 + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+            };
+            // dst must not overlap the experts (node); weights / scale / ids are staged in shared memory first (1 token)
+            if (!overlaps(wdst, node)) {
+                const bool folded = ggml_cuda_mul_mat_id(*cuda_ctx, node);
+                ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, node, folded ? nullptr : scale, wr.weights, wr.dst, folded ? nullptr : ids);
+                return wr.node_count;
+            }
+        }
     }
 
     if (scaled_mm) {
@@ -2671,6 +2925,75 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return fused_node_count - 1;
     }
 
+    // p100-series: residual ADD -> RMS_NORM -> MUL(w) (the next pre-norm) in one launch; with the h1 activation cache entry when an h1
+    // matvec reads the norm. The sum stays a graph output of its own (the next residual), so this is not a plain chain for
+    // ggml_can_fuse: the norm must have no other consumer, and an ADD right after the MUL is left to rms_norm_mul_add.
+    // GGML_CUDA_FUSE_ADD_NORM=0 disables.
+    if (node->op == GGML_OP_ADD && i + 2 < cgraph->n_nodes) {
+        static const bool add_norm_on = [] {
+            const char * s = getenv("GGML_CUDA_FUSE_ADD_NORM");
+            return s == nullptr || atoi(s) != 0;
+        }();
+        ggml_tensor * rms = cgraph->nodes[i + 1];
+        ggml_tensor * mul = cgraph->nodes[i + 2];
+        if (add_norm_on && rms->op == GGML_OP_RMS_NORM && rms->src[0] == node &&
+                mul->op == GGML_OP_MUL && (mul->src[0] == rms || mul->src[1] == rms) &&
+                (rms->flags & GGML_TENSOR_FLAG_COMPUTE) && (mul->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                !(rms->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, i + 1) == 1 &&
+                !(i + 3 < cgraph->n_nodes && cgraph->nodes[i + 3]->op == GGML_OP_ADD &&
+                  (cgraph->nodes[i + 3]->src[0] == mul || cgraph->nodes[i + 3]->src[1] == mul))) {
+            if (ggml_cuda_mmvq_h1_add_rms_norm_mul_try(*cuda_ctx, cgraph, i) || ggml_cuda_op_add_rms_norm_mul(*cuda_ctx, node, rms, mul)) {
+                return 2;
+            }
+        }
+    }
+
+    // p100-series (GGML_CUDA_HC_MIX): the whole hyper-connection mixer in two launches, before its partial fusions
+    if (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_UNARY || node->op == GGML_OP_SCALE) {
+        if (int n = ggml_cuda_try_fuse_hc_mix(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    // p100-series (GGML_CUDA_HC_FUSE bit 2): qwen4exp hc_post output -> RMS_NORM * gamma + the down matmul's GP100 activations;
+    // bit 16 adds 2..8 tokens (h1 multi-column activations, bit-identical; GGML_CUDA_HC_FUSE=15 = one token only)
+    if ((ggml_cuda_hc_fuse_mask() & 2) && node->op == GGML_OP_RMS_NORM) {
+        if (int n = ggml_cuda_try_fuse_hc_norm(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    // p100-series: gemma4 layer tail + next attn_norm in one launch
+    if (node->op == GGML_OP_RMS_NORM) {
+        const int n_tail = ggml_cuda_layer_tail_try(*cuda_ctx, cgraph, i);
+        if (n_tail > 0) {
+            return n_tail;
+        }
+    }
+
+    // p100-series: rms_norm -> mul -> rope whose SET_ROWS comes a few nodes later (gemma4 K: V's matvec and norm sit between)
+    if (cuda_ctx->n_fuse_skip < 8 && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE }, {}) &&
+            !ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+        int i_view = -1;
+        const int i_sr = ggml_cuda_find_set_rows_ahead(cgraph, i + 2, i + 3, &i_view);
+        if (i_sr > 0 && ggml_cuda_should_fuse_rope_set_rows(cgraph->nodes[i + 2], cgraph->nodes[i_view], cgraph->nodes[i_sr])) {
+            ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i_sr]);
+            cuda_ctx->fuse_skip[cuda_ctx->n_fuse_skip++] = cgraph->nodes[i_sr];
+            return 2;
+        }
+    }
+
+    // p100-series: plain rms_norm whose SET_ROWS comes a few nodes later (gemma4 V)
+    if (node->op == GGML_OP_RMS_NORM && cuda_ctx->n_fuse_skip < 8 && i + 1 < cgraph->n_nodes &&
+            !(cgraph->nodes[i + 1]->op == GGML_OP_MUL && (cgraph->nodes[i + 1]->src[0] == node || cgraph->nodes[i + 1]->src[1] == node))) {
+        int i_view = -1;
+        const int i_sr = ggml_cuda_find_set_rows_ahead(cgraph, i, i + 1, &i_view);
+        if (i_sr > 0 && ggml_cuda_rms_norm_set_rows_try(*cuda_ctx, node, cgraph->nodes[i_view], cgraph->nodes[i_sr])) {
+            cuda_ctx->fuse_skip[cuda_ctx->n_fuse_skip++] = cgraph->nodes[i_sr];
+            return -1;   // this node alone is done (its rows went to the cache, the view is a no-op)
+        }
+    }
+
     if (node->op == GGML_OP_MUL_MAT) {
         if (int n = ggml_cuda_try_fuse_mul_mat_vec_q_group(cuda_ctx, cgraph, i)) {
             return n;
@@ -2692,12 +3015,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
+    // p100-series: GGML_CUDA_NORM_MUL_FUSE=0 turns the #32454 LayerNorm fusion off (in-model A/B in one binary)
+    static const bool norm_mul_fuse = [] { const char * e = getenv("GGML_CUDA_NORM_MUL_FUSE"); return !(e && atoi(e) == 0); }();
+    if (norm_mul_fuse && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_norm(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
     }
 
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_NORM, GGML_OP_MUL }, {})) {
+    if (norm_mul_fuse && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_NORM, GGML_OP_MUL }, {})) {
         ggml_cuda_op_norm(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }
@@ -2708,8 +3033,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        if (!ggml_cuda_mmvq_h1_rms_norm_mul_try(*cuda_ctx, cgraph, i)) {
+            ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        }
         return 1;
+    }
+
+    // p100-series: rms_norm -> scale -> mul(w) in one launch (gemma4 MoE router input)
+    if (ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_MUL }) &&
+            ggml_cuda_rms_norm_scale_mul_try(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+        return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE }, {})) {
@@ -2739,6 +3072,22 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    // p100-series (GGML_CUDA_HC_FUSE bit 4): the hc_mix tail SCALE -> SILU -> up matmul -> hc_pre in one launch; bit 8 adds the
+    // 2..8-token form (one launch instead of five, bit-identical; GGML_CUDA_HC_FUSE=7 = one token only)
+    if ((ggml_cuda_hc_fuse_mask() & 4) && node->op == GGML_OP_SCALE) {
+        if (int n = ggml_cuda_try_fuse_hc_up(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
+    // p100-series (GGML_CUDA_HC_FUSE bit 32, with bits 1 and 2): the gated hc_post folded into the hc_norm launch that follows it
+    // (GGML_CUDA_HC_FUSE=31 = hc_post and the norm in two launches, as before)
+    if ((ggml_cuda_hc_fuse_mask() & 35) == 35 && (node->op == GGML_OP_SCALE || node->op == GGML_OP_UNARY)) {
+        if (int n = ggml_cuda_try_fuse_hc_post_norm(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
     if (node->op == GGML_OP_MUL) {
         if (int n = ggml_cuda_try_fuse_hc_weights(cuda_ctx, cgraph, i)) {
             return n;
@@ -2750,9 +3099,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 3;
     }
 
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+    // p100-series: GGML_CUDA_HC_FUSE (bit mask, default all) -- qwen4exp hyper-connection fusions, A/B in one binary:
+    //   1 = SIGMOID -> SCALE -> HC_POST (upstream #33707)
+    if ((ggml_cuda_hc_fuse_mask() & 1) &&
+        ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
+    }
+    if (node->op == GGML_OP_UNARY && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
+            cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_POST && ggml_cuda_fuse_trace()) {
+        const ggml_tensor * hp = cgraph->nodes[i + 2];
+        fprintf(stderr, "fuse-trace hc gate refused: graph %d nodes, node %d, T %lld, hp %p a %p res %p\n", cgraph->n_nodes, i,
+                (long long) hp->ne[2], hp->data, hp->src[0]->data, hp->src[1]->data);
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
@@ -2760,10 +3118,86 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    // p100-series (phase CVT): prompt-size MUL_MAT(gate) + MUL_MAT(up) -> SWIGLU that nothing above fused: if both GEMMs take the
+    // cuBLAS fp16 path, SWIGLU reads their fp16 results (no fp16 -> f32 conversion launches; exact, so bit-identical)
+    if (node->op == GGML_OP_MUL_MAT && ggml_cuda_cublas_glu_try(*cuda_ctx, cgraph, i)) {
+        return 2;
+    }
+
     return 0;
 }
 
+// p100-series (bit 32): keep the inputs of the hc_post fold (block output a, residual, raw scatter weights) allocated until the MUL
+// of the hc_norm that follows, so neither output (R', the MUL) can be placed on them: the slice blocks read whole input rows while
+// the others store. EVERY matching chain in EVERY graph, whatever its token count (phase HPL): ggml_gallocr reuses its plan
+// for any graph with the same node and leaf counts, so with the same topology all graphs -- prompt, decode, cropped -- run on
+// the one worst-case plan made at reserve. Dependencies only in <= 8-token graphs added 79 dependency nodes there (5426 ->
+// 5505 nodes for qwen4exp): every decode <-> prompt switch then re-planned (scheduler sync + host planning) and planned the
+// prompt graph from its own shape, a layout where moe_weighted_reduction and the hc_post gate fusion refuse (served triage
+// prompt +2.6 %). Also called through the meta backend (-sm tensor), which has no graph_optimize of its own
+// (ggml_backend_graph_alloc_deps).
+void ggml_cuda_hc_fold_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    // GGML_CUDA_HC_FOLD_DEPS (diagnostics): 0 = none (the fold then refuses wherever the allocator overlaps it), 1 = every chain
+    // (default), 2 = only hc_post of <= 8 tokens (9564b99d4c), 3 = only in graphs whose every hc_post has <= 8 tokens (30d85d0057)
+    static const int deps_mode = [] { const char * e = getenv("GGML_CUDA_HC_FOLD_DEPS"); return e ? atoi(e) : 1; }();
+    if ((ggml_cuda_hc_fuse_mask() & 35) != 35 || deps_mode == 0) {
+        return;
+    }
+    const int max_tok = (ggml_cuda_hc_fuse_mask() & 16) ? 8 : 1;
+    ggml_tensor ** nd = cgraph->nodes;
+    if (deps_mode == 3) {
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            if (nd[i]->op == GGML_OP_DSV4_HC_POST && nd[i]->ne[2] > max_tok) {
+                return;
+            }
+        }
+    }
+    int n_deps = 0;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        ggml_tensor * hp = nd[i];
+        if (hp->op != GGML_OP_DSV4_HC_POST || hp->src[3] != nullptr ||
+                (deps_mode != 1 && (hp->ne[2] < 1 || hp->ne[2] > max_tok))) {
+            continue;
+        }
+        int r = i + 1;
+        while (r < cgraph->n_nodes && ggml_cuda_hc_noop(nd[r])) {
+            r++;
+        }
+        if (r >= cgraph->n_nodes || nd[r]->op != GGML_OP_RMS_NORM || nd[r]->src[0] != hp) {
+            continue;
+        }
+        int j = r + 1;
+        while (j < cgraph->n_nodes && ggml_cuda_hc_noop(nd[j])) {
+            j++;
+        }
+        if (j >= cgraph->n_nodes || nd[j]->op != GGML_OP_MUL || (nd[j]->src[0] != nd[r] && nd[j]->src[1] != nd[r])) {
+            continue;
+        }
+        // raw post: hc_post <- SCALE(gate_out) <- SIGMOID <- [SCALE(gate_in) <-] raw
+        ggml_tensor * g = hp->src[2];
+        if (g == nullptr || g->op != GGML_OP_SCALE || g->src[0] == nullptr || g->src[0]->op != GGML_OP_UNARY) {
+            continue;
+        }
+        ggml_tensor * raw = g->src[0]->src[0];
+        if (raw != nullptr && raw->op == GGML_OP_SCALE && raw->src[0] != nullptr) {
+            raw = raw->src[0];
+        }
+        for (ggml_tensor * t : { hp->src[0], hp->src[1], raw }) {
+            if (t != nullptr) {
+                params->add_alloc_dep(params->user_data, t, nd[j]);
+            }
+        }
+        n_deps++;
+        i = j;
+    }
+    if (n_deps > 0 && (ggml_cuda_fuse_trace() || ggml_cuda_hc_debug_line())) {
+        fprintf(stderr, "hc-fuse fold deps: %d hc_post in a %d-node graph\n", n_deps, cgraph->n_nodes);
+    }
+}
+
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    ggml_cuda_hc_fold_alloc_deps(cgraph, params);
+
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
 
         for (size_t i = start; i < last_node; ++i) {
@@ -2778,9 +3212,11 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     };
 
     ggml_cuda_set_device(cuda_ctx->device);
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
-        ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+    if (ggml_cuda_info().devices[cuda_ctx->device].cc >= GGML_CUDA_CC_VOLTA) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
+            ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+        }
     }
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
@@ -2961,9 +3397,11 @@ static int ggml_cuda_convert_chain_end(const ggml_cgraph * cgraph, int j) {
 }
 
 void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    // p100-series: off by default -- our norm kernels (norm.cu, v5.56) do not write the q8_1 rows of #34122, so the scratch would only
+    // cost VRAM (ggml_cuda_convert_lookup finds nothing and the matmul quantizes as before). GGML_CUDA_CONVERT_SCRATCH=1 reserves it.
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
-        return env == nullptr || atoi(env) != 0;
+        return env != nullptr && atoi(env) != 0;
     }();
 
     // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
