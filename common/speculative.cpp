@@ -2043,6 +2043,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // p100-series LLAMA_MTP_FOLD=1 (exp/mtp-fold, after Scream-P100 q4e's "fold"): no catch-up decode after a verify batch; the
+    // next draft() decodes every pair the draft memory lacks -- (h of the row before, the token at the position) from the draft
+    // memory's end up to id_last -- in ONE batch with the output on the last row. The accepted tokens and the first draft come out of
+    // one draft-model pass a round instead of two (catch-up over the whole verify batch, rejected drafts included, then the draft
+    // row), and rejected drafts are never decoded. Without a fold the range is the single draft row, as before.
+    // fold_armed[s]: the last draft() of seq s folded, so its next small batch (a verify batch) skips the catch-up
+    bool fold_on = false;
+    std::vector<bool> fold_armed;
+    int64_t n_fold_calls = 0, n_fold_rows = 0, n_fold_skip = 0, n_fold_fallback = 0;
+    static constexpr llama_pos fold_max_rows = 64;
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2126,6 +2137,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
+        fold_armed.assign(n_seq, false);
+        {
+            const char * e = getenv("LLAMA_MTP_FOLD");
+            fold_on = e && atoi(e) != 0 && !is_mem_shared && !chain_heads;
+        }
+
         // shared memory and chained heads keep the host rows
         // p100-series: so does everything else for now -- the device-row path (#31927) skips the position pairing above
         // (pending_pos / verify_pos0 / h_at, checkpoint state), so h_at would hand the drafts zero rows. A port of the pairing
@@ -2138,11 +2155,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_embeddings_nextn_dev(ctx_tgt, false);
             }
         }
+        fold_on = fold_on && !dev_rows;
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+        if (fold_on) {
+            SPC_WRN("%s", "draft-mtp: LLAMA_MTP_FOLD=1, the catch-up rides on the next draft (one draft pass a round)\n");
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
         auto * ctx_dft = this->params.ctx_dft;
+        if (fold_on && n_fold_calls > 0) {
+            SPC_WRN("draft-mtp fold: %lld drafts, %.2f rows a draft, %lld verify catch-ups skipped, %lld fallbacks, %lld h misses\n",
+                    (long long) n_fold_calls, (double) n_fold_rows / n_fold_calls, (long long) n_fold_skip,
+                    (long long) n_fold_fallback, (long long) n_h_miss);
+        }
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
             llama_set_embeddings_nextn_dev(this->params.ctx_tgt, false);
@@ -2162,6 +2188,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        if (seq_id >= 0 && seq_id < (llama_seq_id) fold_armed.size()) {
+            fold_armed[seq_id] = false;
+        }
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2232,10 +2261,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
 
+            // fold: a small batch right after a folded draft (the verify batch) needs no catch-up -- the next draft() decodes the
+            // pairs it keeps; a seq whose batch does decode here (a prompt) is disarmed
+            std::vector<bool> fold_skip(n_seq, false);
+            if (fold_on) {
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (i_batch_beg[seq_id] < 0) {
+                        continue;
+                    }
+                    const int32_t n_rows_seq = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                    fold_skip[seq_id] = fold_armed[seq_id] && n_rows_seq <= this->params.n_max + 1;
+                    n_fold_skip += fold_skip[seq_id] ? 1 : 0;
+                    fold_armed[seq_id] = fold_armed[seq_id] && fold_skip[seq_id];
+                }
+            }
+
             for (int k = 0; k < n_tokens; ++k) {
                 const auto & t = batch_in.tokens[k];
 
                 const llama_seq_id seq_id = t.seq_id;
+
+                if (fold_skip[seq_id]) {
+                    continue;
+                }
 
                 // vision tokens carry an embedding instead of an id
                 const int32_t idx = t.id != LLAMA_TOKEN_NULL
@@ -2257,7 +2305,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             auto * mem_dft = llama_get_memory(ctx_dft);
 
             bool ok = true;
-            for (int head = 0; head < n_mtp_layers; ++head) {
+            for (int head = 0; head < n_mtp_layers && batch.size() > 0; ++head) {
                 if (chain_heads) {
                     // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
                     for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2369,10 +2417,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             const float * h_last = h_at(seq_id, dp.pos0 - 1);
 
-            const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-            batch.set_embd_state(idx, { h_last, 1, (size_t) n_embd });
+            if (fold_on) {
+                // every pair the draft memory lacks, up to id_last: positions q .. pos0, the tokens before pos0 from the prompt
+                // (positions = indices for a text-only prompt), each with the target h of the position before it
+                const llama_tokens & pr = *dp.prompt;
+                llama_pos q = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id) + 1;
+                if (q < 0 || q > dp.pos0 || dp.pos0 - q > fold_max_rows || (size_t) dp.pos0 != pr.size()) {
+                    n_fold_fallback++;
+                    q = dp.pos0;
+                }
+                for (llama_pos p = q; p <= dp.pos0; ++p) {
+                    const llama_token tok = p == dp.pos0 ? dp.id_last : pr[(size_t) p];
+                    const int32_t idx = batch.add(tok, p, seq_id, p == dp.pos0);
+                    batch.set_embd_state(idx, { p == dp.pos0 ? h_last : h_at(seq_id, p - 1), 1, (size_t) n_embd });
+                    if (p == dp.pos0) {
+                        i_last[seq_id] = idx;
+                    }
+                }
+                n_fold_calls++;
+                n_fold_rows += dp.pos0 - q + 1;
+                fold_armed[seq_id] = true;
+            } else {
+                const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
+                batch.set_embd_state(idx, { h_last, 1, (size_t) n_embd });
 
-            i_last[seq_id] = idx;
+                i_last[seq_id] = idx;
+            }
 
             if (chain_heads) {
                 chain_h[seq_id].assign(h_last, h_last + n_embd);
@@ -2542,6 +2612,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         // whatever else is stashed belongs to the state being replaced
+        fold_armed[seq_id]    = false;
         prev_pos[seq_id]      = -1;
         verify_pos0[seq_id]   = -1;
         verify_h_rows[seq_id] = 0;
