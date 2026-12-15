@@ -713,7 +713,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // LLAMA_MTP_DRAFT_VOCAB (default 81920): the draft scores only the first rows of output (its own copy, model.output_draft);
+    // llama_context gives the other tokens -inf. Verification still uses the full output.
+    cur = build_lora_mm(model.output_draft ? model.output_draft : model.output, cur);
 
     // a reduced-vocabulary head (d2t) outputs only its rows; llama_context scatters them to target ids while extracting logits
     // (a graph-side set_rows over the vocab-split logits trips the tensor-split meta backend: set_rows on SPLIT_AXIS_1)
