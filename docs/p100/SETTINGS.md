@@ -274,6 +274,33 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Declined, unchanged:** #33868, #34076, #34030, #30572 (reasons under v5.53).
   - **Speed (production flags):** served decode gemma4 -0.5..+0.2 % (6 runs per build, texts identical); llama-bench gemma4, nemotron and
     glimmer within +-0.4 %.
+- Since v5.57 (upstream `821bf42f9`, 79 commits past v5.56's base): faster Qwen4 hyper-connections and opt-in MTP drafting switches.
+  Gemma4, nemotron and glimmer are identical to v5.56: KL divergence on every set, served texts, and the kernel census apart from
+  upstream's template renames (gate G57 + G57B).
+  - **Qwen4 mixer v2 (`GGML_CUDA_HC_MIX`, default 5 = up to 5 tokens; 0 = v5.56's kernels, bit for bit):** the hyper-connection mixer
+    in two launches a layer with fp32 activations (v5.56 rounded them to 8 bits from 2 tokens on), bank-padded shared memory and 32
+    warps a block (`GGML_CUDA_HC_MIX_WPB` 8 / 16 / 32). Launches -9 %. KL divergence: decode within error, the short 2/4-token verify
+    set 0.0224 -> 0.0123, the 8K-position sets within error.
+  - **Routed expert gate/up/GLU merged at 2..8 tokens (`GGML_CUDA_GLU_ID_MT`, default 8; 1 = off):** bit-identical, ~0.25 ms a pass.
+  - **MTP drafting (all opt-in):** `LLAMA_MTP_FOLD=1` lets the catch-up of accepted tokens ride on the next draft (one draft pass a
+    round, idea from Megla123's q4e engine); the draft head scores the first `LLAMA_MTP_DRAFT_VOCAB` output rows (default 81920; 0 = the
+    full vocabulary); `LLAMA_SHARD_MTP_OVERRIDE=1` with `--shard <file>` replaces the model's own MTP block with the one in that file;
+    `--spec-draft-n-ubatch` now sizes the MTP draft context too (the 131K Qwen4 context fits with it); with `--model-draft` the target
+    skips its own MTP layers. Our Qwen4 entry adds `--spec-type draft-mtp --spec-draft-n-max 1 --spec-draft-p-min 0.0
+    --spec-draft-n-ubatch 128` with the fold and a Q5_K MTP head: served +26..38 % over no drafting; the target's logits are unchanged
+    (KL divergence bit-identical), texts can differ from plain decode by verify-batch rounding.
+  - **Carried upstream PR:** #34770, the reserve-time pool estimate under a unified KV cache: -210 MiB per GPU (Qwen4), -300 with MTP,
+    outputs identical.
+  - **Adapted:** #34725 / #34513 (CUDA header and template-instance splits); #33024 (BF16 destination types: the series' matvec, MoE
+    and cuBLAS paths take `type_dst`); #31234 (q4_0 / q8_0 K/V in the tile flash attention, merged with the series' tile kernel; the
+    sparse path stays F16); #34207 (hc_pre weights).
+  - **Not ported:** #34122's q8_1 rows written by RMS_NORM and #33356's BF16 rope input / CPY output: the series keeps v5.56's norm and
+    rope kernels and limits those fusion matchers to F32 / SET_ROWS; #34122's convert scratch is off by default
+    (`GGML_CUDA_CONVERT_SCRATCH=1` turns it on).
+  - **Declined, unchanged:** #33868, #34076, #34030, #30572 (reasons under v5.53).
+  - **Speed (production flags):** served Qwen4 with MTP: chat +3.4 %, PR triage +10.1 %, edit +5.2 %, vision flat, multi-turn decode
+    +11 %; gemma4 -0.3..+1.9 % (6 runs per build, texts identical); nemotron and glimmer within +-1.8 %; llama-bench gemma4, nemotron
+    and glimmer within +-0.6 % (Qwen4 llama-bench is page-cache bound, see its serving section).
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
