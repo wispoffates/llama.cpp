@@ -9,6 +9,10 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "mmvq-f16.cuh"
+#include "mmvq-h1.cuh"
+#include "mmvq-gp100.cuh"
+#include "tile-mm.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -97,19 +101,6 @@ static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, c
 // so the next matmuls reading the same activation (q / k / v, qkv / z, gate / up) skip their conversion. Entries are valid only for
 // the graph_epoch they were made in; keys are the view base at offset 0 (a reshape of the norm output finds it). Same conversion
 // kernel, so bit-identical. GGML_CUDA_CUBLAS_SRC1_CACHE=0 off.
-struct cublas_f16_entry {
-    const ggml_tensor * key  = nullptr;
-    const void *        data = nullptr;
-    int64_t             n    = 0;
-    uint64_t            epoch = 0;
-    void *              buf  = nullptr;
-    size_t              cap  = 0;
-};
-struct cublas_f16_cache {
-    cublas_f16_entry e[3];
-    int              next   = 0;
-    int              device = -1;
-};
 static const half * ggml_cuda_cublas_src1_f16(ggml_backend_cuda_context & ctx, const ggml_tensor * src1) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_CUBLAS_SRC1_CACHE"); return !e || atoi(e) != 0; }();
     if (!on || src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1)) {

@@ -1,6 +1,11 @@
 #pragma once
 
 #include "common.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-fastdiv.cuh"
+#include "common-math.cuh"
 
 // p100-series: one qwen4exp hyper-connection mixer in two launches on GP100 (GGML_CUDA_HC_MIX, see hc-mix.cu)
 //   [hc_post ->] RMS_NORM -> MUL(gamma) -> MUL_MAT(down_inject, Q8_0) -> SCALE -> SILU(lo) -> MUL_MAT(up, Q8_0) -> HC_PRE(gated)

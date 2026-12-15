@@ -1226,16 +1226,25 @@ static __global__ void mul_mat_vec_q(
 
     if constexpr (split_rows) {
         // Each warp owns its rows outright, so it reduces and writes them itself.
-        float * dst_warp = dst + sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + warp_row0;
+        // dst is of type type_dst (upstream #33024: F32 or BF16)
+        const auto write_warp = [&](auto * dst_warp) {
+            typedef std::remove_pointer_t<decltype(dst_warp)> dst_t;
 #pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
+            for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
-            for (int i = 0; i < rows_per_warp; ++i) {
-                const float sum = warp_reduce_sum<warp_size>(tmp[j][i]);
-                if (threadIdx.x == i && uint32_t(warp_row0 + i) < nrows_x) {
-                    dst_warp[j*stride_col_dst + i] = sum;
+                for (int i = 0; i < rows_per_warp; ++i) {
+                    const float sum = warp_reduce_sum<warp_size>(tmp[j][i]);
+                    if (threadIdx.x == i && uint32_t(warp_row0 + i) < nrows_x) {
+                        dst_warp[j*stride_col_dst + i] = ggml_cuda_cast<dst_t>(sum);
+                    }
                 }
             }
+        };
+        const int64_t offset_warp = sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + warp_row0;
+        if (type_dst == GGML_TYPE_BF16) {
+            write_warp((nv_bfloat16 *) dst + offset_warp);
+        } else {
+            write_warp((float *) dst + offset_warp);
         }
         GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu,
                          gate_bias, x_bias, x_scale, gate_scale, tmp_gate, x_scales, gate_scales);
@@ -1869,8 +1878,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     // p100-series: short-K MoE variant for plain (unfused) expert banks -- Flash-Next's Q2_0 down at K = 320 per GPU
     if (has_ids && (ncols_dst > 1 || ggml_cuda_moe_sk_cfg().one) && !fusion.gate && !fusion.x_bias && !fusion.gate_bias &&
-            !fusion.x_scale && !fusion.gate_scale && !fusion.shared_up && fusion.ovl_mode == 0 &&
-            mul_mat_vec_q_moe_sk_launch<type>(vx, vy, ids, dst, ncols_x, nchannels_y_fd, nrows_x,
+            !fusion.x_scale && !fusion.gate_scale && !fusion.shared_up && fusion.ovl_mode == 0 && type_dst == GGML_TYPE_F32 &&
+            mul_mat_vec_q_moe_sk_launch<type>(vx, vy, ids, (float *) dst, ncols_x, nchannels_y_fd, nrows_x,
                 stride_row_x, stride_col_y, stride_col_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                 ncols_dst, ids_stride, warp_size, nchannels_dst, stream)) {
         return;

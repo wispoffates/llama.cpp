@@ -8,7 +8,6 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
-
 #include "mmvq-h1.cuh"
 
 #include <cstdint>
@@ -435,7 +434,7 @@ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_che
 struct flash_attn_load_tile_dequant {
     static __device__ __forceinline__ void load(
             const T_src * const __restrict__ KV, T_dst * const __restrict__ tile_KV, const int D2, const int stride_KV,
-            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices, const int j_0 = 0, const int n_mask_rows) {
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices, const int j_0 = 0) {
         constexpr int cpy_nb = 16;
         constexpr int cpy_ne = cpy_nb / 4;
         constexpr int cpy_nv = std::is_same_v<T_dst, half2> ? 2*cpy_ne : cpy_ne; // values per copy
@@ -465,9 +464,6 @@ struct flash_attn_load_tile_dequant {
         // masked, so the scan stays on for every prompt length (#33063 switched it off for partial last tiles instead)
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
-            if (jt*ncols1 + j >= n_mask_rows) {
-                break;
-            }
                 const int i = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
 
                 if (i0 + nwarps*stride_i > I && i >= I) {
@@ -744,7 +740,7 @@ static __global__ void flash_attn_stream_k_fixup_general(
 }
 
 template <int ncols1>
-void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33);
+void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33, int n_mask_rows);
 
 template <int DV>
 void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks);

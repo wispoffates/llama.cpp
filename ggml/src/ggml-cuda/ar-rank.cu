@@ -1,4 +1,5 @@
 #include "ar-rank.cuh"
+#include "common-reduce.cuh"
 
 #include <algorithm>
 #include <cstdio>

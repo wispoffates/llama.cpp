@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "unary.cuh"
+#include "common-fastdiv.cuh"
 #include <limits>
 #include "convert.cuh"
 
