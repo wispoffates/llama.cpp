@@ -1,5 +1,6 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-fastdiv.cuh"
 #include "cpy.cuh"
 #include <limits>
 #include "dequantize.cuh"
