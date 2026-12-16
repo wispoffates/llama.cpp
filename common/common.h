@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <cstdlib>
 #include <new>
 
 #if defined(__APPLE__)
@@ -430,7 +431,27 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        if (!needs_rs_seq) {
+            return 0u;
+        }
+        // n-gram drafters run before the draft model in the same sequence: their drafts are verified against the same recurrent
+        // snapshots, so size the rollback for the longest draft any enabled type can produce. Otherwise every n-gram draft longer
+        // than draft.n_max falls back to a full host checkpoint of the target state per round (~8 ms on Qwen4 / 2x P100).
+        // LLAMA_RS_SEQ_NGRAM=0 restores the draft-model-only size.
+        int32_t n = draft.n_max;
+        static const bool with_ngram = [] { const char * e = getenv("LLAMA_RS_SEQ_NGRAM"); return !e || atoi(e) != 0; }();
+        if (with_ngram) {
+            for (auto t : types) {
+                switch (t) {
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:     n = std::max(n, ngram_mod.n_max);              break;
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  n = std::max(n, (int32_t) ngram_simple.size_m); break;
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   n = std::max(n, (int32_t) ngram_map_k.size_m);  break;
+                    case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: n = std::max(n, (int32_t) ngram_map_k4v.size_m); break;
+                    default: break;
+                }
+            }
+        }
+        return (uint32_t) std::max(n, 0);
     }
 };
 
