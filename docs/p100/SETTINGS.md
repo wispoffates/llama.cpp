@@ -301,6 +301,16 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Speed (production flags):** served Qwen4 with MTP: chat +3.4 %, PR triage +10.1 %, edit +5.2 %, vision flat, multi-turn decode
     +11 %; gemma4 -0.3..+1.9 % (6 runs per build, texts identical); nemotron and glimmer within +-1.8 %; llama-bench gemma4, nemotron
     and glimmer within +-0.6 % (Qwen4 llama-bench is page-cache bound, see its serving section).
+- Since v5.58 (upstream `821bf42f9`, as v5.57): one change, in `common/common.h`. With a draft model (MTP) and n-gram drafters
+  (`--spec-type ngram-mod` etc.) together, the recurrent rollback was sized for the draft model's width only (`--spec-draft-n-max`, 1 for
+  our Qwen4 entry), so every round that used a longer n-gram draft saved a full host checkpoint of the sequence state (8.5 ms a round on
+  Qwen4). `need_n_rs_seq()` now takes the longest draft any configured drafter can make; `LLAMA_RS_SEQ_NGRAM=0` restores the old size.
+  - **Outputs:** without n-gram drafters nothing changes (KL divergence on every set, kernel census, served texts and multi-turn
+    identical to v5.57, gate G58). With them, rolled-back tokens are replayed instead of restored, so a reply can differ from v5.57 by
+    rounding; with `LLAMA_RS_SEQ_NGRAM=0` it is v5.57 exactly. PR-triage accuracy unchanged (631 PRs, 0.808 both). +10 MiB per GPU.
+  - **Our Qwen4 entry** adds `--spec-type ngram-mod --spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 2 --spec-ngram-mod-n-max 7`
+    beside MTP n1. Served vs v5.57 with the same flags: edit +20 %, alerts +13.5 %, PR triage +4 %, chat +2.5 %; edit +54 % over MTP
+    alone. 100K-token prompts and two concurrent 30K prompts unchanged.
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
