@@ -141,6 +141,14 @@ struct ggml_cuda_ar_rank_ctx {
     unsigned long long * prof[2] = {nullptr, nullptr};  // GGML_CUDA_AR_PROF: device ring per rank
     uint2 * ll[2] = {nullptr, nullptr};                 // device i: AR_RANK_SLOTS * AR_LL_MAX_ELEMS LL words, written by the peer
     std::vector<ar_prof_meta> prof_meta[2];
+    // copy-engine exchange: own buffers and events, independent of the handshake slots above
+    cudaStream_t ce_stream[2] = {nullptr, nullptr};
+    char *       ce_in[2]     = {nullptr, nullptr};   // device i: written by the peer's copy engine
+    char *       ce_out[2]    = {nullptr, nullptr};   // device i: encoded rows waiting for the copy
+    size_t       ce_slot      = 0;                    // bytes per kind
+    cudaEvent_t  ce_enc[2][2] = {};  // [rank][kind]: encoded into ce_out
+    cudaEvent_t  ce_cp [2][2] = {};  // copied into the peer's ce_in
+    cudaEvent_t  ce_dec[2][2] = {};  // decoded out of ce_in[rank]
 };
 
 static __global__ void ggml_cuda_ar_rank_kernel(float * data, const int n, float * __restrict__ wire_out, const float * __restrict__ wire_in,
@@ -621,6 +629,16 @@ void ggml_cuda_ar_rank_free(ggml_cuda_ar_rank_ctx * c) {
         if (c->ll[i])      { CUDA_CHECK(cudaFree(c->ll[i])); }
         if (c->inbox[i])   { CUDA_CHECK(cudaFree(c->inbox[i])); }
         if (c->arrival[i]) { CUDA_CHECK(cudaFree(c->arrival[i])); }
+        if (c->ce_in[i])   { CUDA_CHECK(cudaFree(c->ce_in[i])); }
+        if (c->ce_out[i])  { CUDA_CHECK(cudaFree(c->ce_out[i])); }
+        if (c->ce_stream[i]) {
+            CUDA_CHECK(cudaStreamDestroy(c->ce_stream[i]));
+            for (int k = 0; k < 2; ++k) {
+                CUDA_CHECK(cudaEventDestroy(c->ce_enc[i][k]));
+                CUDA_CHECK(cudaEventDestroy(c->ce_cp[i][k]));
+                CUDA_CHECK(cudaEventDestroy(c->ce_dec[i][k]));
+            }
+        }
     }
     delete c;
 }
@@ -741,4 +759,391 @@ void ggml_cuda_ar_rank_reduce_norm(ggml_cuda_ar_rank_ctx * c, int rank, cudaStre
 #undef AR_NORM_LAUNCHW
 #undef AR_NORM_LAUNCH1
     CUDA_CHECK(cudaGetLastError());
+}
+
+// p100-series token split: in-place AllGather of a row-split f32 tensor. Each rank owns a contiguous byte range of the
+// tensor (its token rows, natural offsets) and needs the peer's range. Phase 1 pushes MY rows into the peer's inbox, phase 2 is the same
+// per-block token handshake as the AllReduce, phase 3 copies the peer's rows from MY inbox into my tensor (no add). Going through the
+// private inbox (not direct stores into the peer's tensor) avoids racing the peer's stream, which may still be using that memory for an
+// earlier tensor. Both ranks launch the same grid over max(n_own, n_peer) so block b reads exactly the stripe the peer's block b wrote.
+static __global__ void ggml_cuda_ar_rank_ag_kernel(const float * __restrict__ own, const int n_own, float * __restrict__ dst, const int n_peer,
+                                                   const int n_grid, float * __restrict__ wire_out, const float * __restrict__ wire_in,
+                                                   int * signal_out, const int * signal_in, const int token) {
+    const int tid  = threadIdx.x;
+    const int bid  = blockIdx.x;
+    const int gtid = bid * blockDim.x + tid;
+    const int gnt  = gridDim.x * blockDim.x;
+    (void) n_grid;
+
+    // phase 1: my rows -> peer inbox (groups of 4 striped over the grid, tail by block 0)
+    const int o4 = n_own / 4;
+    const bool vo = ((uintptr_t) own & 15) == 0;
+    for (int i = gtid; i < o4; i += gnt) {
+        float4 v;
+        if (vo) {
+            v = ((const float4 *) own)[i];
+        } else {
+            v = make_float4(own[4*i + 0], own[4*i + 1], own[4*i + 2], own[4*i + 3]);
+        }
+        ((float4 *) wire_out)[i] = v;
+    }
+    if (bid == 0 && tid < n_own - 4*o4) {
+        wire_out[4*o4 + tid] = own[4*o4 + tid];
+    }
+    __threadfence_system();
+    __syncthreads();
+
+    // phase 2: per-block handshake
+    if (tid == 0) {
+        *(volatile int *) (signal_out + bid * (AR_RANK_STRIDE / sizeof(int))) = token;
+        __threadfence_system();
+        const volatile int * in = (const volatile int *) (signal_in + bid * (AR_RANK_STRIDE / sizeof(int)));
+        while (*in != token) {
+        }
+    }
+    __syncthreads();
+    __threadfence();
+
+    // phase 3: the peer's rows -> my tensor
+    const int p4 = n_peer / 4;
+    const bool vd = ((uintptr_t) dst & 15) == 0;
+    for (int i = gtid; i < p4; i += gnt) {
+        const float4 o = __ldcg((const float4 *) wire_in + i);
+        if (vd) {
+            ((float4 *) dst)[i] = o;
+        } else {
+            dst[4*i + 0] = o.x; dst[4*i + 1] = o.y; dst[4*i + 2] = o.z; dst[4*i + 3] = o.w;
+        }
+    }
+    if (bid == 0 && tid < n_peer - 4*p4) {
+        dst[4*p4 + tid] = __ldcg(wire_in + 4*p4 + tid);
+    }
+}
+
+bool ggml_cuda_ar_rank_gather_eligible(const ggml_cuda_ar_rank_ctx * c, const ggml_tensor * t) {
+    return c != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t);
+}
+
+void ggml_cuda_ar_rank_gather(ggml_cuda_ar_rank_ctx * c, int rank, cudaStream_t stream, char * base,
+                              size_t own_off, size_t own_bytes, size_t peer_off, size_t peer_bytes) {
+    GGML_ASSERT(own_bytes % sizeof(float) == 0 && peer_bytes % sizeof(float) == 0);
+    const int    peer  = rank ^ 1;
+    // chunks of at most one slot (f32 on the wire); both ranks see the same (own, peer) pair mirrored -> the same chunk count
+    const size_t cb    = c->slot_bytes & ~(size_t) 15;
+    const size_t mx    = std::max(own_bytes, peer_bytes);
+    const size_t n_chk = std::max<size_t>(1, (mx + cb - 1) / cb);
+    for (size_t k = 0; k < n_chk; k++) {
+        const size_t o0 = std::min(own_bytes,  k * cb), o1 = std::min(own_bytes,  (k + 1) * cb);
+        const size_t p0 = std::min(peer_bytes, k * cb), p1 = std::min(peer_bytes, (k + 1) * cb);
+        const uint32_t token = ++c->calls[rank];
+        const int      slot  = token % AR_RANK_SLOTS;
+        const int      n_own = (int) ((o1 - o0) / sizeof(float));
+        const int      n_pr  = (int) ((p1 - p0) / sizeof(float));
+        const int      n4    = (std::max(n_own, n_pr) + 3) / 4;
+        const int      nb    = std::max(1, std::min(ar_blocks_large(), (n4 + AR_RANK_THREADS - 1) / AR_RANK_THREADS));
+        float * wire_out   = (float *) (c->inbox[peer] + (size_t) slot * c->slot_bytes);
+        float * wire_in    = (float *) (c->inbox[rank] + (size_t) slot * c->slot_bytes);
+        int   * signal_out = (int *) (c->arrival[peer] + (size_t) slot * AR_RANK_ALLOC_BLOCKS * AR_RANK_STRIDE);
+        int   * signal_in  = (int *) (c->arrival[rank] + (size_t) slot * AR_RANK_ALLOC_BLOCKS * AR_RANK_STRIDE);
+        if (c->prof[rank] != nullptr) {
+            c->prof_meta[rank].push_back({token, (uint8_t) 16, n_own, n_pr});
+        }
+        ggml_cuda_ar_rank_ag_kernel<<<nb, AR_RANK_THREADS, 0, stream>>>((const float *) (base + own_off + o0), n_own,
+                (float *) (base + peer_off + p0), n_pr, nb, wire_out, wire_in, signal_out, signal_in, (int) token);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+// p100-series token split stage 2: ReduceScatter of a row-split partial sum, bit-identical to the AllReduce on the rows a rank keeps.
+// A rank sends the PEER's rows of its partial (WIRE 0: f32; 1: bf16; 2: fp16 + one power-of-two scale per 1024-element chunk, the same
+// chunks and scales as ggml_cuda_ar_rank_wire_kernel because every row range starts on a chunk boundary -- rows are multiples of 1024
+// elements, checked by the host), rounds its own rows in place exactly as the AllReduce does, and adds the decoded peer contribution
+// into its own rows. Elements are counted from the range starts; both ranks launch the same grid over max(n_own, n_send).
+template <int WIRE>
+static __global__ void __launch_bounds__(256) ggml_cuda_ar_rank_rs_kernel(float * __restrict__ own, const int n_own,
+        const float * __restrict__ send, const int n_send, char * __restrict__ wire_out, const char * __restrict__ wire_in,
+        int * signal_out, const int * signal_in, const int token) {
+    __shared__ float s_red[32];
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int gnt = gridDim.x * blockDim.x;
+    const int o4  = n_own / 4;
+    const int s4  = n_send / 4;
+    float4       * d4 = (float4 *) own;
+    const float4 * x4 = (const float4 *) send;
+    uint2 * w_out = (uint2 *) wire_out;
+    const uint2 * w_in = (const uint2 *) wire_in;
+    float * s_out = (float *) (wire_out + ar_wire_scales_off(n_send));
+    const float * s_in = (const float *) (wire_in + ar_wire_scales_off(n_own));
+
+    // phase 1a: the peer's rows of my partial -> the peer's inbox
+    for (int base = bid*blockDim.x; base < s4; base += gnt) {
+        const int i = base + tid;
+        const float4 v = i < s4 ? x4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if constexpr (WIRE == 0) {
+            if (i < s4) {
+                ((float4 *) wire_out)[i] = v;
+            }
+        } else {
+            uint2 w;
+            if constexpr (WIRE == 1) {
+                w.x = ar_bf16_enc(v.x) | (ar_bf16_enc(v.y) << 16);
+                w.y = ar_bf16_enc(v.z) | (ar_bf16_enc(v.w) << 16);
+            } else {
+                float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+                m = block_reduce<block_reduce_method::MAX, 256>(m, s_red);
+                float inv, scale;
+                ar_f16_scale(m, inv, scale);
+                const half2 h0 = __floats2half2_rn(v.x*inv, v.y*inv), h1 = __floats2half2_rn(v.z*inv, v.w*inv);
+                w.x = *(const uint32_t *) &h0;
+                w.y = *(const uint32_t *) &h1;
+                if (tid == 0) {
+                    s_out[base / blockDim.x] = scale;
+                }
+                __syncthreads();
+            }
+            if (i < s4) {
+                w_out[i] = w;
+            }
+        }
+    }
+    // phase 1b: my own rows rounded in place, exactly as the AllReduce keeps them
+    if constexpr (WIRE != 0) {
+        for (int base = bid*blockDim.x; base < o4; base += gnt) {
+            const int i = base + tid;
+            float4 v = i < o4 ? d4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if constexpr (WIRE == 1) {
+                v = make_float4(ar_bf16_dec(ar_bf16_enc(v.x)), ar_bf16_dec(ar_bf16_enc(v.y)), ar_bf16_dec(ar_bf16_enc(v.z)), ar_bf16_dec(ar_bf16_enc(v.w)));
+            } else {
+                float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+                m = block_reduce<block_reduce_method::MAX, 256>(m, s_red);
+                float inv, scale;
+                ar_f16_scale(m, inv, scale);
+                const float2 f0 = __half22float2(__floats2half2_rn(v.x*inv, v.y*inv)), f1 = __half22float2(__floats2half2_rn(v.z*inv, v.w*inv));
+                v = make_float4(f0.x*scale, f0.y*scale, f1.x*scale, f1.y*scale);
+                __syncthreads();
+            }
+            if (i < o4) {
+                d4[i] = v;
+            }
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    // phase 2: per-block handshake
+    if (tid == 0) {
+        *(volatile int *) (signal_out + bid * (AR_RANK_STRIDE / sizeof(int))) = token;
+        __threadfence_system();
+        const volatile int * in = (const volatile int *) (signal_in + bid * (AR_RANK_STRIDE / sizeof(int)));
+        while (*in != token) {
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    // phase 3: my rows (rounded mine) + decoded peer
+    for (int base = bid*blockDim.x; base < o4; base += gnt) {
+        const int i = base + tid;
+        if (i >= o4) {
+            continue;
+        }
+        float4 o;
+        if constexpr (WIRE == 0) {
+            o = __ldcg((const float4 *) wire_in + i);
+        } else {
+            const uint2 w = __ldcg(w_in + i);
+            if constexpr (WIRE == 1) {
+                o = make_float4(ar_bf16_dec(w.x & 0xFFFFu), ar_bf16_dec(w.x >> 16), ar_bf16_dec(w.y & 0xFFFFu), ar_bf16_dec(w.y >> 16));
+            } else {
+                const float scale = __ldcg(s_in + base / blockDim.x);
+                const float2 f0 = __half22float2(*(const half2 *) &w.x), f1 = __half22float2(*(const half2 *) &w.y);
+                o = make_float4(f0.x*scale, f0.y*scale, f1.x*scale, f1.y*scale);
+            }
+        }
+        float4 v = d4[i];
+        v.x += o.x; v.y += o.y; v.z += o.z; v.w += o.w;
+        d4[i] = v;
+    }
+}
+
+// the AllReduce would take the full tensor t through ggml_cuda_ar_rank_reduce: same eligibility, same wire decision (on the FULL size);
+// row ranges must be multiples of 1024 elements (wire chunks) and the LL path (decode sizes) never applies
+bool ggml_cuda_ar_rank_rs_eligible(const ggml_cuda_ar_rank_ctx * c, const ggml_tensor * t) {
+    if (!ggml_cuda_ar_rank_eligible(c, t)) {
+        return false;
+    }
+    const int64_t n = ggml_nelements(t);
+    return !(ar_ll_enabled() && n <= ar_ll_max()) && t->ne[0] % 1024 == 0;
+}
+
+void ggml_cuda_ar_rank_reduce_scatter(ggml_cuda_ar_rank_ctx * c, int rank, cudaStream_t stream, ggml_tensor * t,
+                                      int64_t own_off, int64_t own_n, int64_t peer_off, int64_t peer_n) {
+    GGML_ASSERT(own_off % 1024 == 0 && peer_off % 1024 == 0 && own_n % 4 == 0 && peer_n % 4 == 0);
+    const int      peer  = rank ^ 1;
+    const uint32_t token = ++c->calls[rank];
+    const int      slot  = token % AR_RANK_SLOTS;
+    const int      n     = (int) ggml_nelements(t);
+    const int      n4    = (int) (std::max(own_n, peer_n) / 4);
+    const int      maxb  = (size_t) n * sizeof(float) > ((size_t) 1 << 20) ? ar_blocks_large() : AR_RANK_MAX_BLOCKS;
+    const int      nb    = std::max(1, std::min(maxb, (n4 + AR_RANK_THREADS - 1) / AR_RANK_THREADS));
+    char * wire_out   = c->inbox[peer] + (size_t) slot * c->slot_bytes;
+    char * wire_in    = c->inbox[rank] + (size_t) slot * c->slot_bytes;
+    int  * signal_out = (int *) (c->arrival[peer] + (size_t) slot * AR_RANK_ALLOC_BLOCKS * AR_RANK_STRIDE);
+    int  * signal_in  = (int *) (c->arrival[rank] + (size_t) slot * AR_RANK_ALLOC_BLOCKS * AR_RANK_STRIDE);
+    float * data = (float *) t->data;
+    // the AllReduce's wire decision for the full tensor
+    const int wire = ar_wire() != 0 && (size_t) n * sizeof(float) > ar_wire_min() && n % 4 == 0 && ((uintptr_t) t->data & 15) == 0 &&
+                     ar_wire_scales_off(n) + (size_t) ((n / 4 + AR_RANK_THREADS - 1) / AR_RANK_THREADS) * sizeof(float) <= c->slot_bytes ? ar_wire() : 0;
+    if (c->prof[rank] != nullptr) {
+        c->prof_meta[rank].push_back({token, (uint8_t) 32, (int) own_n, (int) peer_n});
+    }
+#define AR_RS_LAUNCH(W) ggml_cuda_ar_rank_rs_kernel<W><<<nb, AR_RANK_THREADS, 0, stream>>>(data + own_off, (int) own_n, data + peer_off, (int) peer_n, \
+        wire_out, wire_in, signal_out, signal_in, (int) token)
+    if (wire == 1) {
+        AR_RS_LAUNCH(1);
+    } else if (wire == 2) {
+        AR_RS_LAUNCH(2);
+    } else {
+        AR_RS_LAUNCH(0);
+    }
+#undef AR_RS_LAUNCH
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// p100-series overlapped exchange. The kernels above spin on the peer inside the compute stream, so nothing can run
+// beside them, and on sm_60 even a plain P2P store kernel on a second stream hides nothing behind a GEMM (phase OV1: 0-6 %), while the
+// copy engine hides 98-99 % and is ~13 % faster both ways (4.55 vs 4.0 GB/s per direction). So: encode on the compute stream (scaled
+// fp16, the AllReduce's wire format), cudaMemcpyPeerAsync on a side stream, decode on the peer's compute stream; ordered by events
+// only. Sums are bit-identical to the AllReduce on the rows a rank keeps (same 1024-element chunks, scales and rounding of the own
+// part); gathered rows are rounded to the wire on BOTH cards, so both hold the same values.
+template <bool WB> // WB: store the rounded values back (the rows a rank sends AND keeps)
+static __global__ void __launch_bounds__(256) ggml_cuda_ar_ce_enc_kernel(float4 * __restrict__ x, const int n4, uint2 * __restrict__ w, float * __restrict__ s) {
+    __shared__ float s_red[32];
+    const int tid = threadIdx.x;
+    for (int base = blockIdx.x*blockDim.x; base < n4; base += gridDim.x*blockDim.x) {
+        const float4 v = x[base + tid];
+        float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        m = block_reduce<block_reduce_method::MAX, 256>(m, s_red);
+        float inv, scale;
+        ar_f16_scale(m, inv, scale);
+        const half2 h0 = __floats2half2_rn(v.x*inv, v.y*inv), h1 = __floats2half2_rn(v.z*inv, v.w*inv);
+        w[base + tid] = make_uint2(*(const uint32_t *) &h0, *(const uint32_t *) &h1);
+        if (WB) {
+            const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+            x[base + tid] = make_float4(f0.x*scale, f0.y*scale, f1.x*scale, f1.y*scale);
+        }
+        if (tid == 0) {
+            s[base / blockDim.x] = scale;
+        }
+        __syncthreads();
+    }
+}
+template <bool ADD> // ADD: round(own) + peer, else store the peer's rows
+static __global__ void __launch_bounds__(256) ggml_cuda_ar_ce_dec_kernel(float4 * __restrict__ x, const int n4, const uint2 * __restrict__ w, const float * __restrict__ s) {
+    __shared__ float s_red[32];
+    const int tid = threadIdx.x;
+    for (int base = blockIdx.x*blockDim.x; base < n4; base += gridDim.x*blockDim.x) {
+        const uint2 u  = w[base + tid];
+        const float ps = s[base / blockDim.x];
+        const float2 p0 = __half22float2(*(const half2 *) &u.x), p1 = __half22float2(*(const half2 *) &u.y);
+        float4 r = make_float4(p0.x*ps, p0.y*ps, p1.x*ps, p1.y*ps);
+        if (ADD) {
+            const float4 v = x[base + tid];
+            float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            m = block_reduce<block_reduce_method::MAX, 256>(m, s_red);
+            float inv, scale;
+            ar_f16_scale(m, inv, scale);
+            const float2 f0 = __half22float2(__floats2half2_rn(v.x*inv, v.y*inv)), f1 = __half22float2(__floats2half2_rn(v.z*inv, v.w*inv));
+            r.x += f0.x*scale; r.y += f0.y*scale; r.z += f1.x*scale; r.w += f1.y*scale;
+            __syncthreads();
+        }
+        x[base + tid] = r;
+    }
+}
+
+bool ggml_cuda_ar_ce_eligible(const ggml_cuda_ar_rank_ctx * c, const ggml_tensor * t) {
+    return c != nullptr && ar_wire() == 2 && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] % 1024 == 0 &&
+           ((uintptr_t) t->data & 15) == 0;
+}
+
+// buffers for exchanges of up to max_elems elements per direction; called while neither rank issues work. false: no memory (the caller keeps the
+// handshake kernels)
+bool ggml_cuda_ar_ce_prepare(ggml_cuda_ar_rank_ctx * c, int64_t max_elems) {
+    const size_t need = (ar_wire_scales_off(max_elems) + (size_t) (max_elems / 1024 + 1) * sizeof(float) + 255) & ~(size_t) 255;
+    if (need <= c->ce_slot) {
+        return true;
+    }
+    bool ok = true;
+    for (int i = 0; i < 2; ++i) {
+        ggml_cuda_set_device(c->devices[i]);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    for (int i = 0; i < 2; ++i) {
+        ggml_cuda_set_device(c->devices[i]);
+        if (c->ce_in[i])  { CUDA_CHECK(cudaFree(c->ce_in[i]));  c->ce_in[i]  = nullptr; }
+        if (c->ce_out[i]) { CUDA_CHECK(cudaFree(c->ce_out[i])); c->ce_out[i] = nullptr; }
+        if (c->ce_stream[i] == nullptr) {
+            CUDA_CHECK(cudaStreamCreateWithFlags(&c->ce_stream[i], cudaStreamNonBlocking));
+            for (int k = 0; k < 2; ++k) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&c->ce_enc[i][k], cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&c->ce_cp[i][k],  cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&c->ce_dec[i][k], cudaEventDisableTiming));
+            }
+        }
+        ok = ok && cudaMalloc((void **) &c->ce_in[i],  2 * need) == cudaSuccess &&
+                   cudaMalloc((void **) &c->ce_out[i], 2 * need) == cudaSuccess;
+    }
+    (void) cudaGetLastError();
+    c->ce_slot   = ok ? need : 0;
+    GGML_LOG_INFO("%s: copy-engine exchange buffers %.1f MiB per GPU%s\n", __func__, 4.0 * need / 1048576.0,
+                  ok ? "" : " FAILED");
+    return ok;
+}
+
+// kind 0: partial sums (the peer's rows of my partial), 1: gathered rows (mine, rounded in place). The peer may wait for it only after
+// a host barrier that follows this call.
+void ggml_cuda_ar_ce_send(ggml_cuda_ar_rank_ctx * c, int rank, cudaStream_t stream, int kind, float * x, int64_t n) {
+    GGML_ASSERT(n % 1024 == 0);
+    const int    peer  = rank ^ 1;
+    const size_t off   = (size_t) kind * c->ce_slot;
+    const size_t so    = ar_wire_scales_off(n);
+    const size_t bytes = so + (size_t) (n / 1024) * sizeof(float);
+    GGML_ASSERT(bytes <= c->ce_slot);
+    if (n == 0) {
+        return;
+    }
+    char * w  = c->ce_out[rank] + off;
+    const int n4 = (int) (n / 4);
+    const int nb = std::min(1024, n4 / 256);
+    CUDA_CHECK(cudaStreamWaitEvent(stream, c->ce_cp[rank][kind], 0));            // my previous copy out of this slot
+    if (kind == 1) {
+        ggml_cuda_ar_ce_enc_kernel<true><<<nb, 256, 0, stream>>>((float4 *) x, n4, (uint2 *) w, (float *) (w + so));
+    } else {
+        ggml_cuda_ar_ce_enc_kernel<false><<<nb, 256, 0, stream>>>((float4 *) x, n4, (uint2 *) w, (float *) (w + so));
+    }
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventRecord(c->ce_enc[rank][kind], stream));
+    cudaStream_t s = c->ce_stream[rank];
+    CUDA_CHECK(cudaStreamWaitEvent(s, c->ce_enc[rank][kind], 0));
+    CUDA_CHECK(cudaStreamWaitEvent(s, c->ce_dec[peer][kind], 0));                // the peer has read what was there before
+    CUDA_CHECK(cudaMemcpyPeerAsync(c->ce_in[peer] + off, c->devices[peer], w, c->devices[rank], bytes, s));
+    CUDA_CHECK(cudaEventRecord(c->ce_cp[rank][kind], s));
+}
+
+void ggml_cuda_ar_ce_recv(ggml_cuda_ar_rank_ctx * c, int rank, cudaStream_t stream, int kind, float * x, int64_t n) {
+    const int peer = rank ^ 1;
+    if (n == 0) {
+        return;
+    }
+    const char * w = c->ce_in[rank] + (size_t) kind * c->ce_slot;
+    const size_t so = ar_wire_scales_off(n);
+    const int n4 = (int) (n / 4);
+    const int nb = std::min(1024, n4 / 256);
+    CUDA_CHECK(cudaStreamWaitEvent(stream, c->ce_cp[peer][kind], 0));
+    if (kind == 0) {
+        ggml_cuda_ar_ce_dec_kernel<true><<<nb, 256, 0, stream>>>((float4 *) x, n4, (const uint2 *) w, (const float *) (w + so));
+    } else {
+        ggml_cuda_ar_ce_dec_kernel<false><<<nb, 256, 0, stream>>>((float4 *) x, n4, (const uint2 *) w, (const float *) (w + so));
+    }
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventRecord(c->ce_dec[rank][kind], stream));
 }
