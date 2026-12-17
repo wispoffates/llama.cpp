@@ -288,7 +288,8 @@ public:
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr,
+        bool token_split = true);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -537,6 +538,9 @@ private:
     // the compute buffers fit the worst-case graph of sched_reserve, reserved with this number of sequences [TAG_PIPELINE_RESERVE]
     bool     worst_case_reserved = false;
     uint32_t n_seqs_worst_case   = 1;
+
+    // > 0 while the compute buffers are planned for a token-split graph = the batch size from which graphs are split [TAG_TOKEN_SPLIT_RESERVE]
+    uint32_t token_split_planned = 0;
 
     // perf
     mutable int64_t t_start_us  = 0;

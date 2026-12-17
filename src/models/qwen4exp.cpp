@@ -534,7 +534,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); il++) {
             layer_inp = layer_inp || cparams.embeddings_layer_inp[il];
         }
-        if (ts_env != 0 && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && (int64_t) n_tokens >= ts_min &&
+        if (ts_env != 0 && res->token_split_allow && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && (int64_t) n_tokens >= ts_min &&
                 cparams.fused_dsv4_hc_pre && cparams.fused_dsv4_hc_post && !layer_inp && n_layer >= 4) {
             ts_first = 0;
             for (int il = 0; il < n_layer; ++il) {
@@ -547,6 +547,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 ts_first = ts_last = -1;
             }
         }
+        res->token_split_min = ts_first >= 0 ? (uint32_t) ts_min : 0;
     }
     auto ts_on = [&](int il) { return ts_first >= 0 && il >= ts_first && il <= ts_last; };
 
