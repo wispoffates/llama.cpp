@@ -504,6 +504,9 @@ extern "C" {
         GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
         GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
         GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
+        // p100-series token split (meta backend): views that switch an activation between MIRRORED and token-split
+        GGML_TENSOR_FLAG_META_TS = 32, // ...is a view of a MIRRORED activation that the meta backend splits along its token dim
+        GGML_TENSOR_FLAG_META_AG = 64, // ...is a view of a token-split activation that the meta backend all-gathers (-> MIRRORED)
     };
 
     enum ggml_tri_type {
