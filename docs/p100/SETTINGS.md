@@ -311,6 +311,17 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Our Qwen4 entry** adds `--spec-type ngram-mod --spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 2 --spec-ngram-mod-n-max 7`
     beside MTP n1. Served vs v5.57 with the same flags: edit +20 %, alerts +13.5 %, PR triage +4 %, chat +2.5 %; edit +54 % over MTP
     alone. 100K-token prompts and two concurrent 30K prompts unchanged.
+- Since v5.59 (upstream `821bf42f9`, as v5.58): opt-in token split for Qwen4 prompt batches (`LLAMA_TOKEN_SPLIT=1`). Under
+  `-sm tensor` both GPUs used to run the same per-token work on every row: the hyper-connection mixers, `hc_post` and the shared expert.
+  For batches of at least 256 tokens (`LLAMA_TOKEN_SPLIT_MIN` raises it) layers 2-38 now give each GPU half of the rows and exchange
+  the results with a reduce-scatter + all-gather on the copy engine, in scaled fp16, beside compute. After a split batch the server
+  plans the regular graph once more, so later small batches don't re-plan memory. Without `LLAMA_TOKEN_SPLIT=1` nothing changes.
+  - **Outputs:** split off = v5.58 exactly (KL divergence on every set, kernel census, served texts, turns; gates G59D + TSF). Split on:
+    KL divergence vs F32 inside the error bars at 14 sizes / layouts; texts can differ from v5.58 by rounding (fp16 rows).
+    `GGML_META_TS_OVERLAP=0` exchanges in f32 inside the kernels instead and is bit-identical to no split. +12 MiB per GPU.
+  - **Speed (our Qwen4 entry, split on):** prompts 8K / 31K +10.9 % / +10.2 %, warm 3.5K / 1.2K-token prompts +9 % / +7 %; decode
+    unchanged; two users with mixed long and short prompts equal to split off (same work in every run) and +6 % with production
+    drafting (within run-to-run noise).
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
