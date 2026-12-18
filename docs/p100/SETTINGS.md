@@ -322,6 +322,20 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Speed (our Qwen4 entry, split on):** prompts 8K / 31K +10.9 % / +10.2 %, warm 3.5K / 1.2K-token prompts +9 % / +7 %; decode
     unchanged; two users with mixed long and short prompts equal to split off (same work in every run) and +6 % with production
     drafting (within run-to-run noise).
+- Since v5.60 (upstream `8142a9c76`, 113 commits past v5.59's base): a rebase release. KL divergence identical to v5.59 on every set,
+  served texts identical on all four production entries, turns and soaks clean (gates G60 + G60C).
+  - **Draft-context buffer sharing off under `-sm tensor`:** upstream #34202 lets a draft context (MTP) share its target's compute
+    buffers. Under tensor split the meta buffer's reset frees its per-GPU split tensors, so every allocation invalidated the shared
+    pool and neither context ever reused a graph: Qwen4 served decode -27..-44 % with MTP. The series keeps separate buffers under
+    `-sm tensor` (= v5.59, +8 MiB per GPU vs sharing); `LLAMA_SHARE_COMPUTE_BUFFERS=1` shares anyway, `=0` turns sharing off for the
+    other split modes too (upstream's switch). Ignoring the reset instead aborts on the first request (stale split tensors).
+  - **Not ported:** #34215 BF16 SSM_CONV / gated-delta-net (the series' fused F32 kernels stay; supports_op is F32-only for both),
+    #33137 BF16 norm tweak, #33019 small-K gate split (our matvec kernel is restructured; small-K trigger unchanged). Upstream #34964
+    bounds the k-pool reserve and replaces the carried #34770.
+  - **Speed:** served speed = v5.59 on all entries (Qwen4 chat / edit / triage within run noise, gemma4 -0.2..-0.5 %). gemma4 prompts
+    -1.4..-2.3 %: upstream's new allocator layout places a multi-token MoE weighted reduction's output over its router weights, so the
+    fused reduction falls back to separate kernels in prompt graphs (decode unaffected); a fix is open.
+  - **Declined, unchanged:** #33868, #34076, #34030, #30572 (reasons under v5.53).
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
