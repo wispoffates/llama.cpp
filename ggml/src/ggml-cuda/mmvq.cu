@@ -2429,7 +2429,7 @@ void ggml_cuda_mul_mat_vec_q(
     auto launch = [&](const ggml_cuda_mm_fusion_args_device & f) {
         mul_mat_vec_q_switch_type(
             src0->data, src0->type, src1_q8_1_d, ids_d, f, dst_d, dst->type, ne00,
-            ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
+            ne01,              ncols_dst,     ne0, s01, stride_col_y,     stride_col_dst,
             ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
             ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
     };
