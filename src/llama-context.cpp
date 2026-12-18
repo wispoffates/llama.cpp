@@ -1026,6 +1026,16 @@ bool llama_context::sched_shareable() const {
         }
     }
 
+    // p100-series: not under -sm tensor. The meta buffer's reset bumps the shared pool generation on every alloc, so a draft context
+    // and its target never reuse a graph (served qwen4 MTP decode -27..-44 %, G60); suppressing the bump leaves stale meta split
+    // tensors (GGML_ASSERT(tensor) in tensor_set_2d_async, G60B). LLAMA_SHARE_COMPUTE_BUFFERS=1 shares anyway (upstream behaviour).
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        const char * env = getenv("LLAMA_SHARE_COMPUTE_BUFFERS");
+        if (!(env && atoi(env) != 0)) {
+            return false;
+        }
+    }
+
     // pipeline parallelism keeps several copies of the split inputs in flight
     return !cparams.pipeline_parallel;
 }
