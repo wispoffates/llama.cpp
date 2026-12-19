@@ -4122,7 +4122,13 @@ llm_graph_cb llama_context::graph_get_cb() const {
 
         // with pipeline parallelism, run the ops with host weights on the device of their layer, also the small ones (a CPU op stalls the pipeline)
         // cur can be a bias or a scale after the matmul, row lookups (e.g. token embeddings) copy only the needed rows
-        if (cparams.pipeline_parallel && cparams.op_offload && il != -1 && ubatch.n_tokens >= 32) {
+        // the same minimum as the backends' offload_op (GGML_OP_OFFLOAD_MIN_BATCH, default 32), so that the MoE cache and the
+        // scheduler agree on which ubatches compute host experts on the device
+        static const int64_t op_offload_min_batch = [] {
+            const char * env = getenv("GGML_OP_OFFLOAD_MIN_BATCH");
+            return env != nullptr && *env != '\0' ? std::max<int64_t>(1, atoll(env)) : int64_t(32);
+        }();
+        if (cparams.pipeline_parallel && cparams.op_offload && il != -1 && ubatch.n_tokens >= op_offload_min_batch) {
             for (ggml_tensor * t : { cur, cur->src[0] }) {
                 if (t == nullptr || t->op == GGML_OP_GET_ROWS || !llama_has_host_weight(t)) {
                     continue;
