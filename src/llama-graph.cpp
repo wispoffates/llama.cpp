@@ -3691,10 +3691,12 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * top_k) const {
     GGML_ASSERT(v_mla == nullptr);
 
+    int64_t n_kv_max = 0;
     if (top_k) {
         mask = mask ? mask : inp->self_attn_mask.raw;
         if (cparams.training) {
             mask = build_top_k_mask(mask, top_k, il);
+            n_kv_max = top_k->ne[0];
         }
     }
 
@@ -3751,6 +3753,8 @@ ggml_tensor * llm_graph_context::build_attn(
                 ggml_build_forward_expand(gf, mask);
             } else {
                 mask = build_top_k_mask(mask, top_k, il);
+                kv_rows  = nullptr;
+                n_kv_max = n_top;
             }
         }
 
@@ -3765,7 +3769,7 @@ ggml_tensor * llm_graph_context::build_attn(
 
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, n_kv_max, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
