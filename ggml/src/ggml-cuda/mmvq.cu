@@ -133,6 +133,8 @@ static constexpr __host__ __device__ int get_block_byte_size(ggml_type type) {
         case GGML_TYPE_IQ4_NL:  return sizeof(block_iq4_nl);
         case GGML_TYPE_IQ4_XS:  return sizeof(block_iq4_xs);
         case GGML_TYPE_IQ3_S:   return sizeof(block_iq3_s);
+        case GGML_TYPE_TQ1_0:   return sizeof(block_tq1_0);
+        case GGML_TYPE_TQ2_0:   return sizeof(block_tq2_0);
         default:                return 0;
     }
 }
