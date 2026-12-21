@@ -353,6 +353,25 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
     `CUDA0` VRAM on Nano → vision OOM in G62) and `#34030` revert.
   - **Gates G62B + G62C:** 3,905/3,905 `test-backend-ops` PASS, 5/5 kernel censuses `COUNT 0`, bit-identical MD5s on Gemma 4 & Qwen 4,
     NemoChonk `h7v_c65` (`15381 / 16097 MiB`, `nvs-big.png` PASS, `#35206` rollback `cache_n=236`) and Glimmer 1.5 vision PASS.
+- Since v5.63 (same upstream base `18e1bd7e51`): 6-step upstream-footprint reduction release (gates G63 + G63B; **74 modified upstream
+  files**, **5,852 churn lines**, **-64.4% vs v5.61**, **-72.3% fewer upstream deletions**).
+  - **#33868 / #34076 Volta+ guard + standalone GDN/SSM (`SHK1`):** restored 7 upstream files (`gated_delta_net.{cu,cuh}`,
+    `gated-delta-net-mma.{cu,cuh}`, `ssm-conv.{cu,cuh}`, `tests/test-backend-ops/fusion.cpp`) to literal 0 diff and guarded upstream's
+    `#33868` matchers with `cc >= GGML_CUDA_CC_VOLTA`, moving our Pascal fused-cache kernels to standalone `ssm-conv-p100.{cu,cuh}` and
+    `gated-delta-net-p100.{cu,cuh}` (`-1,748` upstream churn).
+  - **Verbatim upstream `fattn-tile`/`fattn-vec`/`fattn.cu` (`SHK4` + `G63B`):** clean-room ABBA at `d=0` and `d=4096` showed upstream
+    FlashAttention beats our custom SWA/QSA patches across all 6 Gemma 4 points (`+0.27%` to `+0.72%`) and `+2.58%` on Qwen 4
+    `tg128@d4096`. Kept the 60-line `flash_attn_combine_results_h1` merge in `fattn-common.cuh` after `G63` census caught `+17K` launches
+    without it.
+  - **Kept Pascal `rope.cu` (`SHK2`):** clean-room ABBA caught `-1.86%` Gemma 4 / `-1.20%` Qwen 4 `tg128` on upstream `rope.cu` — rejected.
+  - **Dropped opt-in `LLAMA_TOKEN_SPLIT=1` (`SHK3`, `-1,151` lines)** and **dev-only timers/dumps (`SHK5`, `-771` lines; kept
+    `GGML_ALLOC_NO_REUSE` for `audit_block.sh`)**.
+  - **Retired legacy `--moe-lru` (`SHK6`, `-3,356` lines across 29 files):** superseded by upstream `--moe-cache-mib`; removes all 3
+    custom `GGML_OP_LRU_*` ops and restores upstream `GGML_OP_COUNT == 101`.
+  - **Gates G63 + G63B:** 13,022/13,022 `test-backend-ops` PASS; `longctx` (Gemma 4 8K/16K, Nemotron 8K), `audit` (6/6), `det` (4/4
+    bit-identical), `par2` (`3/3` `par2srv` OK), and 5/5 `nvprof` censuses clean (`gemma4` `-60`, `qwen4` `-7,728`, `nano` `-60`,
+    `nemotron` / `glimmer` `0` delta); NemoChonk `h7v_c65` (`0 MiB` delta, `nvs-big.png` PASS `24.53 t/s`, `#35206` rollback
+    `cache_n=236`) and Glimmer 1.5 vision PASS (`30.05 t/s`).
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
