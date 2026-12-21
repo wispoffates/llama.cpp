@@ -311,9 +311,7 @@ static __global__ void flash_attn_ext_vec(
 
                 if constexpr (!bias_indexed) {
                     if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
-                        // p100-series: NaN-safe masking (masked keys must not leak non-finite cached K, see fattn_masked_add)
-                        const float m = __half2float(maskh[j*ne11 + i_KQ]);
-                        sum = m == -INFINITY ? -INFINITY : sum + slope*m;
+                        sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
                     }
 
                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
@@ -397,17 +395,9 @@ static __global__ void flash_attn_ext_vec(
             }
 #else
             float KQ_k[ncols];
-            bool  KQ_any = false;
 #pragma unroll
             for (int j = 0; j < ncols; ++j) {
                 KQ_k[j] = KQ[j*nthreads + k];
-                KQ_any = KQ_any || KQ_k[j] != 0.0f;
-            }
-            // p100-series: a key whose softmax weights are all exactly 0 (masked: exp(-inf) = 0) adds nothing -- skip its V row, so
-            // a non-finite cached V of a masked key cannot leak in as 0 * NaN. One compare per key instead of a per-element filter
-            // (R21: the isfinite filter cost gemma4 decode 2.6 %); a visible non-finite V still propagates.
-            if (!KQ_any) {
-                continue;
             }
 #pragma unroll
             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
