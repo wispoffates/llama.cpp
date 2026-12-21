@@ -7,12 +7,12 @@
 #include "common-math.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
-#include "mmvf-gp100.cuh"
 #include "convert.cuh"
 #include "pass-timer.cuh"
 
 #include <mutex>
 #include <unordered_map>
+#include "mmvf-gp100.cuh"
 
 static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t * x, const int col2) {
 #if defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
