@@ -1083,10 +1083,6 @@ public:
 
     std::vector<ggml_tensor *> t_layer_inp;
 
-    // token split of prompt batches (qwen4exp, LLAMA_TOKEN_SPLIT=1) [TAG_TOKEN_SPLIT_RESERVE]
-    bool     token_split_allow = true; // in:  false builds the regular graph whatever the batch size
-    uint32_t token_split_min   = 0;    // out: > 0 if this graph is split = the batch size from which graphs are split
-
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
     std::vector<ggml_tensor *> t_sampled_logits;

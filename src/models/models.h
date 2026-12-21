@@ -3341,8 +3341,7 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,
-                            int   il,
-                           bool   ts = false); // p100-series token split: MoE / shared expert / ffn_out token-split
+                            int   il);
 
         ggml_tensor * build_norm_gated(
                     ggml_tensor * input,
