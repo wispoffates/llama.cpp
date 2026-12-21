@@ -372,6 +372,17 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
     bit-identical), `par2` (`3/3` `par2srv` OK), and 5/5 `nvprof` censuses clean (`gemma4` `-60`, `qwen4` `-7,728`, `nano` `-60`,
     `nemotron` / `glimmer` `0` delta); NemoChonk `h7v_c65` (`0 MiB` delta, `nvs-big.png` PASS `24.53 t/s`, `#35206` rollback
     `cache_n=236`) and Glimmer 1.5 vision PASS (`30.05 t/s`).
+- Since v5.64 (rebased onto upstream `ca717f3052`, +20 commits; gate G64):
+  - **Upstream wins picked up:** `#35314` (`mul_mat_small_k` — cuts `43,874` launches on NemoChonk Nano by replacing 91–95% of
+    `maxwell_hgemm` + `fp16↔fp32` converts, cutting `nvs-big.png` wall time `-40.7%` (`54.1 s → 32.1 s`), `prompt120` `+29.8%`,
+    `decode256` `+46.8%`), `#35367` (`ggml-backend-meta` `graph_optimize` forwarding — supersedes our custom `875acc376b` meta
+    forwarding and fuses 336 `k_bin_bcast` adds into `moe_weighted_reduction` on Gemma 4, `-368` launches; `-1,372` on Qwen 4),
+    `#35301` (MoE cache warmup), `#35356` (mmproj VRAM with `--moe-cache-fit`), `#35378` (older-driver internal ops fix), `#35142`
+    (simplified `mmvq.cu` launches).
+  - **Gate G64:** 12,048/12,048 `test-backend-ops` PASS (incl. +131 new `#35314` tests); `longctx` (Gemma 4 8K/16K, Nemotron 8K),
+    `audit` (6/6 `KLD 0.000000`), `det` (4/4 bit-identical), and `par2` (3/3 KLD identical, 3/3 `par2srv` OK) PASS; 5/5 `nvprof`
+    censuses clean or improved; NemoChonk `h7v_c65` (`15369 / 14351 MiB`, `nvs-big.png` PASS `32.1 s`, `#35206` rollback
+    `cache_n=236`) and Glimmer 1.5 vision PASS (`30.91 t/s`).
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 

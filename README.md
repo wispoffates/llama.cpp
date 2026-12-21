@@ -5,14 +5,14 @@
 > upstream commits and gated on real P100s (correctness, KL divergence, speed, serving) before each `p100-series-vX.Y` tag.
 > Other GPUs keep upstream's code paths.
 >
-> **Current release: [`p100-series-v5.63`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.63)** (on upstream [`18e1bd7e51`](https://github.com/ggml-org/llama.cpp/commit/18e1bd7e51), 2026-12-21; shrinks upstream-file footprint by **-64.4% vs v5.61** (`16,444 → 5,852` churn lines, `-72.3%` fewer upstream deletions, **18 upstream files back to literal 0 diff**): restores upstream `#33868`/`#34076` behind a Volta+ guard + standalone `ssm-conv-p100`/`gated-delta-net-p100`, restores verbatim upstream `fattn-tile`/`fattn-vec`/`fattn.cu` (`+0.55%` Gemma 4, `+2.58%` Qwen 4 `tg128@d4096`) while keeping `flash_attn_combine_results_h1`, drops opt-in `LLAMA_TOKEN_SPLIT` & dev-only timers/dumps, and retires legacy `--moe-lru` in favor of upstream `--moe-cache-mib` (`GGML_OP_COUNT` back to upstream `101`); fully gated via G63 + G63B).
+> **Current release: [`p100-series-v5.64`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.64)** (on upstream [`ca717f3052`](https://github.com/ggml-org/llama.cpp/commit/ca717f3052), 2026-12-21; +20 upstream commits picking up `#35314` `mul_mat_small_k` (`-43,874` launches and `-40.7%` vision wall time on NemoChonk Nano), `#35367` meta `graph_optimize` (`-368` Gemma 4 / `-1,372` Qwen 4 launches, superseding our custom meta-forwarding), `#35301` MoE cache warmup, `#35356` mmproj VRAM accounting, `#35378` CUDA internal ops, and `#35142` MMVQ launch simplification; fully gated via G64).
 >
 > - What's in it and how to build: [P100-SERIES.md](P100-SERIES.md)
 > - Measured gains, step by step vs stock llama.cpp (decode up to 1.7x, plus better accuracy): [docs/p100/PERFORMANCE.md](docs/p100/PERFORMANCE.md)
 > - Much of this builds on other people's work: [CREDITS.md](CREDITS.md)
 > - Contributing (AI-written PRs welcome here): [CONTRIBUTING.md](CONTRIBUTING.md)
 >
-> Who wrote the code patches in `p100-series-v5.63` (git authorship; carried commits link their originals):
+> Who wrote the code patches in `p100-series-v5.64` (git authorship; carried commits link their originals):
 >
 > | Author | Patches | What |
 > |---|---|---|
