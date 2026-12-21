@@ -2135,8 +2135,17 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     // a scratch tensor left over means a backend passed a `first` tensor that is not a node of the optimized graph
     GGML_ASSERT(scratch_pending.empty() && "add_scratch: first is not a node of the graph");
 
+    // add leafs from the original graph first so persistent compute-buffer leafs (e.g. borrowed MoE cache banks)
+    // stay at offset 0 regardless of n_tokens-dependent pipeline input_cpy sizes
+    for (int i = 0; i < graph->n_leafs; i++) {
+        struct ggml_tensor * leaf = graph->leafs[i];
+        sched->leaf_backend_ids[graph_copy->n_leafs] = tensor_backend_id(leaf);
+        assert(graph_copy->size > graph_copy->n_leafs);
+        graph_copy->leafs[graph_copy->n_leafs++] = leaf;
+    }
+
     if (sched->n_copies > 1) {
-        // add input copies as leafs so that they are allocated first
+        // add input copies as leafs so that they are allocated before normal nodes
         for (int i = 0; i < sched->n_graph_inputs; i++) {
             struct ggml_tensor * input = sched->graph_inputs[i];
             size_t id = hash_id(input);
@@ -2169,14 +2178,6 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
             }
         }
-    }
-
-    // add leafs from the original graph
-    for (int i = 0; i < graph->n_leafs; i++) {
-        struct ggml_tensor * leaf = graph->leafs[i];
-        sched->leaf_backend_ids[graph_copy->n_leafs] = tensor_backend_id(leaf);
-        assert(graph_copy->size > graph_copy->n_leafs);
-        graph_copy->leafs[graph_copy->n_leafs++] = leaf;
     }
 
     // set ids for all splits
