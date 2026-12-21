@@ -322,6 +322,25 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Speed (our Qwen4 entry, split on):** prompts 8K / 31K +10.9 % / +10.2 %, warm 3.5K / 1.2K-token prompts +9 % / +7 %; decode
     unchanged; two users with mixed long and short prompts equal to split off (same work in every run) and +6 % with production
     drafting (within run-to-run noise).
+- Since v5.60 (upstream `8142a9c76`, 113 commits past v5.59's base): a rebase release. KL divergence identical to v5.59 on every set,
+  served texts identical on all four production entries, turns and soaks clean (gates G60 + G60C).
+  - **Draft-context buffer sharing off under `-sm tensor`:** upstream #34202 lets a draft context (MTP) share its target's compute
+    buffers. Under tensor split the meta buffer's reset frees its per-GPU split tensors, so every allocation invalidated the shared
+    pool and neither context ever reused a graph: Qwen4 served decode -27..-44 % with MTP.
+  - **Not ported:** #34215 BF16 SSM_CONV / gated-delta-net (the series' fused F32 kernels stay), #33137 BF16 norm tweak, #33019
+    small-K gate split. Upstream #34964 bounds the k-pool reserve and replaces the carried #34770.
+  - **Declined, unchanged:** #33868, #34076, #34030, #30572 (reasons under v5.53).
+- Since v5.61 (upstream `18e1bd7e51`, 98 commits past v5.60's base): unified rebase release (gate G61).
+  - **`GGML_OP_OFFLOAD_MIN_BATCH` (pipeline-parallel host-weight MoE offload):** honours `GGML_OP_OFFLOAD_MIN_BATCH` instead of
+    hard-coding 32, so short prompts on CPU-offloaded MoE models (e.g. NemoChonk Nano 95B-A7B on 2× P100) stay on CPU experts while
+    longer batches (`>= 512`) copy once per 2048-token ubatch. Combined with hybrid GPU-resident + upstream `--moe-cache-mib 6500`
+    (`h7v_c65`), NemoChonk Nano reaches `27.0 t/s` median decode (+25-28 % vs `--fit on`) with GPU vision and 128K context.
+  - **Upstream wins picked up:** #34863 (supersedes our v5.60 `#34202` draft-buffer guard, dropped), #35153 + #35195 (Glimmer 1.5
+    vision + BF16 ViT accumulation on `sm_60`), #35206 (NemoChonk recurrent rollback — mid-prompt edits reuse prefix cache),
+    #35118 (drops 3,692 `cpy_scalar_fastdiv` launches on Qwen4), #34577 (`moe-cache` in-graph lookup after pinning), #35163
+    (Tekken Unicode case splitting), #31512 (`TQ1_0`/`TQ2_0` added to `mmvq.cu` block-size table), #35075 (`GGML_OP_COUNT = 104`).
+  - **Gate G61:** 10,826/10,826 `test-backend-ops` PASS; `longctx`, `audit` (`NO_REUSE=2`), `det` (byte-identical), and `par2`
+    identical to v5.60; 5/5 production kernel censuses clean (`0 NEW`, `0 GONE` except Qwen4's `-3,692` `#35118` copy drop).
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
