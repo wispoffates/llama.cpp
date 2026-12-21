@@ -2244,19 +2244,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
-    // [TAG_TOKEN_SPLIT_RESERVE] a token-split graph (a large prompt batch) has other nodes than the regular graphs, so its plan replaced the
-    // worst-case plan. Without a new worst-case plan every regular batch plans only for itself, and batches of different shapes (two
-    // sequences decoding, drafts of varying length) keep replacing each other's plan. Reserve the largest regular graph once.
-    if (token_split_planned > 0 && ubatch.n_tokens < token_split_planned && gtype == ctx_type_to_graph_type(cparams.ctx_type)) {
-        const uint32_t n_tokens_reserve = std::min(cparams.n_ctx, cparams.n_ubatch);
-        const auto mctx_reserve = memory ? memory->init_full() : nullptr;
-        if ((memory && !mctx_reserve) || !graph_reserve(n_tokens_reserve, n_seqs_worst_case, std::min(n_tokens_reserve, cparams.n_outputs_max), mctx_reserve.get(),
-                    false, nullptr, false)) {
-            LLAMA_LOG_ERROR("%s: failed to reserve the worst-case graph without the token split\n", __func__);
-        }
-        token_split_planned = 0;
-    }
-
     // p100-series (phase LND): the expert-cache pools lend their VRAM to large prompt batches and take it back before any batch
     // that may decide (devices idle at both transitions)
     if (lru && gtype == ctx_type_to_graph_type(cparams.ctx_type)) {   // GGML_CUDA_LEND_LOG: slow gaps between ubatches
@@ -2358,10 +2345,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
-
-        if (res->token_split_min > 0) {
-            token_split_planned = res->token_split_min; // [TAG_TOKEN_SPLIT_RESERVE]
-        }
     }
 
     // set the input data for the input tensors
@@ -3598,8 +3581,7 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes,
-        bool token_split) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -3635,7 +3617,6 @@ ggml_cgraph * llama_context::graph_reserve(
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
 
     res->reset();
-    res->token_split_allow = token_split;
 
     auto * gf = model.build_graph(gparams);
 
@@ -3679,7 +3660,6 @@ ggml_cgraph * llama_context::graph_reserve(
         if (worst_case) {
             n_seqs_worst_case = n_seqs;
         }
-        token_split_planned = res->token_split_min;
         copy_experts.in_flight = false; // the reserve synchronizes the scheduler
     }
 

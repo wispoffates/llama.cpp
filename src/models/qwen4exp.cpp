@@ -509,16 +509,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     return cur;
 }
 
-// p100-series token split: a full view of t flagged for the meta backend.
-// META_TS: a MIRRORED activation -> each GPU takes its token rows (free); META_AG: token-split -> all-gathered in place (MIRRORED).
-static ggml_tensor * qwen4exp_ts_view(ggml_context * ctx, ggml_tensor * t, int32_t flag) {
-    ggml_tensor * v = ggml_n_dims(t) <= 2
-        ? ggml_view_2d(ctx, t, t->ne[0], t->ne[1], t->nb[1], 0)
-        : ggml_view_3d(ctx, t, t->ne[0], t->ne[1], t->ne[2], t->nb[1], t->nb[2], 0);
-    v->flags |= flag;
-    return v;
-}
-
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
@@ -558,36 +548,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
-    // token split (prompt batches under -sm tensor, opt-in LLAMA_TOKEN_SPLIT=1): the per-token hyper-connection work of layers
-    // [ts_first, ts_last] runs on each GPU's own half of the tokens; attention / GDN / router / experts read all-gathered inputs.
-    // Batches below 256 tokens stay mirrored (half of them would leave cuBLAS for kernels whose rounding depends on the width).
-    // ts_first = after the last PLE layer (its causal token conv needs every token); the last layer stays mirrored (it crops rows).
-    int ts_first = -1;
-    int ts_last  = -1;
-    {
-        static const int ts_env = [] { const char * e = getenv("LLAMA_TOKEN_SPLIT"); return e ? atoi(e) : 0; }();
-        static const int ts_min = [] { const char * e = getenv("LLAMA_TOKEN_SPLIT_MIN"); return e ? std::max(256, atoi(e)) : 256; }();
-        bool layer_inp = false;
-        for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); il++) {
-            layer_inp = layer_inp || cparams.embeddings_layer_inp[il];
-        }
-        if (ts_env != 0 && res->token_split_allow && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && (int64_t) n_tokens >= ts_min &&
-                cparams.fused_dsv4_hc_pre && cparams.fused_dsv4_hc_post && !layer_inp && n_layer >= 4) {
-            ts_first = 0;
-            for (int il = 0; il < n_layer; ++il) {
-                if (hparams.is_ple(il)) {
-                    ts_first = il + 1;
-                }
-            }
-            ts_last = n_layer - 2;
-            if (ts_first > ts_last) {
-                ts_first = ts_last = -1;
-            }
-        }
-        res->token_split_min = ts_first >= 0 ? (uint32_t) ts_min : 0;
-    }
-    auto ts_on = [&](int il) { return ts_first >= 0 && il >= ts_first && il <= ts_last; };
-
     // the wide residual starts as hc identical copies of the embedding
     ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
             ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
@@ -609,10 +569,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
 
-        if (ts_on(il) && il == ts_first) {
-            res_hc = qwen4exp_ts_view(ctx0, res_hc, GGML_TENSOR_FLAG_META_TS);
-        }
-
         hc_mix attn_mix = build_hc_mix(res_hc,
                 model.layers[il].hc_attn_norm,
                 model.layers[il].hc_attn_down,
@@ -621,9 +577,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_attn_down_inject,
                 il);
         ggml_tensor * cur = attn_mix.cur;
-        if (ts_on(il)) {
-            cur = qwen4exp_ts_view(ctx0, cur, GGML_TENSOR_FLAG_META_AG);
-        }
 
         if (tap_layer_inp && cparams.embeddings_layer_inp_attn) {
             res->t_layer_inp[il] = cur;
@@ -648,9 +601,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
         }
 
-        if (ts_on(il)) {
-            cur = qwen4exp_ts_view(ctx0, cur, GGML_TENSOR_FLAG_META_TS);
-        }
         res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
         hc_mix ffn_mix = build_hc_mix(res_hc,
@@ -661,19 +611,13 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_ffn_down_inject,
                 il);
         cur = ffn_mix.cur;
-        if (ts_on(il)) {
-            cur = qwen4exp_ts_view(ctx0, cur, GGML_TENSOR_FLAG_META_AG);
-        }
 
-        cur = build_layer_ffn(cur, il, ts_on(il)); // token-split layers: ffn_out comes back token-split
+        cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
 
         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 
         res_hc = build_cvec(res_hc, il);
-        if (ts_on(il) && il == ts_last) {
-            res_hc = qwen4exp_ts_view(ctx0, res_hc, GGML_TENSOR_FLAG_META_AG); // back to MIRRORED for the last layer + heads
-        }
         cb(res_hc, "l_last", il);
     }
 
@@ -1633,7 +1577,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, bool ts) {
+ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     if (model.layers[il].ffn_gate_inp == nullptr) {
         cur = build_ffn(cur,
             model.layers[il].ffn_up,   NULL,
@@ -1642,30 +1586,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             NULL,
             LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(cur, "ffn_out", il);
-        return ts ? qwen4exp_ts_view(ctx0, cur, GGML_TENSOR_FLAG_META_TS) : cur;
-    }
-
-    // token split: the shared expert runs on each device's own token rows of the gathered input. Its gate / up GEMMs go first (they need
-    // no row of the peer: the meta backend can run them while the gathered rows are still in flight); the rest runs
-    // after the routed experts, beside the exchange of their sum
-    ggml_tensor * ffn_shexp = nullptr;
-    ggml_tensor * cur_sh    = cur;
-    auto build_shexp = [&]() {
-        ffn_shexp =
-            build_ffn(cur_sh,
-                model.layers[il].ffn_up_shexp, NULL,
-                model.layers[il].ffn_gate_shexp, NULL,
-                model.layers[il].ffn_down_shexp, NULL,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
-    };
-    if (ts && model.layers[il].ffn_up_shexp != nullptr) {
-        cur_sh = qwen4exp_ts_view(ctx0, cur, GGML_TENSOR_FLAG_META_TS);
-        build_shexp();
-        if (ffn_shexp->op == GGML_OP_MUL_MAT) {
-            ggml_build_forward_expand(gf, ffn_shexp->src[1]);
-        }
+        return cur;
     }
 
     ggml_tensor * moe_out =
@@ -1682,20 +1603,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             nullptr, model.layers[il].ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
 
-    // token split: the MoE sum is kept per device as its token rows (the meta backend turns its AllReduce into a ReduceScatter: the
-    // only reader is this view)
-    if (ts) {
-        moe_out = qwen4exp_ts_view(ctx0, moe_out, GGML_TENSOR_FLAG_META_TS);
-    }
-
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
-        if (ffn_shexp == nullptr) {
-            build_shexp();
-        }
+        ggml_tensor * ffn_shexp =
+            build_ffn(cur,
+                model.layers[il].ffn_up_shexp, NULL,
+                model.layers[il].ffn_gate_shexp, NULL,
+                model.layers[il].ffn_down_shexp, NULL,
+                NULL,
+                LLM_FFN_SILU, LLM_FFN_PAR, il);
+        cb(ffn_shexp, "ffn_shexp", il);
 
         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur_sh);
+        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
         cb(shared_gate, "shared_expert_gate", il);
 
         shared_gate = ggml_sigmoid(ctx0, shared_gate);
