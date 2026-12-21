@@ -1,3 +1,5 @@
+#include "ssm-conv-p100.cuh"
+#include "gated-delta-net-p100.cuh"
 // Extracted from fusion.cu (p100-series)
 
 // one sequence: get_rows(conv state) -> concat(state, x^T) -> K x cpy(last columns -> cache slot) -> ssm_conv -> silu
@@ -214,7 +216,7 @@ static int ggml_cuda_try_ssm_conv_state_fusion(ggml_backend_cuda_context * cuda_
     }
 
     // in_cache: the kernel reads row 0 of st (ids nullptr)
-    ggml_cuda_op_ssm_conv_state(*cuda_ctx, x, w, in_cache ? st : rows->src[0], in_cache ? nullptr : rows->src[1], slot_dst[0], K,
+    ggml_cuda_op_ssm_conv_state_p100(*cuda_ctx, x, w, in_cache ? st : rows->src[0], in_cache ? nullptr : rows->src[1], slot_dst[0], K,
         slot_stride, silu);
     return last_idx - i;
 }
@@ -338,7 +340,7 @@ static int ggml_cuda_try_ssm_conv_replay_fusion(ggml_backend_cuda_context * cuda
     }
 
     // in_cache: the history row is row 0 at hist->view_offs of the cache (ids nullptr)
-    ggml_cuda_op_ssm_conv_replay(*cuda_ctx, x, w, in_cache ? hist_base : rows->src[0], in_cache ? nullptr : rows->src[1],
+    ggml_cuda_op_ssm_conv_replay_p100(*cuda_ctx, x, w, in_cache ? hist_base : rows->src[0], in_cache ? nullptr : rows->src[1],
             hist->view_offs, hist->nb[1], win_cols, (float *) hist_dst->data, hist_dst->nb[1], (int) n_dst, silu);
     return last_idx - i;
 }
@@ -396,7 +398,7 @@ static bool ggml_cuda_gdn_pending_rows_ok(const ggml_cgraph * cgraph, const int 
     return true;
 }
 
-static void ggml_cuda_gdn_set_state_rows(ggml_cuda_gated_delta_net_fused_cache & cache, const ggml_tensor * rows) {
+static void ggml_cuda_gdn_set_state_rows(ggml_cuda_gated_delta_net_fused_cache_p100 & cache, const ggml_tensor * rows) {
     cache.state_src        = (const float *) rows->src[0]->data;
     cache.state_ids        = (const int *) rows->src[1]->data;
     cache.state_row_stride = rows->src[0]->nb[1] / sizeof(float);
@@ -471,14 +473,14 @@ static int ggml_cuda_try_gdn_state_fusion(ggml_backend_cuda_context * cuda_ctx, 
         }
     }
 
-    ggml_cuda_gated_delta_net_fused_cache cache;
+    ggml_cuda_gated_delta_net_fused_cache_p100 cache;
     const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, g_idx, cache);
     for (int c = 0; c < gi; ++c) {
         ggml_cuda_compute_forward(*cuda_ctx, cgraph->nodes[nx[c]]);
     }
     ggml_cuda_gdn_dbg(cache.in_dst[0] ? "state-hit(in_dst)" : "state-hit(no in_dst)", __LINE__, gdn);
     ggml_cuda_gdn_set_state_rows(cache, cgraph->nodes[i]);
-    ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, gdn, cache);
+    ggml_cuda_op_gated_delta_net_fused_cache_p100(*cuda_ctx, gdn, cache);
     return g_idx - i + skip;
 }
 
@@ -577,7 +579,7 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
         GDN_REFUSE(gdn);
     }
 
-    ggml_cuda_gated_delta_net_fused_cache cache;
+    ggml_cuda_gated_delta_net_fused_cache_p100 cache;
     const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, idx[gi], cache);
     // rs_replay: k, g and beta also feed the pending-input stores after the gdn; only when the kernel writes them (the stores
     // are fused: in_dst) may the pre-ops vanish, and then those stores count as uses inside the fused span
@@ -659,7 +661,7 @@ static int ggml_cuda_try_gdn_fusion(ggml_backend_cuda_context * cuda_ctx, ggml_c
     cache.l2_eps   = ggml_get_op_params_f32(rq, 0);
     cache.l2_scale = ggml_get_op_params_f32(sq, 0);
     ggml_cuda_gdn_dbg("preop-hit", __LINE__, gdn);
-    ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, gdn, cache);
+    ggml_cuda_op_gated_delta_net_fused_cache_p100(*cuda_ctx, gdn, cache);
     return idx[gi] - i + skip;
 }
 
