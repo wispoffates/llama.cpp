@@ -7,7 +7,6 @@
 #include "llama-mmap.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
-#include "llama-moe-lru.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -542,9 +541,6 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_ffn_gate_shexp_weight ("blk\\.\\d*\\.ffn_gate_shexp.weight");
     static const std::regex pattern_ffn_down_shexp_weight ("blk\\.\\d*\\.ffn_down_shexp.weight");
 
-    static const std::regex pattern_moe_lru_pool_up_gate ("blk\\.\\d*\\.moe_lru_pool\\.(gate|up)");
-    static const std::regex pattern_moe_lru_pool_down   ("blk\\.\\d*\\.moe_lru_pool\\.down");
-
     static const std::regex pattern_output_weight("output\\.weight");
     static const std::regex pattern_output_bias  ("output\\.bias");
     static const std::regex pattern_output_draft ("output_draft\\.weight");
@@ -743,8 +739,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         }
 
         // FFN
-        if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_gate_weight) ||
-                std::regex_match(tensor_name, pattern_moe_lru_pool_up_gate)) {
+        if (std::regex_match(tensor_name, pattern_ffn_up_weight) || std::regex_match(tensor_name, pattern_ffn_gate_weight)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down.weight", "ffn_down_exps.weight");
         }
         if (std::regex_match(tensor_name, pattern_ffn_up_bias) || std::regex_match(tensor_name, pattern_ffn_gate_bias)) {
@@ -753,8 +748,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (std::regex_match(tensor_name, pattern_ffn_gate_up_weight)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down.weight", "ffn_down_exps.weight");
         }
-        if (std::regex_match(tensor_name, pattern_ffn_down_weight) ||
-                std::regex_match(tensor_name, pattern_moe_lru_pool_down)) {
+        if (std::regex_match(tensor_name, pattern_ffn_down_weight)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down.weight", "ffn_down_exps.weight");
         }
         if (std::regex_match(tensor_name, pattern_ffn_down_bias)) {
@@ -1928,11 +1922,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const int n_gpu_layers = this->n_gpu_layers();
 
     const bool use_mmap_buffer = true;
-
-    std::vector<llama_model_tensor_buft_override> lru_override_storage;
-    if (llama_moe_lru::init_model_overrides(ml, devices, lru_override_storage, params.moe_lru_slots)) {
-        LLAMA_LOG_DEBUG("llama_moe_lru: expert overrides redirected for pinned loading\n");
-    }
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
@@ -3390,20 +3379,6 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 // interface implementation
 //
 
-int32_t llama_model::moe_lru_slots() const {
-    return params.moe_lru_slots;
-}
-
-std::unique_ptr<llama_moe_lru> llama_model::create_moe_lru(const std::vector<ggml_backend_t> & gpu_backends) const {
-    try {
-        auto lru = std::make_unique<llama_moe_lru>(*this, gpu_backends, params.moe_lru_slots);
-        return lru;
-    } catch (const std::exception & e) {
-        LLAMA_LOG_WARN("llama_moe_lru: %s, running without pools\n", e.what());
-        return nullptr;
-    }
-}
-
 llama_model_params llama_model_default_params() {
     llama_model_params result = {
         /*.devices                     =*/ nullptr,
@@ -3414,7 +3389,6 @@ llama_model_params llama_model_default_params() {
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
-        /*.moe_lru_slots               =*/ 0,
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,

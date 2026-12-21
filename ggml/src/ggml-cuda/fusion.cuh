@@ -43,4 +43,3 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
 // p100-series: ggml-cuda.cu functions the series' fusions call (they were static there before #33087 moved the fusion code out)
 bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst);
 bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst);  // true = weight scale applied in-kernel
-void ggml_cuda_lru_fill_n(ggml_backend_cuda_context & ctx, ggml_tensor * const * nodes, int n);
