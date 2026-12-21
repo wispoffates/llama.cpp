@@ -4,7 +4,6 @@
 
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/ar-rank.cuh"
-#include "ggml-cuda/pass-timer.cuh"
 #include "ggml-cuda/common-arch.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
@@ -2103,55 +2102,6 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 
 #include "ggml-cuda-lru.cuh"
 
-static int ggml_cuda_pt_layer(const char * name) {
-    const char * d = strrchr(name, '-');
-    return d != nullptr && d[1] >= '0' && d[1] <= '9' ? atoi(d + 1) : -1;
-}
-
-struct ggml_cuda_pt_op_scope {
-    int idx = -1;
-    cudaStream_t stream = nullptr;
-    const int32_t * fill_count = nullptr;
-    ~ggml_cuda_pt_op_scope() {
-        ggml_cuda_pass_op_end(idx, stream, fill_count);
-    }
-    void begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
-        const ggml_tensor * node = cgraph->nodes[i];
-        int kind = 0, ntok = 0;
-        long long bytes = 0;
-        switch (node->op) {
-            case GGML_OP_LRU_DECIDE:
-                ntok = (int) node->src[0]->ne[1];
-                break;
-            case GGML_OP_LRU_FILL: {
-                kind = 1;
-                const ggml_tensor * fl = node->src[0];
-                int n = 1;
-                if (i + 2 < cgraph->n_nodes &&
-                        cgraph->nodes[i + 1]->op == GGML_OP_LRU_FILL && cgraph->nodes[i + 1]->src[0] == fl &&
-                        cgraph->nodes[i + 2]->op == GGML_OP_LRU_FILL && cgraph->nodes[i + 2]->src[0] == fl) {
-                    n = 3;   // fused gate/up/down fill (ggml_cuda_try_fuse)
-                }
-                for (int k = 0; k < n; k++) {
-                    const lru_fill_desc d = ggml_cuda_lru_fill_desc(cgraph->nodes[i + k]);
-                    bytes += (long long) (d.seg_bytes * d.n_rows);
-                }
-                fill_count = (const int32_t *) fl->data + 3 * ((fl->ne[0] - 1) / 3);
-                ntok = ggml_get_op_params_i32(node, 2);
-                break;
-            }
-            case GGML_OP_MUL_MAT_ID:
-                kind = 2;
-                ntok = (int) node->ne[2];
-                break;
-            default:
-                return;
-        }
-        stream = ctx.stream();
-        idx = ggml_cuda_pass_op_begin(ctx.device, stream, kind, ggml_cuda_pt_layer(node->name), bytes, ntok);
-    }
-};
-
 // p100-series: prefill copy/compute overlap for LRU_ASSEMBLE (GGML_CUDA_LRU_ASYNC=0: on the main stream). The side stream gets
 // a narrow grid (GGML_CUDA_LRU_ASYNC_GX, default 4 blocks per expert): zero-copy reads need only a few warps in flight to fill
 // PCIe, and every SM the assembly takes is one the overlapped compute does not get.
@@ -3074,29 +3024,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
-            // p100-series debug: GGML_CUDA_NODE_DUMP=<first>[,<count>] prints the node order of device 0's graph computes number
-            // first .. first+count-1 (default count 128 ~ one gemma4 decode token under tensor split) to stderr, with fused ranges
-            static const int dump_first = [] { const char * s = getenv("GGML_CUDA_NODE_DUMP"); return s ? atoi(s) : -1; }();
-            static const int dump_count = [] { const char * s = getenv("GGML_CUDA_NODE_DUMP"); const char * c = s ? strchr(s, ',') : nullptr; return c ? atoi(c + 1) : 128; }();
-            static int dump_idx = 0;
-            const bool dump = dump_first >= 0 && cuda_ctx->device == 0 && dump_idx >= dump_first && dump_idx < dump_first + dump_count;
-            if (dump_first >= 0 && cuda_ctx->device == 0) {
-                if (dump) {
-                    fprintf(stderr, "NODEDUMP G%d n=%d\n", dump_idx, cgraph->n_nodes);
-                }
-                dump_idx++;
-            }
-            auto dump_node = [&](int k, const char * tag) {
-                const ggml_tensor * t = cgraph->nodes[k];
-                fprintf(stderr, "NODEDUMP %s %4d %-14s %-28s ne=%lldx%lldx%lld s0=%s:%s s1=%s:%s s2=%s\n", tag, k, ggml_op_desc(t), t->name,
-                        (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2],
-                        t->src[0] ? ggml_op_desc(t->src[0]) : "-", t->src[0] ? t->src[0]->name : "-",
-                        t->src[1] ? ggml_op_desc(t->src[1]) : "-", t->src[1] ? t->src[1]->name : "-",
-                        t->src[2] ? t->src[2]->name : "-");
-            };
-
             cuda_ctx->n_fuse_skip = 0;
-            static const bool pt_ops_on = ggml_cuda_pass_ops_on();
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -3160,9 +3088,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         }
                     }
                     if (done) {
-                        if (dump) {
-                            dump_node(i, "S ");
-                        }
                         continue;
                     }
                 }
@@ -3178,10 +3103,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                ggml_cuda_pt_op_scope pt_op;   // end mark when this iteration ends (every continue below)
-                if (pt_ops_on) {
-                    pt_op.begin(*cuda_ctx, cgraph, i);
-                }
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
@@ -3190,16 +3111,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip < 0) {   // p100-series: the fusion handled node i only (and deferred a later node)
-                    if (dump) {
-                        dump_node(i, "F1");
-                    }
                     continue;
-                }
-
-                if (dump) {
-                    for (int k = i; k <= i + nodes_to_skip; ++k) {
-                        dump_node(k, nodes_to_skip == 0 ? "K " : (k == i ? "F[" : (k == i + nodes_to_skip ? "F]" : "F ")));
-                    }
                 }
 
                 if (nodes_to_skip != 0) {
@@ -4715,18 +4627,6 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_ar_rank_run_norm") == 0) {
         return (void *)ggml_backend_cuda_ar_rank_run_norm;
-    }
-    if (strcmp(name, "ggml_backend_pass_active") == 0) {
-        return (void *) ggml_cuda_pass_active;
-    }
-    if (strcmp(name, "ggml_backend_pass_begin") == 0) {
-        return (void *) ggml_cuda_pass_begin;
-    }
-    if (strcmp(name, "ggml_backend_pass_mark") == 0) {
-        return (void *) ggml_backend_cuda_pass_mark;
-    }
-    if (strcmp(name, "ggml_backend_pass_end") == 0) {
-        return (void *) ggml_cuda_pass_end;
     }
     if (strcmp(name, "ggml_backend_lru_pass") == 0) {
         return (void *) ggml_backend_cuda_lru_pass;

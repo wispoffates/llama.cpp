@@ -26,7 +26,6 @@
 #include "convert.cuh"
 #include "mmvq-f16.cuh"
 #include "mmvq-h1.cuh"
-#include "pass-timer.cuh"
 #include "tile-mm.cuh"
 
 #include <atomic>
@@ -2267,44 +2266,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // p100-series diagnostic: GGML_CUDA_GDN_DEBUG=<n> prints the nodes around the first n gated_delta_net nodes that reach this
-    // point unfused with <= 8 tokens (the fusions consume a matched gdn before it gets here): the node order the matchers get
-    {
-        static const int gdn_debug = [] { const char * e = getenv("GGML_CUDA_GDN_DEBUG"); return e ? atoi(e) : 0; }();
-        static int gdn_debug_n = 0;
-        if (gdn_debug > 0 && node->op == GGML_OP_GATED_DELTA_NET && node->src[2]->ne[2] <= 8 && gdn_debug_n < gdn_debug) {
-            gdn_debug_n++;
-            GGML_LOG_INFO("GDN_DEBUG dev %d graph %p n_nodes %d: unfused gdn at node %d (n_tokens %lld)\n", cuda_ctx->device, (void *) cgraph,
-                    cgraph->n_nodes, i, (long long) node->src[2]->ne[2]);
-            for (int j = std::max(0, i - 24); j < std::min(cgraph->n_nodes, i + 8); ++j) {
-                const ggml_tensor * t = cgraph->nodes[j];
-                char srcs[256] = "";
-                for (int k = 0; k < GGML_MAX_SRC && t->src[k]; ++k) {
-                    const size_t l = strlen(srcs);
-                    snprintf(srcs + l, sizeof(srcs) - l, "%s%s", k ? "," : "", t->src[k]->name);
-                }
-                GGML_LOG_INFO("GDN_DEBUG %c%5d %-14s %s%-36s ne=[%lld,%lld,%lld,%lld] nb1=%zu uses=%d vsrc=%s offs=%zu flags=%d data=%p srcs=%s\n",
-                        j == i ? '>' : ' ', j, ggml_op_desc(t), ggml_is_empty(t) ? "(empty) " : "", t->name,
-                        (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], t->nb[1],
-                        ggml_node_get_use_count(cgraph, j), t->view_src ? t->view_src->name : "-", t->view_offs, t->flags, t->data, srcs);
-            }
-        }
-    }
+    // p100-series: GGML_CUDA_GDN_FUSE=0 turns the GDN decode-chain fusions off
+    static const bool gdn_fuse = [] { const char * e = getenv("GGML_CUDA_GDN_FUSE"); return !e || atoi(e) != 0; }();
+    static const int  gdn_mask = [] { const char * e = getenv("GGML_CUDA_GDN_FUSE_MASK"); return e ? atoi(e) : 31; }();
 
-    // p100-series: GGML_CUDA_GDN_FUSE=0 turns the GDN decode-chain fusions off (A/B in one binary);
-    // GGML_CUDA_PASS_AB=gdnfuse turns them off in arm B
-    static const bool gdn_fuse    = [] { const char * e = getenv("GGML_CUDA_GDN_FUSE"); return !e || atoi(e) != 0; }();
-    static const bool gdn_fuse_ab = ggml_cuda_ab_listed("gdnfuse");
-    // GGML_CUDA_GDN_FUSE_MASK (bisect aid, default all): 1 GDN pre-op, 2 gated norm, 4 conv state, 8 conv replay, 16 GDN state,
-    // 32 = the pre-op fusion reads its state through the get_rows copy (not from the cache), 64 = it refuses (instead of stashing
-    // the input) when a node it still runs (gathers, its own output) overlaps its inputs (allocator reuse), 128 = it stashes all
-    // four inputs even without an overlap (test aid: op tests never overlap)
-    static const int  gdn_mask    = [] { const char * e = getenv("GGML_CUDA_GDN_FUSE_MASK"); return e ? atoi(e) : 31; }();
-
-    if (gdn_fuse && (node->op == GGML_OP_RMS_NORM || node->op == GGML_OP_GET_ROWS || node->op == GGML_OP_CONCAT) && gdn_fuse_ab &&
-            ggml_cuda_ab_arm() == 1) {
-        // arm B: unfused
-    } else if (gdn_fuse && node->op == GGML_OP_RMS_NORM) {
+    if (gdn_fuse && node->op == GGML_OP_RMS_NORM) {
         int nodes_to_skip = (gdn_mask & 1) ? ggml_cuda_try_gdn_fusion(cuda_ctx, cgraph, i) : 0;
         if (nodes_to_skip == 0 && (gdn_mask & 2)) {
             nodes_to_skip = ggml_cuda_try_rms_norm_mul_gated_fusion(cuda_ctx, cgraph, i);
