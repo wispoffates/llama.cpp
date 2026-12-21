@@ -341,6 +341,18 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
     (Tekken Unicode case splitting), #31512 (`TQ1_0`/`TQ2_0` added to `mmvq.cu` block-size table), #35075 (`GGML_OP_COUNT = 104`).
   - **Gate G61:** 10,826/10,826 `test-backend-ops` PASS; `longctx`, `audit` (`NO_REUSE=2`), `det` (byte-identical), and `par2`
     identical to v5.60; 5/5 production kernel censuses clean (`0 NEW`, `0 GONE` except Qwen4's `-3,692` `#35118` copy drop).
+- Since v5.62 (same upstream base `18e1bd7e51`): maintenance & rebase-surface reduction release (gates G62B + G62C).
+  - **Verbatim upstream `norm.cu` restored (`#28175` revert retired):** independent ABBA re-testing showed upstream's current `norm.cu`
+    (`#28175` + `#29720` float4 + `#34667` `__launch_bounds__`) now beats the old `v5.11` revert on Gemma 4 (`+0.70%` `llama-bench`),
+    is flat on NemoChonk (`0 MiB` VRAM delta), and drops `10,685` launches on Qwen 4 (`-1.30%` non-MTP `llama-bench`). Custom fused
+    norm helpers (`rms_norm_mul_gated`, `add_rms_norm_mul`, `shexp_gate`, `hc_rms_mul_prep`) live in standalone `norm-gp100.cu`.
+  - **12 standalone files extracted (`-76.8%` upstream-file diff across the 6 hottest modified files, `8,527 → 1,974` lines):**
+    `norm-gp100.cu`, `mmvf-gp100.cuh`, `top-k-gp100.{cu,cuh}`, `ggml-cuda-{lend,ib,lru,p100-api}.cuh`,
+    `fusion-{hc,gdn,shexp}-p100.cuh`, and `src/llama-context-p100-{timing,ple}.h`.
+  - **Kept after independent A/B:** custom GDN fusion (`#33868` added `+61K` Qwen 4 launches, `-3.5%` Qwen 4 `tg128`, and `+194 MiB`
+    `CUDA0` VRAM on Nano → vision OOM in G62) and `#34030` revert.
+  - **Gates G62B + G62C:** 3,905/3,905 `test-backend-ops` PASS, 5/5 kernel censuses `COUNT 0`, bit-identical MD5s on Gemma 4 & Qwen 4,
+    NemoChonk `h7v_c65` (`15381 / 16097 MiB`, `nvs-big.png` PASS, `#35206` rollback `cache_n=236`) and Glimmer 1.5 vision PASS.
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
