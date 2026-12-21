@@ -43,51 +43,6 @@ static void ggml_backend_cuda_pass_mark(ggml_backend_t backend, int k) {
     ggml_cuda_pass_mark(ctx->device, ctx->stream(), k);
 }
 
-// p100-series token split: in-place AllGather of a token-row-split tensor (t = the device's full region; byte ranges in it)
-static bool ggml_backend_cuda_ar_rank_can_ag(void * c, const ggml_tensor * t) {
-    return ggml_cuda_ar_rank_gather_eligible((const ggml_cuda_ar_rank_ctx *) c, t);
-}
-
-static void ggml_backend_cuda_ar_rank_run_ag(void * c, int rank, ggml_backend_t backend, ggml_tensor * t,
-                                             size_t own_off, size_t own_bytes, size_t peer_off, size_t peer_bytes) {
-    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
-    ggml_cuda_set_device(ctx->device);
-    ggml_cuda_ar_rank_gather((ggml_cuda_ar_rank_ctx *) c, rank, ctx->stream(), (char *) t->data, own_off, own_bytes, peer_off, peer_bytes);
-}
-
-// p100-series token split stage 2: ReduceScatter by element ranges of t
-static bool ggml_backend_cuda_ar_rank_can_rs(void * c, const ggml_tensor * t) {
-    return ggml_cuda_ar_rank_rs_eligible((const ggml_cuda_ar_rank_ctx *) c, t);
-}
-
-static void ggml_backend_cuda_ar_rank_run_rs(void * c, int rank, ggml_backend_t backend, ggml_tensor * t,
-                                             int64_t own_off, int64_t own_n, int64_t peer_off, int64_t peer_n) {
-    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
-    ggml_cuda_set_device(ctx->device);
-    ggml_cuda_ar_rank_reduce_scatter((ggml_cuda_ar_rank_ctx *) c, rank, ctx->stream(), t, own_off, own_n, peer_off, peer_n);
-}
-
-// p100-series overlapped exchange (ar-rank.cu)
-static bool ggml_backend_cuda_ar_ce_can(void * c, const ggml_tensor * t) {
-    return ggml_cuda_ar_ce_eligible((const ggml_cuda_ar_rank_ctx *) c, t);
-}
-
-static bool ggml_backend_cuda_ar_ce_prepare(void * c, int64_t max_elems) {
-    return ggml_cuda_ar_ce_prepare((ggml_cuda_ar_rank_ctx *) c, max_elems);
-}
-
-static void ggml_backend_cuda_ar_ce_send(void * c, int rank, ggml_backend_t backend, int kind, float * x, int64_t n) {
-    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
-    ggml_cuda_set_device(ctx->device);
-    ggml_cuda_ar_ce_send((ggml_cuda_ar_rank_ctx *) c, rank, ctx->stream(), kind, x, n);
-}
-
-static void ggml_backend_cuda_ar_ce_recv(void * c, int rank, ggml_backend_t backend, int kind, float * x, int64_t n) {
-    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
-    ggml_cuda_set_device(ctx->device);
-    ggml_cuda_ar_ce_recv((ggml_cuda_ar_rank_ctx *) c, rank, ctx->stream(), kind, x, n);
-}
-
 static bool ggml_backend_cuda_ar_rank_can_norm(void * c, const ggml_tensor * t) {
     return ggml_cuda_ar_rank_norm_eligible((const ggml_cuda_ar_rank_ctx *) c, t);
 }

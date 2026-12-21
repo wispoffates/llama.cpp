@@ -4714,30 +4714,6 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_ar_rank_run_norm") == 0) {
         return (void *)ggml_backend_cuda_ar_rank_run_norm;
     }
-    if (strcmp(name, "ggml_backend_ar_rank_can_ag") == 0) {
-        return (void *)ggml_backend_cuda_ar_rank_can_ag;
-    }
-    if (strcmp(name, "ggml_backend_ar_rank_run_ag") == 0) {
-        return (void *)ggml_backend_cuda_ar_rank_run_ag;
-    }
-    if (strcmp(name, "ggml_backend_ar_ce_can") == 0) {
-        return (void *)ggml_backend_cuda_ar_ce_can;
-    }
-    if (strcmp(name, "ggml_backend_ar_ce_prepare") == 0) {
-        return (void *)ggml_backend_cuda_ar_ce_prepare;
-    }
-    if (strcmp(name, "ggml_backend_ar_ce_send") == 0) {
-        return (void *)ggml_backend_cuda_ar_ce_send;
-    }
-    if (strcmp(name, "ggml_backend_ar_ce_recv") == 0) {
-        return (void *)ggml_backend_cuda_ar_ce_recv;
-    }
-    if (strcmp(name, "ggml_backend_ar_rank_can_rs") == 0) {
-        return (void *)ggml_backend_cuda_ar_rank_can_rs;
-    }
-    if (strcmp(name, "ggml_backend_ar_rank_run_rs") == 0) {
-        return (void *)ggml_backend_cuda_ar_rank_run_rs;
-    }
     if (strcmp(name, "ggml_backend_pass_active") == 0) {
         return (void *) ggml_cuda_pass_active;
     }
