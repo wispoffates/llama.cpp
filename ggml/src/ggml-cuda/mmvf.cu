@@ -8,7 +8,6 @@
 #include "unary.cuh"
 #include "mmvf.cuh"
 #include "convert.cuh"
-#include "pass-timer.cuh"
 
 #include <mutex>
 #include <unordered_map>

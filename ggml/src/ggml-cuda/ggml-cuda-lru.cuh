@@ -730,8 +730,7 @@ static void ggml_cuda_lru_stash_pass(ggml_backend_cuda_context & ctx, int k) {
         CUDA_CHECK(cudaMemcpy((char *) ctx.lru_stash_ctl + offsetof(lru_stash_ctl, cap), &cap, sizeof(cap), cudaMemcpyHostToDevice));
         GGML_LOG_INFO("%s: device %d: LRU victim stash %u entries x %zu KiB\n", __func__, ctx.device, cap, stride >> 10);
     }
-    static const bool stash_ab = ggml_cuda_ab_listed("stash");
-    ctx.lru_stash_armed = ctx.lru_stash_cap > 0 && !(stash_ab && ggml_cuda_ab_arm() == 1);
+    ctx.lru_stash_armed = ctx.lru_stash_cap > 0;
     ctx.lru_stash_calls = 0;
 }
 
@@ -1001,7 +1000,7 @@ static void ggml_cuda_lru_decide(ggml_backend_cuda_context & ctx, ggml_tensor * 
         (const int32_t *) ids->data, (int32_t *) dst->data,
         (int32_t *) state->data, fill_list,
         n_used, n_tokens, n_expert, n_slot, ids_stride, exclusive, remap ? nullptr : ctrl, layer, dev == 0, dev, remap,
-        tail, keep, tail > 0 && tail_stats, ggml_cuda_pass_fill_counter(dev), stash, stash_alloc);
+        tail, keep, tail > 0 && tail_stats, nullptr, stash, stash_alloc);
 }
 
 static lru_fill_desc ggml_cuda_lru_fill_desc(const ggml_tensor * dst) {
@@ -1163,8 +1162,7 @@ void ggml_cuda_lru_fill_n(ggml_backend_cuda_context & ctx, ggml_tensor * const *
     // before), GGML_CUDA_LRU_FILL_BX blocks per slice (default 32; fillbench: 32 moves a fill faster than 64 or 128)
     static const int fill_rows = [] { const char * e = getenv("GGML_CUDA_LRU_FILL_ROWS"); return e ? atoi(e) : 4; }();
     static const int fill_bx   = [] { const char * e = getenv("GGML_CUDA_LRU_FILL_BX"); return e && atoi(e) > 0 ? atoi(e) : 32; }();
-    static const bool fill_ab  = ggml_cuda_ab_listed("fillgrid");
-    const bool old_grid = fill_rows <= 0 || (fill_ab && ggml_cuda_ab_arm() == 1);
+    const bool old_grid = fill_rows <= 0;
     if (!old_grid) {
         rows = std::min(rows, fill_rows);
     }
