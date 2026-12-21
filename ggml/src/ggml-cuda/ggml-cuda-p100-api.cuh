@@ -30,17 +30,10 @@ static void ggml_backend_cuda_ar_rank_run(void * c, int rank, ggml_backend_t bac
     ggml_cuda_ar_rank_reduce((ggml_cuda_ar_rank_ctx *) c, rank, ctx->stream(), t);
 }
 
-// per-pass timer / A/B switch hooks for the meta backend (pass-timer.cu)
 static void ggml_backend_cuda_lru_pass(ggml_backend_t backend, int k) {
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(ctx->device);
     ggml_cuda_lru_stash_pass(*ctx, k);
-}
-
-static void ggml_backend_cuda_pass_mark(ggml_backend_t backend, int k) {
-    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
-    ggml_cuda_set_device(ctx->device);
-    ggml_cuda_pass_mark(ctx->device, ctx->stream(), k);
 }
 
 static bool ggml_backend_cuda_ar_rank_can_norm(void * c, const ggml_tensor * t) {

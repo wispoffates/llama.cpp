@@ -186,44 +186,6 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
-// LLAMA_MOE_TRACE=<file> (2026-10-13, expert-cache Phase 0): when no other eval callback is set, append every MoE routing
-// decision to <file>: for each "ffn_moe_topk-<il>" (I32 [k, n_tokens]) and "ffn_moe_weights_norm-<il>" / "ffn_moe_weights-<il>"
-// (F32) tensor one record: char[4] "MOET", int32 il, int32 kind (0 = expert ids, 1 = weights), int32 ne0, int32 ne1, then the data.
-// Observing these tensors makes the scheduler split and sync at each one: slower, but the routing is unchanged.
-namespace {
-struct llama_moe_trace {
-    FILE * f = nullptr;
-    std::mutex mtx;
-    std::vector<uint8_t> buf;
-};
-static int llama_moe_trace_kind(const char * name) {
-    if (strncmp(name, "ffn_moe_topk-", 13) == 0) return 0;
-    if (strncmp(name, "ffn_moe_weights_norm-", 21) == 0) return 1;
-    if (strncmp(name, "ffn_moe_pred-", 13) == 0) return 2;   // lookahead: predicted ids for layer <il>
-    return -1;
-}
-static bool llama_moe_trace_cb(struct ggml_tensor * t, bool ask, void * ud) {
-    const int kind = llama_moe_trace_kind(t->name);
-    if (ask) {
-        return kind >= 0;
-    }
-    if (kind < 0) {
-        return true;
-    }
-    auto * tr = (llama_moe_trace *) ud;
-    const char * dash = strrchr(t->name, '-');
-    const int32_t hdr[4] = { dash ? (int32_t) atoi(dash + 1) : -1, kind, (int32_t) t->ne[0], (int32_t) t->ne[1] };
-    const size_t nb = ggml_nbytes(t);
-    std::lock_guard<std::mutex> lock(tr->mtx);
-    tr->buf.resize(nb);
-    ggml_backend_tensor_get(t, tr->buf.data(), 0, nb);
-    fwrite("MOET", 1, 4, tr->f);
-    fwrite(hdr, sizeof(int32_t), 4, tr->f);
-    fwrite(tr->buf.data(), 1, nb, tr->f);
-    fflush(tr->f);
-    return true;
-}
-}
 static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
     /*.name             =*/ "direct depthwise conv",
@@ -304,20 +266,6 @@ llama_context::llama_context(
 
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
-
-    if (cparams.cb_eval == nullptr) {
-        if (const char * path = getenv("LLAMA_MOE_TRACE")) {
-            static llama_moe_trace trace;   // one trace per process; every context appends to it
-            if (trace.f == nullptr) {
-                trace.f = fopen(path, "ab");
-            }
-            if (trace.f != nullptr) {
-                cparams.cb_eval           = llama_moe_trace_cb;
-                cparams.cb_eval_user_data = &trace;
-                LLAMA_LOG_WARN("%s: LLAMA_MOE_TRACE: appending MoE routing to %s\n", __func__, path);
-            }
-        }
-    }
 
     cparams.ctx_other = nullptr;
 
@@ -2221,7 +2169,6 @@ bool llama_context::set_adapter_cvec(
 }
 
 
-#include "llama-context-p100-timing.h"
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     // [TAG_PIPELINE_RESERVE] with pipeline parallelism, reserve the worst-case graph of sched_reserve again after a different graph
@@ -2280,14 +2227,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    const bool    gt_on = llama_graph_timing_on();
-    const int64_t gt_t0 = gt_on ? ggml_time_us() : 0;
-    int64_t gt_built = gt_t0, gt_alloc = gt_t0;
-    bool    gt_reused = false;
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
-        gt_reused = true;
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
@@ -2322,9 +2264,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (gt_on) {
-            gt_built = ggml_time_us();
-        }
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
@@ -2333,9 +2272,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
-        }
-        if (gt_on) {
-            gt_alloc = ggml_time_us();
         }
 
         gf_res_prev_active = res;
@@ -2355,11 +2291,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    const int64_t gt_in = gt_on ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
-    if (gt_on) {
-        llama_graph_timing_add(this, ubatch.n_tokens, gt_reused, gt_t0, gt_built, gt_alloc, gt_in, ggml_time_us());
-    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;

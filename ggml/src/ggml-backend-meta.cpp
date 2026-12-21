@@ -2148,17 +2148,7 @@ struct ggml_backend_meta_context {
         // one GPU at 100 %, the other idle (Kmic-68 OPTLOG 352, 11-22). With both halves enqueued first, the peer GPU always
         // gets there without host help. GGML_META_AR_FENCE=0 disables (measurement only).
         bool ar_fence = true;
-        // GGML_META_AR_STATS=1: per-rank counts printed at teardown (fused AllReduce, + norm chain, peer copy + ADD)
-        bool                 stats = false;
-        std::atomic<int64_t> n_ar{0}, n_ar_norm{0}, n_copy{0};
-        // per-pass timer / A/B switch (GGML_CUDA_PASS_TIMER / GGML_CUDA_PASS_AB, exp/passtimer): begin before the pass, a mark on
-        // each device thread before its first and after its last launch, end once both have issued
-        void (*pass_begin)(int sig, int n_out, int n_pos) = nullptr;
-        void (*pass_mark)(ggml_backend_t backend, int k)  = nullptr;
-        void (*pass_end)()                                = nullptr;
         void (*lru_pass)(ggml_backend_t backend, int k)   = nullptr;   // per device: k = 0 before it issues a pass, 1 after
-        uint64_t pass_uid   = 0;
-        int      pass_n_out = 0, pass_n_pos = -1;
 
         static inline void cpu_relax() {
 #if defined(__x86_64__) || defined(__i386__)
@@ -2302,7 +2292,6 @@ struct ggml_backend_meta_context {
             if (env_spin != nullptr) {
                 disp.spin_us = atoll(env_spin);
             }
-            disp.stats = getenv("GGML_META_AR_STATS") != nullptr && atoi(getenv("GGML_META_AR_STATS")) != 0;
             disp.ar_fence = getenv("GGML_META_AR_FENCE") == nullptr || atoi(getenv("GGML_META_AR_FENCE")) != 0;
             const char * env_ar = getenv("GGML_META_AR");
             if (env_ar == nullptr || atoi(env_ar) != 0) {
@@ -2329,17 +2318,6 @@ struct ggml_backend_meta_context {
             {
                 ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
                 disp.lru_pass = (void (*)(ggml_backend_t, int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_lru_pass");
-                auto pass_active = (bool (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_pass_active");
-                if (pass_active != nullptr && pass_active()) {
-                    disp.pass_begin = (void (*)(int, int, int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_pass_begin");
-                    disp.pass_mark  = (void (*)(ggml_backend_t, int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_pass_mark");
-                    disp.pass_end   = (void (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_pass_end");
-                    if (disp.pass_begin == nullptr || disp.pass_mark == nullptr || disp.pass_end == nullptr) {
-                        disp.pass_begin = nullptr;
-                        disp.pass_mark  = nullptr;
-                        disp.pass_end   = nullptr;
-                    }
-                }
             }
             disp.worker  = std::thread([this] { disp.worker_loop(); });
             fprintf(stderr, "%s: threaded dispatch: one host thread per device (GGML_META_THREADS=0 to disable), AllReduce: %s\n", name.c_str(),
@@ -2356,10 +2334,6 @@ struct ggml_backend_meta_context {
             }
             disp.cv.notify_all();
             disp.worker.join();
-            if (disp.stats) {
-                fprintf(stderr, "%s: AllReduce stats (both ranks): in-kernel %lld (+ norm chain %lld), peer copy + ADD %lld\n", name.c_str(),
-                        (long long) disp.n_ar.load(), (long long) disp.n_ar_norm.load(), (long long) disp.n_copy.load());
-            }
             if (disp.ar != nullptr) {
                 disp.ar_destroy(disp.ar);
             }
@@ -2572,51 +2546,7 @@ static bool meta_match_ar_norm(const ggml_cgraph * g, const ggml_tensor * ar, me
     return true;
 }
 
-// p100-series (phase GRT, 12-08): GGML_META_TIMING=1 -> host time of meta graph_compute, split into the subgraph rebuild (simple
-// tensors + split states / subgraph boundaries / per-device cgraphs) and the rest, per call kind (rebuilt / reused), printed every
-// 500 rebuilds to stderr. Measures what a verify-width change costs in this backend.
-struct meta_timing {
-    uint64_t n_reb = 0, n_reuse = 0;
-    double   t_map = 0, t_split = 0, t_cg = 0, t_total_reb = 0, t_total_reuse = 0;   // ms
-};
-static bool meta_timing_on() {
-    static const bool on = [] { const char * e = getenv("GGML_META_TIMING"); return e != nullptr && atoi(e) != 0; }();
-    return on;
-}
-static std::map<const void *, meta_timing> g_meta_timing;   // per meta backend (the main and the MTP draft context have their own)
-static thread_local int64_t g_meta_t_map = 0, g_meta_t_split = 0, g_meta_t_cg = 0;
-static thread_local bool    g_meta_rebuilt = false;
-
-static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t backend, struct ggml_cgraph * cgraph);
-
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
-    if (!meta_timing_on()) {
-        return ggml_backend_meta_graph_compute_impl(backend, cgraph);
-    }
-    g_meta_rebuilt = false;
-    g_meta_t_map = g_meta_t_split = g_meta_t_cg = 0;
-    const int64_t t0 = ggml_time_us();
-    const ggml_status st = ggml_backend_meta_graph_compute_impl(backend, cgraph);
-    const double dt = (ggml_time_us() - t0) / 1000.0;
-    meta_timing & T = g_meta_timing[backend];
-    if (g_meta_rebuilt) {
-        T.n_reb++;
-        T.t_total_reb += dt;
-        T.t_map += g_meta_t_map / 1000.0; T.t_split += g_meta_t_split / 1000.0; T.t_cg += g_meta_t_cg / 1000.0;
-        if (T.n_reb % 500 == 0) {
-            fprintf(stderr, "meta-timing %p: %llu rebuilt calls: host %.3f ms avg (simple tensors %.3f, subgraph split %.3f, per-device "
-                    "cgraphs %.3f); %llu reused calls: host %.3f ms avg; graph %d nodes\n",
-                    (const void *) backend, (unsigned long long) T.n_reb, T.t_total_reb / T.n_reb, T.t_map / T.n_reb, T.t_split / T.n_reb, T.t_cg / T.n_reb,
-                    (unsigned long long) T.n_reuse, T.n_reuse ? T.t_total_reuse / T.n_reuse : 0.0, cgraph->n_nodes);
-        }
-    } else {
-        T.n_reuse++;
-        T.t_total_reuse += dt;
-    }
-    return st;
-}
-
-static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
@@ -2636,10 +2566,7 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         assert(needs_rebuild);
     }
 
-    int64_t t_rb0 = 0, t_rb1 = 0, t_rb2 = 0;
     if (needs_rebuild) {
-        g_meta_rebuilt = true;
-        t_rb0 = ggml_time_us();
         std::set<ggml_backend_buffer_t> used_buffers;
         for (int i = 0; i < cgraph->n_leafs; i++) {
             if (ggml_backend_buffer_is_meta(cgraph->leafs[i]->buffer)) {
@@ -2680,7 +2607,6 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 GGML_ASSERT(bcj.nodes[i]);
             }
         }
-        t_rb1 = ggml_time_us();
 
         {
             // the split only needs each tensor's axis (GRX 12-08: memoising it in a map was SLOWER than the meta cache's own lookup once
@@ -2902,7 +2828,6 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
 
         backend_ctx->uid         = cgraph->uid;
         backend_ctx->n_subgraphs = n_subgraphs;
-        t_rb2 = ggml_time_us();
 
         if (max_tmp_size > backend_ctx->max_tmp_size) {
             for (size_t j = 0; j < n_backends; j++) {
@@ -2961,8 +2886,6 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 cgraph_ij->uid = ggml_graph_next_uid();
             }
         }
-        const int64_t t_rb3 = ggml_time_us();
-        g_meta_t_map = t_rb1 - t_rb0; g_meta_t_split = t_rb2 - t_rb1; g_meta_t_cg = t_rb3 - t_rb2;
     }
 
     size_t iga = 0; // i graph aux
@@ -3119,21 +3042,6 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
         //   wait on ours) -> [barrier B: both pulls enqueued before either in-place ADD overwrites its partial] -> ADD(i) -> ...
         // The receive buffer alternates by parity: the peer's copy(i) runs after its wait on our copy-out(i - 1), which our stream
         // issues after ADD(i - 2) -- the last reader of recv[i % 2]. Each device uses its own slice of the aux node / graph pools.
-        auto & pd = backend_ctx->disp;
-        if (pd.pass_begin != nullptr) {
-            if (cgraph->uid == 0 || cgraph->uid != pd.pass_uid) {
-                pd.pass_uid   = cgraph->uid;
-                pd.pass_n_out = cgraph->n_nodes > 0 ? (int) cgraph->nodes[cgraph->n_nodes - 1]->ne[1] : 0;
-                pd.pass_n_pos = -1;
-                for (int i = 0; i < cgraph->n_leafs; i++) {
-                    if (strstr(cgraph->leafs[i]->name, "inp_pos") != nullptr) {   // also the scheduler's copy "<backend>#inp_pos#0"
-                        pd.pass_n_pos = (int) cgraph->leafs[i]->ne[0];
-                        break;
-                    }
-                }
-            }
-            pd.pass_begin(cgraph->n_nodes, pd.pass_n_out, pd.pass_n_pos);
-        }
         const size_t n_sub = backend_ctx->n_subgraphs;
         const size_t ms    = backend_ctx->max_subgraphs;
         auto run = [&](const size_t j) -> ggml_status {
@@ -3154,9 +3062,6 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
             };
             if (backend_ctx->disp.lru_pass != nullptr) {
                 backend_ctx->disp.lru_pass(me.backend, 0);
-            }
-            if (backend_ctx->disp.pass_mark != nullptr) {
-                backend_ctx->disp.pass_mark(me.backend, 0);
             }
             int skip = 0; // leading nodes of subgraph i already computed by the previous AllReduce kernel
             for (size_t i = 0; i < n_sub; i++) {
@@ -3196,22 +3101,13 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                             meta_match_ar_norm(me.cgraphs[i + 1].cgraph_main, node_dst, m, backend_ctx->disp.ar_norm_add_first)) {
                         backend_ctx->disp.ar_run_norm(backend_ctx->disp.ar, (int) j, me.backend, node_dst, m.res, m.x_out, m.w, m.add2, m.y, m.eps);
                         skip = m.skip;
-                        if (backend_ctx->disp.stats) {
-                            backend_ctx->disp.n_ar_norm++;
-                        }
                     } else {
                         backend_ctx->disp.ar_run(backend_ctx->disp.ar, (int) j, me.backend, node_dst);
-                    }
-                    if (backend_ctx->disp.stats) {
-                        backend_ctx->disp.n_ar++;
                     }
                     if (backend_ctx->disp.ar_fence) {
                         backend_ctx->disp.barrier();   // both halves enqueued before either thread issues more (see ar_fence)
                     }
                     continue;
-                }
-                if (backend_ctx->disp.stats) {
-                    backend_ctx->disp.n_copy++;
                 }
                 backend_ctx->disp.barrier(); // A
 
@@ -3241,19 +3137,12 @@ static enum ggml_status ggml_backend_meta_graph_compute_impl(ggml_backend_t back
                 st = ggml_backend_graph_compute_async(me.backend, g);
                 GGML_ASSERT(st == GGML_STATUS_SUCCESS);
             }
-            if (backend_ctx->disp.pass_mark != nullptr) {
-                backend_ctx->disp.pass_mark(me.backend, 1);
-            }
             if (backend_ctx->disp.lru_pass != nullptr) {
                 backend_ctx->disp.lru_pass(me.backend, 1);
             }
             return GGML_STATUS_SUCCESS;
         };
-        const ggml_status st_run = backend_ctx->disp.run(run);
-        if (pd.pass_end != nullptr) {
-            pd.pass_end();
-        }
-        return st_run;
+        return backend_ctx->disp.run(run);
     }
 
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
