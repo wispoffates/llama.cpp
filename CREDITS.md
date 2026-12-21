@@ -20,7 +20,7 @@ Commits written by the maintainer with AI help carry an `Assisted-by:` trailer.
 | [sacroferno/llama-cpp-nodp4a-opt](https://github.com/sacroferno/llama-cpp-nodp4a-opt) | the graph-allocator re-plan when a node's output flag changes after planning (patch 01, adapted) | MIT |
 | drrros, [ggml-org/llama.cpp#29963](https://github.com/ggml-org/llama.cpp/pull/29963) | pipeline parallelism with MoE experts in host memory | MIT |
 | wrj97, [ggml-org/llama.cpp#29509](https://github.com/ggml-org/llama.cpp/pull/29509) | draft KV kept out of context checkpoints | MIT |
-| shootingsyh, [ggml-org/llama.cpp#34770](https://github.com/ggml-org/llama.cpp/pull/34770) | the reserve-time KV pool estimate counting streams instead of sequences under a unified KV cache (since v5.57, cherry-picked with their authorship) | MIT |
+| shootingsyh, [ggml-org/llama.cpp#34770](https://github.com/ggml-org/llama.cpp/pull/34770) | the reserve-time KV pool estimate counting streams instead of sequences under a unified KV cache (carried v5.57-v5.59 with their authorship; since v5.60 upstream's #34964 k-pool bound covers it) | MIT |
 | 3219378872, [ggml-org/llama.cpp#33707](https://github.com/ggml-org/llama.cpp/pull/33707) | the SIGMOID -> SCALE -> DSV4_HC_POST fusion for Qwen4 files with merged `hc_*_down_inject` (ported in v5.51; merged upstream since v5.52's base, the series keeps its `GGML_CUDA_HC_FUSE` bit-1 switch) | MIT |
 | other open upstream PRs | carried until merged, each with its original author and PR number in the message | MIT |
 
