@@ -103,7 +103,6 @@ struct llama_cross {
 };
 
 struct llm_graph_params;
-struct llama_moe_lru;
 
 //
 // llm_graph_input
@@ -908,7 +907,6 @@ struct llm_graph_params {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
-    llama_moe_lru * lru = nullptr;
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
@@ -1197,12 +1195,6 @@ struct llm_graph_context {
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     const llm_graph_cb & cb_func;
-
-    llama_moe_lru * lru = nullptr;
-
-    // LRU_ASSEMBLE nodes created one pooled layer ahead (build_moe_ffn of the previous layer), so the backend can assemble
-    // them on a side stream while that layer and the next attention compute: layer -> {gate, up, down}
-    mutable std::map<int, std::array<ggml_tensor *, 3>> lru_asm_ahead;
 
     llm_graph_result * res;
 

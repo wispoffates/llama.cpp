@@ -868,7 +868,6 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 #endif // defined(GGML_USE_VMM)
 
 
-#include "ggml-cuda-lend.cuh"
 
 // Debug pool for NVIDIA compute-sanitizer, e.g.
 // `GGML_CUDA_POOL_DEBUG=1 compute-sanitizer --tool memcheck ./build/bin/test-backend-ops -b CUDA0`
@@ -1052,50 +1051,7 @@ static std::atomic<int> ggml_cuda_lock_counter;
 #include "ggml-cuda-ib.cuh"
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
-    {
-        std::lock_guard<std::mutex> lock(ggml_cuda_ctx_reg_mtx);
-        ggml_cuda_ctx_reg.erase(std::remove(ggml_cuda_ctx_reg.begin(), ggml_cuda_ctx_reg.end(), this), ggml_cuda_ctx_reg.end());
-    }
-    ggml_cuda_lru_stash_worker_stop(*this);
     ggml_cuda_ib_free(*this);
-    delete (ggml_cuda_lru_mirror *) lru_mirror;
-    if (lru_wb_stream != nullptr) {
-        ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaStreamSynchronize(lru_wb_stream));
-        CUDA_CHECK(cudaStreamDestroy(lru_wb_stream));
-        CUDA_CHECK(cudaEventDestroy(lru_wb_event));
-        CUDA_CHECK(cudaEventDestroy(lru_fill_event));
-    }
-    if (lru_staging != nullptr) {
-        ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaFree(lru_staging));
-    }
-    if (lru_stash_ctl != nullptr) {   // the flushes ran on lru_wb_stream (synchronized above)
-        ggml_cuda_set_device(device);
-        if (lru_stash_ce_pending) {    // copy-engine mode: the last pass's victims are still in the ring
-            ggml_cuda_lru_stash_flush_ce(*this);
-            CUDA_CHECK(cudaStreamSynchronize(lru_wb_stream));
-        }
-        CUDA_CHECK(cudaFree(lru_stash_ctl));
-        if (lru_stash_rec != nullptr) {
-            if (lru_stash_hsnap != nullptr) {
-                CUDA_CHECK(cudaFreeHost(lru_stash_rec));
-            } else {
-                CUDA_CHECK(cudaFree(lru_stash_rec));
-            }
-            CUDA_CHECK(cudaFree(lru_stash));
-        }
-        if (lru_stash_hsnap != nullptr) {
-            CUDA_CHECK(cudaFreeHost(lru_stash_hsnap));
-            CUDA_CHECK(cudaEventDestroy(lru_stash_ce_event));
-        }
-        CUDA_CHECK(cudaEventDestroy(lru_stash_main_event));
-        CUDA_CHECK(cudaEventDestroy(lru_stash_event));
-    }
-    if (lru_counter != nullptr) {
-        ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaFree(lru_counter));
-    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         if (mmvq_q8_1_ptr[i] != nullptr) {
             ggml_cuda_set_device(i);
@@ -1109,15 +1065,6 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
-    }
-    if (lru_stream != nullptr) {
-        ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaStreamSynchronize(lru_stream));
-        CUDA_CHECK(cudaStreamDestroy(lru_stream));
-        CUDA_CHECK(cudaEventDestroy(lru_fork_event));
-        for (int i = 0; i < LRU_MAX_PENDING; ++i) {
-            CUDA_CHECK(cudaEventDestroy(lru_events[i]));
-        }
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -1235,9 +1182,7 @@ struct ggml_backend_cuda_buffer_context {
             CUDA_CHECK(cudaStreamDestroy(staged_stream));
         }
 #endif // GGML_USE_HIP
-        if (!ggml_cuda_lend_free(dev_ptr)) {
-            CUDA_CHECK(cudaFree(dev_ptr));
-        }
+        CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
 
@@ -1538,17 +1483,7 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
     ggml_cuda_set_device(buft_ctx->device);
 
     void * dev_ptr;
-    cudaError_t err = cudaErrorNotSupported;
-    if (ggml_cuda_lend_alloc_on.load() && size > 0) {   // p100-series (phase LND): lendable expert-pool memory
-        err = ggml_cuda_lend_malloc(&dev_ptr, size, buft_ctx->device);
-        if (err != cudaSuccess) {
-            GGML_LOG_WARN("%s: lendable allocation of %.2f MiB on device %d failed (%s), using cudaMalloc\n", __func__,
-                          size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
-        }
-    }
-    if (err != cudaSuccess) {
-        err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
-    }
+    cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
@@ -2100,92 +2035,6 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
     return &ggml_backend_cuda_buffer_type_host;
 }
 
-#include "ggml-cuda-lru.cuh"
-
-// p100-series: prefill copy/compute overlap for LRU_ASSEMBLE (GGML_CUDA_LRU_ASYNC=0: on the main stream). The side stream gets
-// a narrow grid (GGML_CUDA_LRU_ASYNC_GX, default 4 blocks per expert): zero-copy reads need only a few warps in flight to fill
-// PCIe, and every SM the assembly takes is one the overlapped compute does not get.
-static bool ggml_cuda_lru_async_enabled() {
-    // opt-in (FZD: no gain; useful only with LLAMA_MOE_LRU_PREFETCH=1)
-    static const bool on = [] { const char * e = getenv("GGML_CUDA_LRU_ASYNC"); return e != nullptr && atoi(e) != 0; }();
-    return on;
-}
-
-static int ggml_cuda_lru_async_gx() {
-    static const int gx = [] { const char * e = getenv("GGML_CUDA_LRU_ASYNC_GX"); return e ? std::max(1, atoi(e)) : 4; }();
-    return gx;
-}
-
-static void ggml_cuda_lru_assemble_async(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &cap));
-    int slot = -1;
-    for (int k = 0; k < ggml_backend_cuda_context::LRU_MAX_PENDING && cap == cudaStreamCaptureStatusNone; ++k) {
-        if (ctx.lru_pending[k] == nullptr) {
-            slot = k;
-            break;
-        }
-    }
-    if (slot < 0) {                      // capturing a CUDA graph, or too many in flight: in order on the main stream
-        ggml_cuda_lru_assemble(ctx, dst);
-        return;
-    }
-    if (ctx.lru_stream == nullptr) {
-        ggml_cuda_set_device(ctx.device);
-        CUDA_CHECK(cudaStreamCreateWithFlags(&ctx.lru_stream, cudaStreamNonBlocking));
-        CUDA_CHECK(cudaEventCreateWithFlags(&ctx.lru_fork_event, cudaEventDisableTiming));
-        for (int k = 0; k < ggml_backend_cuda_context::LRU_MAX_PENDING; ++k) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&ctx.lru_events[k], cudaEventDisableTiming));
-        }
-    }
-    CUDA_CHECK(cudaEventRecord(ctx.lru_fork_event, ctx.stream()));
-    CUDA_CHECK(cudaStreamWaitEvent(ctx.lru_stream, ctx.lru_fork_event, 0));
-    if (ggml_cuda_lru_dma_enabled()) {
-        ggml_cuda_lru_assemble_dma(ctx, dst, ctx.lru_stream);   // missing experts by DMA on the side stream, pooled gather on main
-    } else {
-        ggml_cuda_lru_assemble(ctx, dst, ctx.lru_stream, ggml_cuda_lru_async_gx());
-    }
-    CUDA_CHECK(cudaEventRecord(ctx.lru_events[slot], ctx.lru_stream));
-    ctx.lru_pending[slot] = dst;
-    ctx.n_lru_pending++;
-}
-
-// before computing node i (and the nodes a fusion may take with it, at most a few): wait for any pending assembly they read.
-// The window must stay small: the wait lands at the first node whose window reaches the reader, and a wide window (64)
-// moved it to the start of the next layer, halving the overlap (LPF: 32.6 s of GPU idle in a 36K prefill). FZD showed the
-// FZ run 2 mismatch was the slot count, not a race.
-static void ggml_cuda_lru_wait_srcs(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
-    const int last = std::min(cgraph->n_nodes, i + 8);
-    for (int n = i; n < last && ctx.n_lru_pending > 0; ++n) {
-        const ggml_tensor * node = cgraph->nodes[n];
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            const ggml_tensor * src = node->src[j];
-            if (src == nullptr) {
-                continue;
-            }
-            for (int k = 0; k < ggml_backend_cuda_context::LRU_MAX_PENDING; ++k) {
-                const ggml_tensor * p = ctx.lru_pending[k];
-                if (p != nullptr && (src == p || src->view_src == p)) {
-                    CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), ctx.lru_events[k], 0));
-                    ctx.lru_pending[k] = nullptr;
-                    ctx.n_lru_pending--;
-                }
-            }
-        }
-    }
-}
-
-static void ggml_cuda_lru_drain(ggml_backend_cuda_context & ctx) {
-    for (int k = 0; k < ggml_backend_cuda_context::LRU_MAX_PENDING && ctx.n_lru_pending > 0; ++k) {
-        if (ctx.lru_pending[k] != nullptr) {
-            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(ctx.device, 0), ctx.lru_events[k], 0));
-            ctx.lru_pending[k] = nullptr;
-            ctx.n_lru_pending--;
-        }
-    }
-}
-
-
 bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
@@ -2309,19 +2158,6 @@ bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tens
                     break;
                 default:
                     return false;
-            }
-            break;
-        case GGML_OP_LRU_DECIDE:
-            ggml_cuda_lru_decide(ctx, dst);
-            break;
-        case GGML_OP_LRU_FILL:
-            ggml_cuda_lru_fill(ctx, dst);
-            break;
-        case GGML_OP_LRU_ASSEMBLE:
-            if (ggml_cuda_lru_dma_enabled()) {
-                ggml_cuda_lru_assemble_dma(ctx, dst, ctx.stream());
-            } else {
-                ggml_cuda_lru_assemble(ctx, dst);
             }
             break;
         case GGML_OP_GLU:
@@ -2704,24 +2540,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
     ggml_cuda_internal_async_serve(*cuda_ctx);
 
-    ggml_cuda_lru_drain(*cuda_ctx);
-    ggml_cuda_lru_ovl_join(*cuda_ctx);
-    if (cuda_ctx->lru_wb_pending) {
-        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->lru_wb_event, 0));
-        cuda_ctx->lru_wb_pending = false;
-    }
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
-    if (cuda_ctx->lru_stash_ce_pending) {
-        // victim stash, copy-engine mode: the pass has completed -> start the write-back now (the host samples meanwhile),
-        // not at the next pass
-        ggml_cuda_set_device(cuda_ctx->device);
-        if (ggml_cuda_lru_stash_worker_post(*cuda_ctx, *(volatile uint32_t *) cuda_ctx->lru_stash_hsnap)) {
-            cuda_ctx->lru_stash_flushed    = true;
-            cuda_ctx->lru_stash_ce_pending = false;
-        } else {
-            ggml_cuda_lru_stash_flush_ce(*cuda_ctx);
-        }
-    }
 
     GGML_UNUSED(backend);
 }
@@ -3092,17 +2911,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 }
 
-                if (cuda_ctx->n_lru_pending > 0) {
-                    ggml_cuda_lru_wait_srcs(*cuda_ctx, cgraph, i);
-                }
-                if (cuda_ctx->lru_ovl_active) {
-                    ggml_cuda_lru_ovl_guard(*cuda_ctx, cgraph, i);
-                }
-                if (node->op == GGML_OP_LRU_ASSEMBLE && ggml_cuda_lru_async_enabled()) {
-                    ggml_cuda_lru_assemble_async(*cuda_ctx, node);
-                    continue;
-                }
-
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
@@ -3151,12 +2959,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     try_launch_concurrent_event(node);
                }
             }
-            // pending LRU assemblies are NOT drained here: the meta backend computes one device graph in several calls (one
-            // per AllReduce step), and a prefetched assembly is consumed a few calls later (its reader waits for it)
-            // an overlapped LRU fill is consumed by the expert matvec of the same layer = the same call; join here so no fill
-            // outlives its graph call (readers outside this backend never see a half-filled pool)
-            ggml_cuda_lru_ovl_join(*cuda_ctx);
-
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
 
@@ -3908,10 +3710,6 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     return false;
             }
             break;
-        case GGML_OP_LRU_DECIDE:
-        case GGML_OP_LRU_FILL:
-        case GGML_OP_LRU_ASSEMBLE:
-            return true;
         case GGML_OP_GLU:
             switch (ggml_get_glu_op(op)) {
                 case GGML_GLU_OP_REGLU:
@@ -4628,23 +4426,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_ar_rank_run_norm") == 0) {
         return (void *)ggml_backend_cuda_ar_rank_run_norm;
     }
-    if (strcmp(name, "ggml_backend_lru_pass") == 0) {
-        return (void *) ggml_backend_cuda_lru_pass;
-    }
     if (strcmp(name, "ggml_backend_cuda_copy_batch") == 0) {
         return (void *) ggml_backend_cuda_copy_batch;
     }
     if (strcmp(name, "ggml_backend_input_batch") == 0) {
         return (void *) ggml_backend_cuda_input_batch;
-    }
-    if (strcmp(name, "ggml_backend_cuda_lend") == 0) {
-        return (void *) ggml_backend_cuda_lend;
-    }
-    if (strcmp(name, "ggml_backend_cuda_lend_alloc") == 0) {
-        return (void *) ggml_backend_cuda_lend_alloc;
-    }
-    if (strcmp(name, "ggml_backend_cuda_lend_bytes") == 0) {
-        return (void *) ggml_backend_cuda_lend_bytes;
     }
 #ifdef GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {
@@ -4736,10 +4522,6 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
     if (ctx == nullptr) {
         GGML_LOG_ERROR("%s: failed to allocate context\n", __func__);
         return nullptr;
-    }
-    {
-        std::lock_guard<std::mutex> lock(ggml_cuda_ctx_reg_mtx);
-        ggml_cuda_ctx_reg.push_back(ctx);
     }
 
     ggml_backend_t cuda_backend = new ggml_backend {

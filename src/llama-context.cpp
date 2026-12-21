@@ -680,17 +680,6 @@ llama_context::llama_context(
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
-        if (model.moe_lru_slots() > 0) {
-            std::vector<ggml_backend_t> lru_backends;
-            for (const auto & b : backends) {
-                ggml_backend_dev_t d = ggml_backend_get_device(b.get());
-                if (d && llama_moe_lru::backend_supports(d)) {
-                    lru_backends.push_back(b.get());
-                }
-            }
-            lru = model.create_moe_lru(lru_backends);
-        }
-
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -720,9 +709,6 @@ llama_context::~llama_context() {
     ple_cancel.store(true);
     if (ple_warm.joinable()) {
         ple_warm.join();
-    }
-    if (lru) {
-        lru->log_final_stats();
     }
 
     // wait for any pending asynchronous copies into the output buffers before they are freed
@@ -2191,35 +2177,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
-    // p100-series (phase LND): the expert-cache pools lend their VRAM to large prompt batches and take it back before any batch
-    // that may decide (devices idle at both transitions)
-    if (lru && gtype == ctx_type_to_graph_type(cparams.ctx_type)) {   // GGML_CUDA_LEND_LOG: slow gaps between ubatches
-        static const bool gap_log = [] { const char * e = getenv("GGML_CUDA_LEND_LOG"); return e != nullptr && atoi(e) != 0; }();
-        static int64_t t_prev = 0;
-        static uint32_t n_prev = 0;
-        const int64_t now = ggml_time_us();
-        if (gap_log && t_prev > 0 && now - t_prev > 1500000) {
-            LLAMA_LOG_WARN("%s: %.0f ms since the previous %u-token ubatch started (lent %d), now %u tokens\n", __func__,
-                           (now - t_prev) / 1000.0, n_prev, (int) lru->lent(), ubatch.n_tokens);
-        }
-        t_prev = now;
-        n_prev = ubatch.n_tokens;
-    }
-    if (lru && lru->lend_enabled() && gtype == ctx_type_to_graph_type(cparams.ctx_type)) {
-        const bool want = (int) ubatch.n_tokens > lru->lend_min();
-        if (want != lru->lent()) {
-            static const bool lend_log = [] { const char * e = getenv("GGML_CUDA_LEND_LOG"); return e != nullptr && atoi(e) != 0; }();
-            const int64_t t0 = ggml_time_us();
-            ggml_backend_sched_synchronize(sched.get());
-            const int64_t t1 = ggml_time_us();
-            lru->set_lent(want);
-            if (lend_log) {
-                LLAMA_LOG_WARN("%s: %s at a %u-token ubatch: sched sync %.1f ms, transition %.1f ms\n", __func__,
-                               want ? "lend" : "return", ubatch.n_tokens, (t1 - t0) / 1000.0, (ggml_time_us() - t1) / 1000.0);
-            }
-        }
-    }
-
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -3441,9 +3398,6 @@ uint32_t llama_context::graph_max_nodes() const {
         res *= 4;
     }
 
-    if (lru) {
-        res += lru->n_pooled() * llama_moe_lru::NODES_PER_LAYER;
-    }
     return res;
 }
 
@@ -3615,7 +3569,6 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
-        /*.lru         =*/ lru.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
