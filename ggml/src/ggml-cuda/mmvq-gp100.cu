@@ -998,7 +998,7 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_q6_K_nc(
 // half n = t/4 and positions l = 8*(t%4)..+7 of the four 32-runs of that half. q + 4 (0..7) is used as a
 // subnormal half; the -4 is removed in fp32 with the per-16 sums, once per sub-block (even thread of a pair).
 template <int R, bool GLU>
-static __global__ void __launch_bounds__(128) gp100_mmvq_q3_K(
+static __device__ __forceinline__ void gp100_mmvq_q3_K_impl(
         const void * __restrict__ vW, const void * __restrict__ vG, const half * __restrict__ y, const float2 * __restrict__ ys, const float * __restrict__ s16,
         float * __restrict__ dst, const int nrows, const int nsb, const int stride_row) {
 #if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
@@ -1122,6 +1122,41 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_q3_K(
     GGML_UNUSED_VARS(vW, vG, y, ys, s16, dst, nrows, nsb, stride_row);
     NO_DEVICE_CODE;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+}
+
+template <int R, bool GLU>
+static __global__ void __launch_bounds__(128) gp100_mmvq_q3_K(
+        const void * __restrict__ vW, const void * __restrict__ vG, const half * __restrict__ y, const float2 * __restrict__ ys, const float * __restrict__ s16,
+        float * __restrict__ dst, const int nrows, const int nsb, const int stride_row) {
+    gp100_mmvq_q3_K_impl<R, GLU>(vW, vG, y, ys, s16, dst, nrows, nsb, stride_row);
+}
+
+// MUL_MAT_ID form of gp100_mmvq_q3_K (see gp100_mmvq_q6_K_id)
+template <int R, bool GLU, bool MT = false>
+static __global__ void __launch_bounds__(128) gp100_mmvq_q3_K_id(
+        const char * __restrict__ vW, const char * __restrict__ vG, const half * __restrict__ y, const float2 * __restrict__ ys,
+        const float * __restrict__ s16, float * __restrict__ dst, const int32_t * __restrict__ ids, const int nrows, const int nsb,
+        const int stride_row, const int64_t nb02, const int ncols_y, const int64_t stride_dst, const gp100_id_mt mt) {
+    int e = blockIdx.y, tk = 0;
+    if constexpr (MT) {
+        tk  = blockIdx.y / mt.n_used;
+        e   = blockIdx.y - tk * mt.n_used;
+        ids += tk * mt.ids_s1;
+        dst += tk * mt.dst_s2;
+    }
+    if (ids[e] < 0) {
+        if (blockIdx.x == 0) {
+            for (int i = threadIdx.x; i < nrows; i += blockDim.x) {
+                dst[e * stride_dst + i] = 0.0f;
+            }
+        }
+        return;
+    }
+    const int64_t off = (int64_t) ids[e] * nb02;
+    const int     c   = e % ncols_y + tk * ncols_y;
+    const int     K   = nsb * QK_K;
+    gp100_mmvq_q3_K_impl<R, GLU>(vW + off, GLU ? vG + off : nullptr, y + (int64_t) c * K, ys + (int64_t) c * (K / 32),
+                                 s16 + (int64_t) c * (K / 16), dst + e * stride_dst, nrows, nsb, stride_row);
 }
 
 // Blocks of 32 weights with one fp16 scale: Q8_0 (34 bytes) and IQ4_NL (18 bytes). For K % 256 == 0 a row
@@ -1769,8 +1804,10 @@ bool ggml_cuda_gp100_mmvq_id_supported(const int cc, const ggml_tensor * src0, c
     // Q6_K only for short K: 8 of 256 experts, one token, us/run ours -> this: 512x2048 (ffn_down) 41.6 -> 35.5,
     // 2048x512 (ffn_up/gate) 22.4 -> 26.2. GGML_CUDA_HYBRID_ID_Q6K=0 keeps every Q6_K expert on ours.
     static const bool q6k = [] { const char * e = getenv("GGML_CUDA_HYBRID_ID_Q6K"); return !e || e[0] != '0'; }();
+    static const bool q3k = [] { const char * e = getenv("GGML_CUDA_HYBRID_ID_Q3K"); return !e || e[0] != '0'; }();
     const bool q6k_take = q6k && src0->type == GGML_TYPE_Q6_K && src0->ne[0] <= 1024;
-    if (disabled || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && !q6k_take)) {
+    const bool q3k_take = q3k && src0->type == GGML_TYPE_Q3_K;
+    if (disabled || (src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && !q6k_take && !q3k_take)) {
         return false;
     }
     if (fusion) { // only the plain gate/up/SWIGLU fusion: no biases, no scales, no fused shared expert (#29184)
@@ -1794,8 +1831,9 @@ bool ggml_cuda_gp100_mmvq_id_supported(const int cc, const ggml_tensor * src0, c
            ids->nb[0] == sizeof(int32_t) && (src1->ne[2] == 1 || ntok > 1) && src1->ne[3] == 1 &&
            (src1->ne[1] == 1 || src1->ne[1] == n_used) && src1->nb[0] == sizeof(float) &&
            dst->nb[0] == sizeof(float) && src0->ne[3] == 1 && src0->ne[0] % QK_K == 0 &&
-           (src0->nb[1] % 16 == 0 || src0->type == GGML_TYPE_Q6_K) && src0->nb[1] % 2 == 0 && src0->nb[2] % 16 == 0 &&
-           (uintptr_t) src0->data % 16 == 0; // Q6_K rows are staged, so only 2-byte aligned rows are needed
+           (src0->nb[1] % 16 == 0 || src0->type == GGML_TYPE_Q6_K || src0->type == GGML_TYPE_Q3_K) && src0->nb[1] % 2 == 0 &&
+           (src0->nb[2] % 16 == 0 || src0->type == GGML_TYPE_Q3_K) && src0->nb[2] % 2 == 0 &&
+           (uintptr_t) src0->data % 16 == 0; // Q6_K/Q3_K rows are staged, so only 2-byte aligned rows are needed
 }
 
 // MUL_MAT_ID with K = one super-block (Qwen4 routed ffn_down per card under -sm tensor): GGML_CUDA_ID_GS1 = 0 -> GS = 2 (v5.51),
@@ -1818,6 +1856,11 @@ static void gp100_launch_id_mt(const ggml_tensor * src0, const void * G, const h
     // (gp100_id_gs1_mode() != 0)
     static const bool gs_off = [] { const char * e = getenv("GGML_CUDA_HYBRID_ID_GS"); return e && e[0] == '4'; }();
     const int nsb = src0->ne[0] / QK_K;
+    if constexpr (type == GGML_TYPE_Q3_K) {
+        gp100_mmvq_q3_K_id<R, GLU, MT><<<grid, 128, 0, stream>>>((const char *) src0->data, (const char *) G, y, ys, s16, dst,
+            ids, nrows, nsb, src0->nb[1] / ggml_type_size(type), src0->nb[2], ncols_y, stride_dst, mt);
+        return;
+    } else {
     if (nsb == 1 && !gs_off && gp100_id_gs1_mode() != 0) {
         const dim3 grid1((nrows + 16*R - 1) / (16*R), ny);
         if constexpr (type == GGML_TYPE_Q6_K) {
@@ -1851,6 +1894,7 @@ static void gp100_launch_id_mt(const ggml_tensor * src0, const void * G, const h
                 nrows, nsb, src0->nb[1] / ggml_type_size(type), src0->nb[2], ncols_y, stride_dst, mt);
         }
     }
+    }
 }
 
 template <ggml_type type, int R, bool GLU>
@@ -1871,12 +1915,12 @@ static void gp100_dispatch_id(const ggml_tensor * src0, const void * G, const ha
     // same rows-per-warp choice as the dense kernel (expert matrices are small: qwen35moe 512 / 2048 rows)
     const int nrows = src0->ne[1];
     int R = gp100_rows_override(nrows, GLU);
-    if (type == GGML_TYPE_Q6_K) {
+    if (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q3_K) {
         R = R == 0 ? (GLU ? 2 : 4) : std::min(R, GLU ? 2 : 4); // shared staging
     } else if (R == 0) {
         R = nrows < 2048 ? (GLU ? 1 : 2) : (GLU ? 4 : 8);
     }
-    if (src0->ne[0] == QK_K && (gp100_id_gs1_mode() == 2 || (gp100_id_gs1_mode() == 3 && type != GGML_TYPE_Q6_K))) {
+    if (type != GGML_TYPE_Q3_K && src0->ne[0] == QK_K && (gp100_id_gs1_mode() == 2 || (gp100_id_gs1_mode() == 3 && type != GGML_TYPE_Q6_K))) {
         R = std::max(1, R / 2);   // GS = 1 keeps GS = 2's rows per warp and grid
     }
     switch (R) {
@@ -1884,7 +1928,7 @@ static void gp100_dispatch_id(const ggml_tensor * src0, const void * G, const ha
         case 2:  gp100_launch_id<type, 2, GLU>(src0, G, y, ys, s16, dst, ids, n_used, ncols_y, stride_dst, ntok, mt, stream); break;
         case 4:  gp100_launch_id<type, 4, GLU>(src0, G, y, ys, s16, dst, ids, n_used, ncols_y, stride_dst, ntok, mt, stream); break;
         default:
-            if constexpr (type != GGML_TYPE_Q6_K) {
+            if constexpr (type != GGML_TYPE_Q6_K && type != GGML_TYPE_Q3_K) {
                 gp100_launch_id<type, 8, GLU>(src0, G, y, ys, s16, dst, ids, n_used, ncols_y, stride_dst, ntok, mt, stream);
             }
             break;
@@ -1925,6 +1969,10 @@ void ggml_cuda_gp100_mmvq_id(ggml_backend_cuda_context & ctx, const ggml_tensor 
         case GGML_TYPE_Q6_K:
             if (fusion) { gp100_dispatch_id<GGML_TYPE_Q6_K, true >(src0, G, y, ys, s16, dst_d, ids_d, n_used, ncols_y, stride_dst, ntok, mt, stream); }
             else        { gp100_dispatch_id<GGML_TYPE_Q6_K, false>(src0, G, y, ys, s16, dst_d, ids_d, n_used, ncols_y, stride_dst, ntok, mt, stream); }
+            break;
+        case GGML_TYPE_Q3_K:
+            if (fusion) { gp100_dispatch_id<GGML_TYPE_Q3_K, true >(src0, G, y, ys, s16, dst_d, ids_d, n_used, ncols_y, stride_dst, ntok, mt, stream); }
+            else        { gp100_dispatch_id<GGML_TYPE_Q3_K, false>(src0, G, y, ys, s16, dst_d, ids_d, n_used, ncols_y, stride_dst, ntok, mt, stream); }
             break;
         default: GGML_ABORT("unsupported type for the GP100 MUL_MAT_ID path");
     }
