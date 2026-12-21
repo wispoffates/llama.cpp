@@ -1279,13 +1279,6 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_UNARY: {
                 split_state = handle_generic(src_ss, /*scalar_only =*/ false);
             } break;
-            case GGML_OP_LRU_DECIDE: {
-                split_state = handle_generic(src_ss, /*scalar_only =*/ true);
-            } break;
-            case GGML_OP_LRU_FILL:
-            case GGML_OP_LRU_ASSEMBLE: {
-                split_state = src_ss[1];
-            } break;
             case GGML_OP_MAP_CUSTOM1:
             case GGML_OP_MAP_CUSTOM2:
             case GGML_OP_MAP_CUSTOM3:
@@ -2168,7 +2161,6 @@ struct ggml_backend_meta_context {
         // one GPU at 100 %, the other idle (Kmic-68 OPTLOG 352, 11-22). With both halves enqueued first, the peer GPU always
         // gets there without host help. GGML_META_AR_FENCE=0 disables (measurement only).
         bool ar_fence = true;
-        void (*lru_pass)(ggml_backend_t backend, int k)   = nullptr;   // per device: k = 0 before it issues a pass, 1 after
 
         static inline void cpu_relax() {
 #if defined(__x86_64__) || defined(__i386__)
@@ -2334,10 +2326,6 @@ struct ggml_backend_meta_context {
                         disp.ar_run_norm = nullptr;
                     }
                 }
-            }
-            {
-                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
-                disp.lru_pass = (void (*)(ggml_backend_t, int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_lru_pass");
             }
             disp.worker  = std::thread([this] { disp.worker_loop(); });
             fprintf(stderr, "%s: threaded dispatch: one host thread per device (GGML_META_THREADS=0 to disable), AllReduce: %s\n", name.c_str(),
@@ -3106,9 +3094,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
                 return ret;
             };
-            if (backend_ctx->disp.lru_pass != nullptr) {
-                backend_ctx->disp.lru_pass(me.backend, 0);
-            }
             int skip = 0; // leading nodes of subgraph i already computed by the previous AllReduce kernel
             for (size_t i = 0; i < n_sub; i++) {
                 ggml_cgraph * gi = me.cgraphs[i].cgraph_main;
@@ -3182,9 +3167,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 g->n_nodes  = 1;
                 st = ggml_backend_graph_compute_async(me.backend, g);
                 GGML_ASSERT(st == GGML_STATUS_SUCCESS);
-            }
-            if (backend_ctx->disp.lru_pass != nullptr) {
-                backend_ctx->disp.lru_pass(me.backend, 1);
             }
             return GGML_STATUS_SUCCESS;
         };
