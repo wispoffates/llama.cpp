@@ -8,7 +8,6 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
-#include "mmvq-h1.cuh"
 
 #include <cstdint>
 
@@ -464,8 +463,6 @@ struct flash_attn_load_tile_dequant {
                 return;
             }
 
-        // p100-series: the last tile may have fewer than ncols1 mask rows (n_tokens % ncols1 != 0) -> rows past the mask count as
-        // masked, so the scan stays on for every prompt length (#33063 switched it off for partial last tiles instead)
 #pragma unroll
             for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
                 const int i = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
@@ -744,61 +741,10 @@ static __global__ void flash_attn_stream_k_fixup_general(
 }
 
 template <int ncols1>
-void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33, int n_mask_rows);
+void launch_fattn_mask_to_KV_max(const ggml_cuda_kernel_launch_params & params, const half2 * mask, int * KV_max, int iter_k, int64_t s31, uint3 ne33, int64_t s33);
 
 template <int DV>
 void launch_fattn_combine_results(const ggml_cuda_kernel_launch_params & params, const float * parts, const float2 * meta, float * dst, int parallel_blocks);
-
-// p100-series: flash_attn_combine_results for ONE token that also writes the h1 prep of its output (the output projection's fp16
-// activation, mmvq-h1.cu): dst is head-major, each warp writes 32 consecutive values = one h1 block, so the block max is a warp
-// reduction. Same dst values as the plain kernel; the prep is mmvq_h1_prep's arithmetic on them.
-template<int D>
-__launch_bounds__(D, 1)
-static __global__ void flash_attn_combine_results_h1(
-        const float  * __restrict__ VKQ_parts,
-        const float2 * __restrict__ VKQ_meta,
-        float * __restrict__ dst,
-        __half * __restrict__ XH,
-        float * __restrict__ XS,
-        const int parallel_blocks) {
-    const int head = blockIdx.y;
-    const int tid  = threadIdx.x;
-    VKQ_parts += head * parallel_blocks*D;
-    VKQ_meta  += head * parallel_blocks;
-    dst       += head * D;
-
-    extern __shared__ float2 meta[];
-    for (int i = tid; i < 2*parallel_blocks; i += D) {
-        ((float *) meta)[i] = ((const float *)VKQ_meta) [i];
-    }
-    __syncthreads();
-
-    float kqmax = meta[0].x;
-    for (int l = 1; l < parallel_blocks; ++l) {
-        kqmax = max(kqmax, meta[l].x);
-    }
-    float VKQ_numerator   = 0.0f;
-    float VKQ_denominator = 0.0f;
-    for (int l = 0; l < parallel_blocks; ++l) {
-        const float KQ_max_scale = expf(meta[l].x - kqmax);
-        VKQ_numerator   += KQ_max_scale * VKQ_parts[l*D + tid];
-        VKQ_denominator += KQ_max_scale * meta[l].y;
-    }
-    const float v = VKQ_numerator / VKQ_denominator;
-    dst[tid] = v;
-
-    float m = fabsf(v);
-#pragma unroll
-    for (int o = 16; o >= 1; o >>= 1) {
-        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    }
-    const float s = m > 0.0f ? m : 1.0f;
-    const int c = head*D + tid;
-    XH[c] = __float2half(v/s);
-    if ((c & 31) == 0) {
-        XS[c/32] = s;
-    }
-}
 
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
@@ -974,8 +920,7 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    // p100-series: the scan kernel bounds its rows by mask->ne[1], so a partial last tile keeps the scan (upstream: mask->ne[1]/ncols1 >= ntiles_x)
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 &&
+    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -990,7 +935,7 @@ void launch_fattn(
         KV_max.alloc(ne_KV_max);
         ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_KV_max, block_dim_KV_max, 0, main_stream);
         launch_fattn_mask_to_KV_max<ncols1>(launch_params,
-            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33, (int) mask->ne[1]);
+            (const half2 *) mask->data, KV_max.ptr, iter_k, s31, init_fastdiv_values(mask->ne[3]), s33);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1185,18 +1130,9 @@ void launch_fattn(
         const dim3 blocks_num_combine(Q->ne[1], Q->ne[2], Q->ne[3]);
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
-        __half * h1_xh = nullptr;
-        float  * h1_xs = nullptr;
-        if (ctx.fa_h1_dst == KQV && Q->ne[1] == 1 && Q->ne[3] == 1 && DV % 32 == 0 && ggml_is_contiguous(KQV) &&
-                ggml_cuda_mmvq_h1_reserve(ctx, KQV, KQV->ne[0]*KQV->ne[1], &h1_xh, &h1_xs)) {
-            flash_attn_combine_results_h1<DV><<<blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream>>>(
-                dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, h1_xh, h1_xs, parallel_blocks);
-        } else {
-            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
-            launch_fattn_combine_results<DV>(launch_params,
-                dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
-        }
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
+        launch_fattn_combine_results<DV>(launch_params,
+            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
     }
-    ctx.fa_h1_dst = nullptr;
     CUDA_CHECK(cudaGetLastError());
 }
