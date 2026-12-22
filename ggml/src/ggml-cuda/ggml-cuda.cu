@@ -1066,6 +1066,15 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (hw_free_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(hw_free_event));
+    }
+    if (hw_ready_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(hw_ready_event));
+    }
+    if (hw_copy_stream != nullptr) {
+        CUDA_CHECK(cudaStreamDestroy(hw_copy_stream));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -2539,6 +2548,11 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     ggml_cuda_internal_async_serve(*cuda_ctx);
+
+    if (cuda_ctx->hw_prefetch_pending && cuda_ctx->hw_copy_stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->hw_copy_stream));
+        cuda_ctx->hw_prefetch_pending = false;
+    }
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
@@ -4392,6 +4406,59 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 }
 
 
+// p100-series (P3): mark end of previous split on compute stream BEFORE launching current split
+static void ggml_backend_cuda_hw_prefetch_mark(ggml_backend_t backend) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (cuda_ctx->hw_copy_stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->hw_copy_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->hw_free_event, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->hw_ready_event, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(cuda_ctx->hw_free_event, cuda_ctx->stream()));
+}
+
+// p100-series (P3): async host-weight prefetch on a dedicated copy stream overlapped with current split compute
+static bool ggml_backend_cuda_hw_prefetch_start(ggml_backend_t backend, ggml_tensor * dst, const void * src, size_t size) {
+    if (!ggml_backend_is_cuda(backend) || dst == nullptr || src == nullptr || size == 0) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (cuda_ctx->hw_copy_stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->hw_copy_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->hw_free_event, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->hw_ready_event, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->hw_free_event, cuda_ctx->stream()));
+    }
+    if (cuda_ctx->hw_prefetch_pending) {
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->hw_ready_event, 0));
+        cuda_ctx->hw_prefetch_pending = false;
+    }
+    // wait for previous split (marked BEFORE current split launched), then DMA in parallel with current split!
+    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->hw_copy_stream, cuda_ctx->hw_free_event, 0));
+    CUDA_CHECK(cudaMemcpyAsync(dst->data, src, size, cudaMemcpyHostToDevice, cuda_ctx->hw_copy_stream));
+    CUDA_CHECK(cudaEventRecord(cuda_ctx->hw_ready_event, cuda_ctx->hw_copy_stream));
+    cuda_ctx->hw_prefetch_pending = true;
+    return true;
+}
+
+static void ggml_backend_cuda_hw_prefetch_wait(ggml_backend_t backend) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (!cuda_ctx->hw_prefetch_pending) {
+        return;
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->hw_ready_event, 0));
+    cuda_ctx->hw_prefetch_pending = false;
+}
+
 #include "ggml-cuda-p100-api.cuh"
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
@@ -4431,6 +4498,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_input_batch") == 0) {
         return (void *) ggml_backend_cuda_input_batch;
+    }
+    if (strcmp(name, "ggml_backend_hw_prefetch_mark") == 0) {
+        return (void *) ggml_backend_cuda_hw_prefetch_mark;
+    }
+    if (strcmp(name, "ggml_backend_hw_prefetch_start") == 0) {
+        return (void *) ggml_backend_cuda_hw_prefetch_start;
+    }
+    if (strcmp(name, "ggml_backend_hw_prefetch_wait") == 0) {
+        return (void *) ggml_backend_cuda_hw_prefetch_wait;
     }
 #ifdef GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {
