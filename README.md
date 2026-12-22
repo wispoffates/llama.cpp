@@ -5,14 +5,14 @@
 > upstream commits and gated on real P100s (correctness, KL divergence, speed, serving) before each `p100-series-vX.Y` tag.
 > Other GPUs keep upstream's code paths.
 >
-> **Current release: [`p100-series-v5.64`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.64)** (on upstream [`ca717f3052`](https://github.com/ggml-org/llama.cpp/commit/ca717f3052), 2026-12-21; +20 upstream commits picking up `#35314` `mul_mat_small_k` (`-43,874` launches and `-40.7%` vision wall time on NemoChonk Nano), `#35367` meta `graph_optimize` (`-368` Gemma 4 / `-1,372` Qwen 4 launches, superseding our custom meta-forwarding), `#35301` MoE cache warmup, `#35356` mmproj VRAM accounting, `#35378` CUDA internal ops, and `#35142` MMVQ launch simplification; fully gated via G64).
+> **Current release: [`p100-series-v5.65`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.65)** (on upstream [`ca717f3052`](https://github.com/ggml-org/llama.cpp/commit/ca717f3052), 2026-12-22; major NemoChonk Nano `Q3_K_M` long-context prefill & decode overhaul: fixes multi-GPU `borrow_prepare` compute-buffer offset thrashing in `ggml-backend.cpp` (`123× → 33×` refills, `0` warnings), adds GP100 FP16 `gp100_mmvq_q3_K_id` (`-29.5%` on `ffn_up_exps`) + large-dense `gp100_mmvq_q3_K` (`nrows >= 2048`) + `tile_mm<Q3_K>` (`-38%` `Q3_K` prefill compute), and adds async `hw_copy_stream` host-weight prefetch overlapped with compute (`GGML_SCHED_HW_PREFETCH=1`) — lifting 64K cold reload to **324.7 t/s (`220 s`, `+81%` vs `-ub 2048`)**, 32K cold reload to **267.8 t/s (`+41%`)**, and 36-prompt decode median to **30.55–34.99 t/s**; fully gated via G65).
 >
 > - What's in it and how to build: [P100-SERIES.md](P100-SERIES.md)
 > - Measured gains, step by step vs stock llama.cpp (decode up to 1.7x, plus better accuracy): [docs/p100/PERFORMANCE.md](docs/p100/PERFORMANCE.md)
 > - Much of this builds on other people's work: [CREDITS.md](CREDITS.md)
 > - Contributing (AI-written PRs welcome here): [CONTRIBUTING.md](CONTRIBUTING.md)
 >
-> Who wrote the code patches in `p100-series-v5.64` (git authorship; carried commits link their originals):
+> Who wrote the code patches in `p100-series-v5.65` (git authorship; carried commits link their originals):
 >
 > | Author | Patches | What |
 > |---|---|---|

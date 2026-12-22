@@ -383,6 +383,12 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
     `audit` (6/6 `KLD 0.000000`), `det` (4/4 bit-identical), and `par2` (3/3 KLD identical, 3/3 `par2srv` OK) PASS; 5/5 `nvprof`
     censuses clean or improved; NemoChonk `h7v_c65` (`15369 / 14351 MiB`, `nvs-big.png` PASS `32.1 s`, `#35206` rollback
     `cache_n=236`) and Glimmer 1.5 vision PASS (`30.91 t/s`).
+- Since v5.65 (on upstream `ca717f3052`; gate G65):
+  - **Multi-GPU MoE cache borrow fix (`ggml-backend.cpp`):** Allocates `graph->leafs` before pipeline `input_cpy` buffers so borrowed compute-buffer MoE cache banks stay pinned at `offset 0` across `n_tokens ∈ [1..32]` (`123× → 33×` refills, `0` `borrow_prepare` warnings).
+  - **GP100 FP16 `Q3_K` decode & prefill (`mmvq-gp100.cu`, `mmvq.cu`, `tile-mm.cu`):** Adds `gp100_mmvq_q3_K_id` (`-29.5%` on `ffn_up_exps`), enables `gp100_mmvq_q3_K` for large dense matrices (`nrows >= 2048`), and adds `tile_mm<Q3_K>` (`-38%` `Q3_K` prefill compute per token).
+  - **Async host-weight prefetch (`ggml-cuda.cu`, `common-context.cuh`, `ggml-backend.cpp`):** `GGML_SCHED_HW_PREFETCH=1` (default on) pre-allocates the next split's large host weight (`>= 64 MiB`) and DMAs it on a dedicated `hw_copy_stream` overlapped with the current split's GPU compute (`98.7%` hardware overlap on GP100).
+  - **NemoChonk Nano `Q3_K_M` prod config (`-ub 4096 -b 4096 --moe-cache-mib 3600 --moe-cache-cpu-share 0.30`, `GGML_CUDA_TILE_PREP_CACHE=0`, `GGML_SCHED_HW_PREFETCH=1`):** `64K` needle (`71.5K` tok) **`324.7 t/s` (`220 s`, `+81%` vs `-ub 2048`)**, `32K` needle **`267.8 t/s` (`142 s`, `+41%` vs `v5.64`)**, 36-prompt wall `536 s` (`-40 s`), peak VRAM `16,107 / 15,327 MiB`.
+  - **Gate G65:** 12,048/12,048 `test-backend-ops` PASS; `longctx`, `audit` (6/6), `det` (4/4), `par2` (3/3 KLD + 3/3 `par2srv`) PASS; 5/5 `nvprof` censuses clean (`nano` `-8,896` launches); NemoChonk & Glimmer 1.5 vision PASS.
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
