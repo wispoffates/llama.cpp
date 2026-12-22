@@ -58,6 +58,13 @@ template <> struct tile_mm_traits<GGML_TYPE_Q4_K> {
     static constexpr bool aligned = true;
     static constexpr bool flat    = false;
 };
+template <> struct tile_mm_traits<GGML_TYPE_Q3_K> {
+    static constexpr int  UV      = QK_K;   // one superblock, 110 bytes per row: 2-aligned (+2 bytes slack -> 28 words)
+    static constexpr int  RW      = 28;
+    static constexpr int  UB      = sizeof(block_q3_K);
+    static constexpr bool aligned = false;
+    static constexpr bool flat    = true;
+};
 template <> struct tile_mm_traits<GGML_TYPE_Q8_0> {
     static constexpr int  UV      = 4*QK8_0; // four blocks: 136 bytes per row, 4-aligned when the row holds an even number of blocks
     static constexpr int  RW      = 34;
@@ -160,6 +167,23 @@ static __device__ __forceinline__ half2 tile_mm_decode(const unsigned char * rb,
             q1 |= ((qhw >> (8 + s)) & 1) << 4;
         }
         return __floats2half2_rn(d*q0 - dmin, d*q1 - dmin);
+    } else if constexpr (type == GGML_TYPE_Q3_K) {
+        // hmask[32] at 0, qs[64] at 32, scales[12] at 96, d (half) at 108; 16 sub-blocks of 16 with signed 6-bit scales
+        const int h    = st >> 1;
+        const int j    = 2*(st & 1) + (lane >> 4);
+        const int l    = 2*(lane & 15);
+        const int sb   = 4*st + (lane >> 3);
+        const unsigned char * sc12 = rb + 96;
+        const int lo4  = (sb < 8) ? (sc12[sb] & 0xF) : (sc12[sb - 8] >> 4);
+        const int hi2  = (sc12[8 + (sb & 3)] >> (2*(sb >> 2))) & 3;
+        const int sc   = (lo4 | (hi2 << 4)) - 32;
+        const float d  = __half2float(*(const __half *) (rb + 108))*1024.0f*sc;
+        const uint32_t qlw = *(const unsigned short *) (rb + 32 + 32*h + l);
+        const uint32_t hmw = *(const unsigned short *) (rb + l);
+        const int hbit = 4*h + j;
+        const int q0   = ((qlw >> (2*j))     & 3) | (((hmw >> hbit)       & 1) << 2);
+        const int q1   = ((qlw >> (8 + 2*j)) & 3) | (((hmw >> (8 + hbit)) & 1) << 2);
+        return __floats2half2_rn(d*(q0 - 4), d*(q1 - 4));
     } else if constexpr (type == GGML_TYPE_Q8_0) {
         // block 2st + j/16 of the unit, quants 2*(j%16), +1
         const unsigned char * b = rb + (2*st + (lane >> 4))*sizeof(block_q8_0);
@@ -546,6 +570,7 @@ static void tile_mm_dispatch(const ggml_type type, const int tn, const tile_mm_p
         case GGML_TYPE_Q6_K: tile_mm_launch_tn<GGML_TYPE_Q6_K, ID>(tn, prm, splits_or_tiles, stream); break;
         case GGML_TYPE_Q5_K: tile_mm_launch_tn<GGML_TYPE_Q5_K, ID>(tn, prm, splits_or_tiles, stream); break;
         case GGML_TYPE_Q4_K: tile_mm_launch_tn<GGML_TYPE_Q4_K, ID>(tn, prm, splits_or_tiles, stream); break;
+        case GGML_TYPE_Q3_K: tile_mm_launch_tn<GGML_TYPE_Q3_K, ID>(tn, prm, splits_or_tiles, stream); break;
         case GGML_TYPE_Q8_0: tile_mm_launch_tn<GGML_TYPE_Q8_0, ID>(tn, prm, splits_or_tiles, stream); break;
         case GGML_TYPE_Q4_0: tile_mm_launch_tn<GGML_TYPE_Q4_0, ID>(tn, prm, splits_or_tiles, stream); break;
         case GGML_TYPE_Q2_0:    tile_mm_launch_tn<GGML_TYPE_Q2_0,    ID>(tn, prm, splits_or_tiles, stream); break;
@@ -597,7 +622,7 @@ static bool tmm_env_on(const char * name) {
 // the weight-layout conditions shared by both entry points (the staging reads whole 32-bit words)
 static bool tmm_weights_ok(const ggml_tensor * src0) {
     static const bool q6k_on = tmm_env_on("GGML_CUDA_TILE_Q6K"), q80_on = tmm_env_on("GGML_CUDA_TILE_Q8_0"), q40_on = tmm_env_on("GGML_CUDA_TILE_Q4_0");
-    static const bool q5k_on = tmm_env_on("GGML_CUDA_TILE_Q5K"), q4k_on = tmm_env_on("GGML_CUDA_TILE_Q4K");
+    static const bool q5k_on = tmm_env_on("GGML_CUDA_TILE_Q5K"), q4k_on = tmm_env_on("GGML_CUDA_TILE_Q4K"), q3k_on = tmm_env_on("GGML_CUDA_TILE_Q3K");
     // GGML_CUDA_TILE_LB=0: Q2_0 / IQ2_S / IQ2_XXS / IQ1_M back to MMQ / cuBLAS
     static const bool lb_on = tmm_env_on("GGML_CUDA_TILE_LB");
     const int64_t K = src0->ne[0], M = src0->ne[1];
@@ -615,6 +640,11 @@ static bool tmm_weights_ok(const ggml_tensor * src0) {
         case GGML_TYPE_Q4_K:
             return q4k_on && K % QK_K == 0 && src0->nb[1] == (size_t) (K/QK_K)*sizeof(block_q4_K) &&
                    ((uintptr_t) src0->data % 4) == 0 && src0->nb[2] % 4 == 0;
+        case GGML_TYPE_Q3_K: {
+            const int64_t nbk = K/QK_K;
+            return q3k_on && K % QK_K == 0 && (M*nbk) % 2 == 0 && src0->nb[1] == (size_t) nbk*sizeof(block_q3_K) &&
+                   ((uintptr_t) src0->data % 2) == 0 && src0->nb[2] % 4 == 0;
+        }
         case GGML_TYPE_Q8_0:
             // units of four blocks: K % 128 keeps every row 4-aligned (even block count) and the units whole
             return q80_on && K % (4*QK8_0) == 0 && src0->nb[1] == (size_t) (K/QK8_0)*sizeof(block_q8_0) &&
@@ -660,8 +690,9 @@ static int tmm_uv(const ggml_type type, const int64_t K) {
 }
 
 static bool tmm_type_ok(const ggml_type type) {
-    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 ||
-           type == GGML_TYPE_Q2_0 || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ1_M;
+    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q3_K ||
+           type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_IQ2_S ||
+           type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ1_M;
 }
 
 // p100-series (phase CVT): the prepared activation (XS + S) of a tile GEMM -- and for MUL_MAT_ID the routing (ids_src1 / ids_dst /
