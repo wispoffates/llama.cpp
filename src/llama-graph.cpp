@@ -2746,7 +2746,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                                               ((int64_t) n_expert_used * n_tokens + 3 * lru->n_slots(il) + 1) * sizeof(int32_t));
             // LLAMA_MOE_LRU_HOST=1: the skipped experts are computed on the CPU threads and added to the layer's output
             static const bool host_on = [] { const char * e = getenv("LLAMA_MOE_LRU_HOST"); return e && atoi(e) != 0; }();
-            if (host_on && !lru->is_exclusive() && type_op == LLM_FFN_RELU_SQR && !weight_before_ffn && gate_exps == nullptr) {
+            static const bool devlayout = [] { const char * e = getenv("LLAMA_MOE_LRU_DOWN_DEVLAYOUT"); return e && atoi(e) != 0; }();
+            if (host_on && !devlayout && !lru->is_exclusive() && type_op == LLM_FFN_RELU_SQR && !weight_before_ffn && gate_exps == nullptr) {
                 static float relu_clamp;
                 relu_clamp = hparams.relu_clamp;
                 ggml_tensor * h_up   = lru->exps_get(il, llama_moe_lru::KIND_UP);

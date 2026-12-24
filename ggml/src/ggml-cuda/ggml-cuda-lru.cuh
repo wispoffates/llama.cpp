@@ -242,6 +242,15 @@ static __device__ __forceinline__ void lru_wait_content(const ggml_lru_ctrl * ct
 
 // one fill descriptor: the expert slice of one pool. Row mode: n_rows = 1, seg_bytes = the slice. Column split (ne[0]): every
 // local row is a seg_bytes slice at src_off of a source row (src_row_stride apart). vec: all strides/offsets 16-byte aligned.
+// p100-series (exp/nano-tp3): LLAMA_MOE_LRU_DOWN_DEVLAYOUT=1, inclusive pools under a column split. llama_moe_lru rewrites each
+// host expert whose columns are split ([row][device segment]) as [device][row][segment], so a device's slice of an expert is one
+// contiguous run: the copy engine moves it with a plain async copy (cudaMemcpy2DAsync of 768 short rows blocks the calling
+// thread for ~0.3-0.8 ms per expert, TP14) and the fill / assembly kernels read it without a row stride.
+static bool ggml_cuda_lru_down_devlayout() {
+    static const bool on = [] { const char * e = getenv("LLAMA_MOE_LRU_DOWN_DEVLAYOUT"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
 struct lru_fill_desc {
     char * src; char * pool;
     size_t src_estride, estride, seg_bytes, n_rows, src_row_stride, src_off;
@@ -788,7 +797,10 @@ static void ggml_cuda_lru_assemble(ggml_backend_cuda_context & ctx, ggml_tensor 
     // same device-index rule as ggml_cuda_lru_fill: device i holds slice i of an even split
     int dev = 0;
     size_t seg_bytes, n_rows, src_row_stride, src_off;
-    if (pool->nb[1] != src->nb[1]) {          // column split (ne[0]): each local row is a slice of a source row
+    if (pool->nb[1] != src->nb[1] && !exclusive && ggml_cuda_lru_down_devlayout()) {
+        cudaGetDevice(&dev);
+        seg_bytes = pool->nb[2]; n_rows = 1; src_row_stride = 0; src_off = (size_t) dev * pool->nb[2];
+    } else if (pool->nb[1] != src->nb[1]) {          // column split (ne[0]): each local row is a slice of a source row
         cudaGetDevice(&dev);
         seg_bytes = pool->nb[1]; n_rows = pool->ne[1]; src_row_stride = src->nb[1]; src_off = (size_t) dev * pool->nb[1];
     } else {                                  // whole rows: one contiguous run per expert
@@ -863,7 +875,10 @@ static void ggml_cuda_lru_assemble_dma(ggml_backend_cuda_context & ctx, ggml_ten
 
     int dev = 0;
     size_t seg_bytes, n_rows, src_row_stride, src_off;
-    if (pool->nb[1] != src->nb[1]) {
+    if (pool->nb[1] != src->nb[1] && !exclusive && ggml_cuda_lru_down_devlayout()) {
+        cudaGetDevice(&dev);
+        seg_bytes = pool->nb[2]; n_rows = 1; src_row_stride = 0; src_off = (size_t) dev * pool->nb[2];
+    } else if (pool->nb[1] != src->nb[1]) {
         cudaGetDevice(&dev);
         seg_bytes = pool->nb[1]; n_rows = pool->ne[1]; src_row_stride = src->nb[1]; src_off = (size_t) dev * pool->nb[1];
         GGML_ASSERT(src->nb[2] == (size_t) src->ne[1] * src->nb[1]);   // rows continue across experts
@@ -1034,7 +1049,10 @@ static lru_fill_desc ggml_cuda_lru_fill_desc(const ggml_tensor * dst) {
         d.vec = es % 16 == 0 && (uintptr_t) src->data % 16 == 0;
         return d;
     }
-    if (pool->nb[1] != src->nb[1]) {          // columnar: local rows are column slices of the source rows (ne[0] split)
+    if (pool->nb[1] != src->nb[1] && ggml_cuda_lru_down_devlayout()) {   // column split, host experts rewritten per device
+        cudaGetDevice(&dev);
+        d.seg_bytes = pool->nb[2]; d.n_rows = 1; d.src_row_stride = 0; d.src_off = (size_t) dev * pool->nb[2];
+    } else if (pool->nb[1] != src->nb[1]) {   // columnar: local rows are column slices of the source rows (ne[0] split)
         cudaGetDevice(&dev);
         d.seg_bytes = pool->nb[1]; d.n_rows = pool->ne[1]; d.src_row_stride = src->nb[1]; d.src_off = (size_t) dev * pool->nb[1];
     } else {                                  // whole rows: this device holds a slice of the row set (or the whole pool)

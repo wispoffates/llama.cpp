@@ -1,4 +1,6 @@
 #include "llama-moe-lru.h"
+
+#include <set>
 #include "llama.h"
 
 #include "llama-model-loader.h"
@@ -625,6 +627,30 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
             }
         }
         ggml_backend_tensor_set(L.state, h.data(), 0, h.size() * 4);
+
+        // p100-series (exp/nano-tp3): LLAMA_MOE_LRU_DOWN_DEVLAYOUT=1, inclusive pools under -sm tensor: rewrite the host down
+        // experts ([row][device segment]) in place as [device][row][segment], see ggml_cuda_lru_down_devlayout. Only the LRU
+        // kernels and copies read these tensors afterwards (not the CPU: LLAMA_MOE_LRU_HOST is off with this layout).
+        static const bool devlayout = [] { const char * e = getenv("LLAMA_MOE_LRU_DOWN_DEVLAYOUT"); return e != nullptr && atoi(e) != 0; }();
+        if (devlayout && !this->exclusive && n_split > 1) {
+            static std::set<const void *> done;
+            ggml_tensor * m = exps[KIND_DOWN];
+            GGML_ASSERT(m->nb[1] % n_split == 0 && m->nb[2] == (size_t) m->ne[1] * m->nb[1]);
+            GGML_ASSERT(strstr(ggml_backend_buffer_name(m->buffer), "Host") != nullptr && "the down experts must be in the pinned host buffer");
+            if (done.insert(m->data).second) {
+                const size_t es = m->nb[2], seg = m->nb[1] / n_split, half = es / n_split;
+                std::vector<char> tmp(es);
+                for (int64_t e = 0; e < m->ne[2]; e++) {
+                    char * base = (char *) m->data + (size_t) e * es;
+                    for (int d = 0; d < n_split; d++) {
+                        for (int64_t r = 0; r < m->ne[1]; r++) {
+                            memcpy(tmp.data() + (size_t) d * half + (size_t) r * seg, base + (size_t) r * m->nb[1] + (size_t) d * seg, seg);
+                        }
+                    }
+                    memcpy(base, tmp.data(), es);
+                }
+            }
+        }
     }
 
     // disk refill: control block in device-readable host memory + the refill thread. The done tally needs every device that
