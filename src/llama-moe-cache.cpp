@@ -2111,31 +2111,35 @@ struct llama_moe_cache::impl {
         if (!ctx) {
             return false;
         }
+        auto no = [&](const char * why) { LLAMA_LOG_INFO("supports_in_graph: group %d: no in-graph lookup: %s\n", (int) g.id, why); return false; };
         ggml_backend_t backend = devices[g.id].backend;
 
         // the fill op reads the host experts at their host address (none if the model has no data), so they must be in host memory of the device
         ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
         if (buft_host == nullptr) {
-            return false;
+            return no("the device has no host buffer type");
         }
 
         ggml_tensor * ids    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_expert_used, 1);
         ggml_tensor * assign = build_assign(ctx.get(), g, g.layers.front(), ids);
         if (!ggml_backend_supports_op(backend, assign) || !ggml_backend_supports_op(backend, build_book(ctx.get(), g, g.layers.front(), assign))) {
-            return false;
+            return no("cache_assign / cache_book not supported");
         }
         if (g.dev.carry != nullptr && !ggml_backend_supports_op(backend, build_assign(ctx.get(), g, g.layers.front(), ids, true))) {
-            return false;
+            return no("cache_assign with a CPU share not supported");
         }
         for (int32_t il : g.layers) {
             for (ggml_tensor * w : layers[il].experts) {
                 // experts either sit in a pinned host buffer, or in mmap'd memory pinned here at load
-                if ((ggml_backend_buffer_get_type(w->buffer) != buft_host && !pins.has(w)) ||
-                        !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
-                    return false;
+                if (ggml_backend_buffer_get_type(w->buffer) != buft_host && !pins.has(w)) {
+                    return no("an expert tensor is neither in a pinned host buffer nor pinned at load");
+                }
+                if (!ggml_backend_supports_op(backend, build_fill(ctx.get(), w, find_binding(w, il)->cached, assign))) {
+                    return no("cache_fill not supported (the device cannot read the host experts at their address?)");
                 }
             }
         }
+        LLAMA_LOG_INFO("supports_in_graph: group %d: in-graph lookup available\n", (int) g.id);
         return true;
     }
 
