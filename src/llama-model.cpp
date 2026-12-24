@@ -704,8 +704,21 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                             std::regex_match(tensor_name, pattern_spgb_cache)) {
                         return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
                     }
-                } else if (std::regex_match(tensor_name, pattern_ssm_norm)) {
-                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
+                } else {
+                    // as the generic delta-net rules, with attn_output as the tensor that sets the block size (no ssm_out here)
+                    if (std::regex_match(tensor_name, pattern_ssm_norm) || std::regex_match(tensor_name, pattern_ssm_dt) ||
+                            std::regex_match(tensor_name, pattern_ssm_a) || std::regex_match(tensor_name, pattern_r_cache) ||
+                            std::regex_match(tensor_name, pattern_s_cache)) {
+                        return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
+                    }
+                    if (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_kv_weight) ||
+                            std::regex_match(tensor_name, pattern_attn_gate_weight) || std::regex_match(tensor_name, pattern_ssm_alpha) ||
+                            std::regex_match(tensor_name, pattern_ssm_beta) || std::regex_match(tensor_name, pattern_ssm_conv1d)) {
+                        return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
+                    }
+                    if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
+                        return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+                    }
                 }
             } else if (has_il_nc && hparams.n_head_kv(il_nc) == 1) {
                 // MQA layers have a single KV head, so K/V projections and KV cache stay mirrored.
