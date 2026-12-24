@@ -418,6 +418,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
     auto * value = part(h*d*(1 + r), v, r);
     auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
+    // [groups, steps] per token first: -sm tensor then splits the groups, not the steps of a [1, h, t*r] block
+    beta = ggml_reshape_4d(ctx0, beta, 1, h, r, n_tokens);
     auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);
     if (hparams.ssm_decay_min < 0.0f) {

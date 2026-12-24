@@ -659,6 +659,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (src_ss[0].axis == src_ss[1].axis && src_ss[0].axis != concat_axis) {
             return src_ss[0];
         }
+        // p100-series: both sources split along the concat axis (NemoChonk GDP: q | k | v, each split by groups). Every device
+        // concatenates its own slices; the result is one proportional slice, which holds while both sources have the same share
+        // on every device (checked by the ratio assert of the caller)
+        if (src_ss[0].axis == src_ss[1].axis && src_ss[0].axis == concat_axis && concat_axis >= 0 && concat_axis < GGML_MAX_DIMS) {
+            return {concat_axis, {0}, {1}, 1};
+        }
         return handle_generic(src_ss, /*scalar_only =*/ true);
     };
 
@@ -728,6 +734,21 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 for (int dim = 0; dim < GGML_MAX_DIMS; dim++) {
                     base_ne_out *= tensor->ne[dim];
                     if (base_ne_out % base_ne_in == 0) {
+                        // p100-series: when the devices' shares do not divide this dim, the source repeats its split along
+                        // it (NemoChonk GDP: [groups, steps] with the groups split): the split is on the dim below
+                        if (dim > 0 && src_ss[0].n_segments == 1 && src_ss[0].nr[0] == 1) {
+                            const int64_t ne_src = tensor->src[0]->ne[src_ss[0].axis];
+                            const int64_t nr_out = base_ne_out/base_ne_in;
+                            bool divides = true;
+                            bool below   = true;
+                            for (size_t j = 0; j < n_bufs; j++) {
+                                divides = divides && (src_ss[0].ne[j]*tensor->ne[dim]) % (ne_src*nr_out) == 0;
+                                below   = below   && (src_ss[0].ne[j]*tensor->ne[dim - 1]) % ne_src == 0;
+                            }
+                            if (!divides && below) {
+                                return {ggml_backend_meta_split_axis(dim - 1), {0}, {1}, 1};
+                            }
+                        }
                         return {ggml_backend_meta_split_axis(dim), {0}, {uint32_t(base_ne_out/base_ne_in)}, 1};
                     }
                     if (base_ne_out > base_ne_in) {
@@ -778,9 +799,47 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             return handle_reshape(src_ss);
         }
         if (!ggml_is_permuted(tensor) && !ggml_is_permuted(tensor->src[0]) && axis >= 0 && axis < GGML_MAX_DIMS-1) {
+            // p100-series: a strided view that keeps every dim up to the split axis (NemoChonk GDP reads every r-th step of
+            // the delta-net output) keeps the split
+            {
+                bool same_prefix = tensor->ne[axis] == tensor->src[0]->ne[axis];
+                for (int dim = 0; same_prefix && dim <= axis; dim++) {
+                    same_prefix = tensor->nb[dim] == tensor->src[0]->nb[dim];
+                }
+                if (same_prefix) {
+                    return src_ss[0];
+                }
+            }
             for (int dim = 0; dim < GGML_MAX_DIMS-1; dim++) {
                 if (tensor->nb[dim+1] == tensor->src[0]->nb[axis+1]) {
-                    return {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
+                    // p100-series: the dim found spans the split axis of the source. When the devices' shares do not divide
+                    // it (NemoChonk GDP: [d, groups, steps] blocks, the steps are not what is split), the split is on the
+                    // dim below that does, as long as the dims in between are contiguous
+                    int64_t share[GGML_BACKEND_META_MAX_DEVICES] = {0};
+                    for (size_t sg = 0; sg < src_ss[0].n_segments; sg++) {
+                        for (size_t j = 0; j < n_bufs; j++) {
+                            share[j] += src_ss[0].ne[sg*n_bufs + j]*src_ss[0].nr[sg];
+                        }
+                    }
+                    const int64_t ne_src = tensor->src[0]->ne[axis];
+                    int d_split = dim;
+                    for (; d_split >= 0; d_split--) {
+                        bool divides = ne_src > 0;
+                        for (size_t j = 0; divides && j < n_bufs; j++) {
+                            divides = (share[j]*tensor->ne[d_split]) % ne_src == 0;
+                        }
+                        if (divides) {
+                            break;
+                        }
+                        if (d_split == 0 || tensor->nb[d_split - 1]*tensor->ne[d_split - 1] != tensor->nb[d_split]) {
+                            d_split = -1;
+                            break;
+                        }
+                    }
+                    if (d_split < 0) {
+                        d_split = dim;
+                    }
+                    return {ggml_backend_meta_split_axis(d_split), {0}, {1}, 1};
                 }
             }
             GGML_ABORT("fatal error");

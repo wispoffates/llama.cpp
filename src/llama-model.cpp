@@ -681,22 +681,31 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 }
             }
             if (has_il_nc && hparams.is_recr(il_nc)) {
-                // GDP layers pack Q/K/V into a single conv1d input and stay mirrored.
-                if (std::regex_match(tensor_name, pattern_q_weight) ||
-                        std::regex_match(tensor_name, pattern_kv_weight) ||
-                        std::regex_match(tensor_name, pattern_attn_out_weight) ||
-                        std::regex_match(tensor_name, pattern_attn_gate_weight) ||
-                        std::regex_match(tensor_name, pattern_ssm_dt) ||
-                        std::regex_match(tensor_name, pattern_ssm_a) ||
-                        std::regex_match(tensor_name, pattern_ssm_alpha) ||
-                        std::regex_match(tensor_name, pattern_ssm_beta) ||
-                        std::regex_match(tensor_name, pattern_ssm_conv1d) ||
-                        std::regex_match(tensor_name, pattern_r_cache) ||
-                        std::regex_match(tensor_name, pattern_s_cache) ||
-                        std::regex_match(tensor_name, pattern_spk_cache) ||
-                        std::regex_match(tensor_name, pattern_spv_cache) ||
-                        std::regex_match(tensor_name, pattern_spgb_cache)) {
-                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                // p100-series: GDP layers split by groups (heads). q, k and v are concatenated into one conv input, with k and
+                // v holding one block of groups per Householder step: see the segments in get_split_segments. Every rule but
+                // the norm weight (one value per group element) is the generic one of the delta-net layers.
+                // LLAMA_NC_GDP_SPLIT=0 mirrors them as upstream does
+                static const bool gdp_split = [] { const char * e = getenv("LLAMA_NC_GDP_SPLIT"); return !e || atoi(e) != 0; }();
+                static const std::regex pattern_ssm_norm("blk\\.\\d*\\.ssm_norm.weight");
+                if (!gdp_split) {
+                    if (std::regex_match(tensor_name, pattern_q_weight) ||
+                            std::regex_match(tensor_name, pattern_kv_weight) ||
+                            std::regex_match(tensor_name, pattern_attn_out_weight) ||
+                            std::regex_match(tensor_name, pattern_attn_gate_weight) ||
+                            std::regex_match(tensor_name, pattern_ssm_dt) ||
+                            std::regex_match(tensor_name, pattern_ssm_a) ||
+                            std::regex_match(tensor_name, pattern_ssm_alpha) ||
+                            std::regex_match(tensor_name, pattern_ssm_beta) ||
+                            std::regex_match(tensor_name, pattern_ssm_conv1d) ||
+                            std::regex_match(tensor_name, pattern_r_cache) ||
+                            std::regex_match(tensor_name, pattern_s_cache) ||
+                            std::regex_match(tensor_name, pattern_spk_cache) ||
+                            std::regex_match(tensor_name, pattern_spv_cache) ||
+                            std::regex_match(tensor_name, pattern_spgb_cache)) {
+                        return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                    }
+                } else if (std::regex_match(tensor_name, pattern_ssm_norm)) {
+                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
                 }
             } else if (has_il_nc && hparams.n_head_kv(il_nc) == 1) {
                 // MQA layers have a single KV head, so K/V projections and KV cache stay mirrored.
@@ -830,6 +839,40 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
+        if (is_nemochonk && hparams.is_recr(il)) {
+            // GDP: h groups, key size d, value size v, r Householder steps. The conv input is [q | k | v] with q = h*d and
+            // k, v = one block of h groups per step, so each device takes its groups out of every block
+            const int64_t h = hparams.ssm_n_group;
+            const int64_t d = hparams.ssm_d_state;
+            const int64_t v = hparams.ssm_d_inner/h;
+            const int64_t r = hparams.ssm_householder_count;
+            const int64_t w = hparams.ssm_d_conv - 1;
+            if (std::regex_match(tensor_name, pattern_q_weight)) {
+                GGML_ASSERT(tensor->ne[axis] == h*d);
+                return {{h*d, 1}};
+            }
+            if (std::regex_match(tensor_name, pattern_kv_weight)) {
+                if (tensor->ne[axis] == h*d*r) {
+                    return {{h*d, uint32_t(r)}};
+                }
+                GGML_ASSERT(tensor->ne[axis] == h*v*r);
+                return {{h*v, uint32_t(r)}};
+            }
+            if (std::regex_match(tensor_name, pattern_ssm_conv1d)) {
+                GGML_ASSERT(tensor->ne[axis] == h*(d + r*(d + v)));
+                return {{h*d, uint32_t(1 + r)}, {h*v, uint32_t(r)}};
+            }
+            if (std::regex_match(tensor_name, pattern_r_cache)) {
+                // [window, channels] per cell (no replay layout: n_rs_seq == 0 for this arch under -sm tensor)
+                GGML_ASSERT(tensor->ne[axis] == w*h*(d + r*(d + v)));
+                return {{w*h*d, uint32_t(1 + r)}, {w*h*v, uint32_t(r)}};
+            }
+            if (std::regex_match(tensor_name, pattern_ssm_beta)) {
+                GGML_ASSERT(tensor->ne[axis] == h*r);
+                return {{h, uint32_t(r)}};
+            }
+            return {{tensor->ne[axis], 1}};
+        }
         if (is_glm5_next && std::regex_match(tensor_name, pattern_r_cache)) {
             // the conv state holds the q, k and v windows one after the other
             const int64_t d_inner         = hparams.n_head(il) * hparams.n_embd_head_kda;
@@ -1020,6 +1063,29 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
                 GGML_ASSERT(segments.size() == 1);
                 return {granularity_head * hparams.n_embd_head_v(il)};
+            }
+        } else if (is_nemochonk && hparams.is_recr(il)) {
+            // whole groups on every device, the same share of the groups for every tensor of the layer
+            static const std::regex pattern_ssm_norm_g("blk\\.\\d*\\.ssm_norm.weight");
+            const int64_t h = hparams.ssm_n_group;
+            const int64_t d = hparams.ssm_d_state;
+            const int64_t v = hparams.ssm_d_inner/h;
+            const int64_t w = hparams.ssm_d_conv - 1;
+            // the K-quant block of attn_output's input (256) must hold whole groups: 256/v groups per step
+            const int64_t g = std::lcm(blck_size, v)/v;
+            std::vector<int64_t> ret;
+            for (const auto & seg : segments) {
+                ret.push_back(g*seg.first/h);
+            }
+            GGML_UNUSED(d);
+            GGML_UNUSED(w);
+            if (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_kv_weight) ||
+                    std::regex_match(tensor_name, pattern_ssm_conv1d) || std::regex_match(tensor_name, pattern_r_cache) ||
+                    std::regex_match(tensor_name, pattern_s_cache) || std::regex_match(tensor_name, pattern_ssm_beta) ||
+                    std::regex_match(tensor_name, pattern_ssm_alpha) || std::regex_match(tensor_name, pattern_ssm_dt) ||
+                    std::regex_match(tensor_name, pattern_ssm_a) || std::regex_match(tensor_name, pattern_attn_gate_weight) ||
+                    std::regex_match(tensor_name, pattern_attn_out_weight) || std::regex_match(tensor_name, pattern_ssm_norm_g)) {
+                return ret;
             }
         } else if (hparams.is_recr(il)) {
             // linear attention
