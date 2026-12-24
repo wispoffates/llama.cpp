@@ -1391,7 +1391,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                         split_state.ne[j] *= tensor->ne[split_state.axis];
                         if (split_state.ne[j] != 0 || tensor->src[i]->ne[src_ss[i].axis] != 0) {
                             const int64_t div = tensor->src[i]->ne[src_ss[i].axis] * split_state.nr[0];
-                            GGML_ASSERT(split_state.ne[j] % div == 0);
+                            if (split_state.ne[j] % div != 0) {
+                                const ggml_tensor * t = tensor->src[i];
+                                GGML_ABORT("split of node %s [%s ne=%lld,%lld,%lld,%lld axis %d nr %u] does not divide: src%d=%s [%s ne=%lld,%lld,%lld,%lld axis %d] dev%d %lld/%lld",
+                                    tensor->name, ggml_op_name(tensor->op), (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2], (long long) tensor->ne[3],
+                                    (int) split_state.axis, split_state.nr[0], (int) i, t->name, ggml_op_name(t->op), (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3],
+                                    (int) src_ss[i].axis, (int) j, (long long) split_state.ne[j], (long long) div);
+                            }
                             split_state.ne[j] /= div;
                         }
                     }
