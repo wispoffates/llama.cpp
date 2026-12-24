@@ -622,7 +622,20 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (scalar_only && ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
             ret = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
         }
-        GGML_ASSERT(ret.axis != GGML_BACKEND_SPLIT_AXIS_UNKNOWN);
+        if (ret.axis == GGML_BACKEND_SPLIT_AXIS_UNKNOWN) {
+            std::string info;
+            for (size_t i = 0; i < GGML_MAX_SRC; i++) {
+                if (tensor->src[i] == nullptr || tensor->src[i] == tensor) {
+                    continue;
+                }
+                const ggml_tensor * t = tensor->src[i];
+                info += std::string(" src") + std::to_string(i) + "=" + t->name + "[" + ggml_op_name(t->op) + " " +
+                    ggml_backend_meta_split_axis_name(src_ss[i].axis) + " ne=" + std::to_string(t->ne[0]) + "," + std::to_string(t->ne[1]) + "," +
+                    std::to_string(t->ne[2]) + "," + std::to_string(t->ne[3]) + " dev0=" + std::to_string(src_ss[i].ne[0]) + "x" + std::to_string(src_ss[i].nr[0]) + "]";
+            }
+            GGML_ABORT("no split state for node %s [%s ne=%lld,%lld,%lld,%lld]%s", tensor->name, ggml_op_name(tensor->op),
+                (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2], (long long) tensor->ne[3], info.c_str());
+        }
         return ret;
     };
 
