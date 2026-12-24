@@ -1313,6 +1313,23 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
         }
     }
+    // p100-series (exp/nano-tp3): LLAMA_NC_MQA_DEV=d keeps the MQA (attention) layers of NemoChonk whole on device d instead of
+    // split by query head with the single KV head mirrored: the KV cache then exists once, not once per device (2.3 GB per
+    // device at 131K context). The meta backend runs such a layer on that device alone and returns to a partial sum at
+    // attn_output (two NONE sources of a matrix multiplication).
+    {
+        static const int mqa_dev = [] { const char * e = getenv("LLAMA_NC_MQA_DEV"); return e ? atoi(e) : -1; }();
+        if (mqa_dev >= 0 && (size_t) mqa_dev < ud->n_devices && ud->n_devices > 1 && ud->model->arch == LLM_ARCH_NEMOCHONK &&
+                tc.il < hparams.n_layer() && !hparams.is_recr(tc.il) &&
+                (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_kv_weight) ||
+                 std::regex_match(tensor_name, pattern_attn_out_weight) || std::regex_match(tensor_name, pattern_kv_cache))) {
+            memset(&split_state, 0, sizeof(split_state));
+            split_state.axis = GGML_BACKEND_SPLIT_AXIS_NONE;
+            split_state.ne[mqa_dev] = 1;
+            split_state.nr[0] = 1;
+            split_state.n_segments = 1;
+        }
+    }
     return split_state;
     GGML_UNUSED(userdata);
 }
