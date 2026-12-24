@@ -686,7 +686,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 // the norm weight (one value per group element) is the generic one of the delta-net layers.
                 // LLAMA_NC_GDP_SPLIT=0 mirrors them as upstream does
                 static const bool gdp_split = [] { const char * e = getenv("LLAMA_NC_GDP_SPLIT"); return !e || atoi(e) != 0; }();
-                static const std::regex pattern_ssm_norm("blk\\.\\d*\\.ssm_norm.weight");
+                static const std::regex pattern_ssm_norm("blk\\.\\d*\\.ssm_(norm|a).weight");
                 if (!gdp_split) {
                     if (std::regex_match(tensor_name, pattern_q_weight) ||
                             std::regex_match(tensor_name, pattern_kv_weight) ||
@@ -1079,7 +1079,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
         } else if (is_nemochonk && hparams.is_recr(il)) {
             // whole groups on every device, the same share of the groups for every tensor of the layer
-            static const std::regex pattern_ssm_norm_g("blk\\.\\d*\\.ssm_norm.weight");
+            static const std::regex pattern_ssm_norm_g("blk\\.\\d*\\.ssm_(norm|a).weight");
             const int64_t h = hparams.ssm_n_group;
             const int64_t d = hparams.ssm_d_state;
             const int64_t v = hparams.ssm_d_inner/h;
