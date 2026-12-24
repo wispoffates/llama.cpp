@@ -398,7 +398,7 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
     // host pool of (n_expert - n_slot) slots owned by this context; a miss swaps the incoming expert with the pool's victim
     this->exclusive = exclusive_requested() && slots_max < n_expert;
     const int64_t n_host = this->exclusive ? n_expert - n_slot : 0;   // uniform layers only (disk refill's control block)
-    if (this->exclusive && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {   // (also the inclusive pools: LLAMA_MOE_LRU_DOWN_DEVLAYOUT)
         int n_gpu = 0;
         for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
             n_gpu += ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU;
