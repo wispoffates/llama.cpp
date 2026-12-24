@@ -973,8 +973,17 @@ struct moe_cache_pins {
             budget /= n_dev;
         }
 #endif
-        const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
+        size_t rem_free = ram_free > margin ? ram_free - margin : 0;
+        // p100-series: LLAMA_MOE_CACHE_PIN_MIB sets the pin budget (the default, half of the RAM minus 4 GiB, is under the host
+        // experts of a model that fills the RAM, and one unpinned expert tensor leaves its whole cache group without the
+        // in-graph lookup); the free-memory limit is then not applied, the file's pages are already in the page cache
+        if (const char * e = getenv("LLAMA_MOE_CACHE_PIN_MIB")) {
+            budget   = (size_t) atoll(e)*1024*1024;
+            rem_free = budget;
+        }
         const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
+        LLAMA_LOG_INFO("%s: %.2f MiB of mmap'd weights to pin, budget %.2f MiB, free %.2f MiB\n", __func__,
+            n_bytes/1024.0/1024.0, budget/1024.0/1024.0, rem_free/1024.0/1024.0);
 
         // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
         // a copy that starts outside, e.g. of the scales stored next to a weight, stays a pageable copy
