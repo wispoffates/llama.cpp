@@ -2675,8 +2675,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_build_forward_expand(gf, slot);
         ggml_tensor * flist = ggml_view_1d(ctx0, out, 3 * lru->n_slots(il) + 1,
                                            (int64_t) n_expert_used * n_tokens * sizeof(int32_t));
-        ggml_tensor * upd[llama_moe_lru::N_KIND];
+        ggml_tensor * upd[llama_moe_lru::N_KIND] = {};
         for (int fk = 0; fk < 3; fk++) {
+            if (lru->pool_get(il, fk) == nullptr) continue;   // gate-less experts
             upd[fk] = ggml_lru_fill_ext(ctx0, flist, lru->exps_get(il, fk), lru->pool_get(il, fk), lru->ctrl(), lru->pool_index(il));
             ggml_build_forward_expand(gf, upd[fk]);
         }
@@ -2687,7 +2688,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     } else if (lru != nullptr && lru->pooled(il) && n_tokens > 0 && lru->assemble()) {
         // large batch: the pools hold the recently used experts, so build the full expert tensors on the GPU from the
         // pools plus the missing experts from pinned host memory, instead of the scheduler uploading every expert
-        ggml_tensor * asmb[llama_moe_lru::N_KIND];
+        ggml_tensor * asmb[llama_moe_lru::N_KIND] = {};
         auto ahead = lru_asm_ahead.find(il);
         if (ahead != lru_asm_ahead.end()) {
             for (int fk = 0; fk < 3; fk++) {
@@ -2696,6 +2697,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             lru_asm_ahead.erase(ahead);
         } else {
             for (int fk = 0; fk < 3; fk++) {
+                if (lru->pool_get(il, fk) == nullptr) continue;
                 asmb[fk] = ggml_lru_assemble_ext(ctx0, lru->state_get(il), lru->exps_get(il, fk), lru->pool_get(il, fk), hparams.n_expert, lru->ctrl(), lru->pool_index(il));
             }
         }
@@ -2708,8 +2710,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 nx++;
             }
             if (nx < (int) hparams.n_layer() && lru_asm_ahead.find(nx) == lru_asm_ahead.end()) {
-                std::array<ggml_tensor *, 3> nxt;
+                std::array<ggml_tensor *, 3> nxt = {};
                 for (int fk = 0; fk < 3; fk++) {
+                    if (lru->pool_get(nx, fk) == nullptr) continue;
                     nxt[fk] = ggml_lru_assemble_ext(ctx0, lru->state_get(nx), lru->exps_get(nx, fk), lru->pool_get(nx, fk), hparams.n_expert, lru->ctrl(), lru->pool_index(nx));
                     ggml_build_forward_expand(gf, nxt[fk]);
                 }

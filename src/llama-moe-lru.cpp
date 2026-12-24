@@ -213,6 +213,7 @@ void llama_moe_lru::refill_worker() {
         }
         const per_layer & L = layers[t.li];
         for (int k = 0; k < N_KIND; k++) {
+            if (L.mexps[k] == nullptr) continue;
             host_slot_store(L, k, t.v, t.hs);
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -444,7 +445,7 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
                 std::vector<std::pair<double, int>> sz;
                 for (int li = 0; li < this->n_layers; li++) {
                     const auto & ly = model.layers[pooled_ids[li]];
-                    const double es = (double) ly.ffn_gate_exps->nb[2] + ly.ffn_up_exps->nb[2] + ly.ffn_down_exps->nb[2];
+                    const double es = (double) (ly.ffn_gate_exps ? ly.ffn_gate_exps->nb[2] : 0) + ly.ffn_up_exps->nb[2] + ly.ffn_down_exps->nb[2];
                     sz.push_back({ layer_slots[li] * es / n_dev_split / 1048576.0, li });
                 }
                 std::sort(sz.begin(), sz.end(), [](const auto & a, const auto & b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
@@ -485,6 +486,7 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
         L.router[1] = model.layers[il].ffn_gate_inp_b;
         L.router[2] = model.layers[il].ffn_exp_probs_b;
         for (int k = 0; k < N_KIND; k++) {
+            if (k == KIND_GATE && exps[k] == nullptr) continue;   // p100-series: gate-less experts (NemoChonk)
             if (!exps[k] || !exps[k]->data) {
                 throw std::runtime_error("llama_moe_lru: expert tensor missing or unmapped");
             }
@@ -498,6 +500,7 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
         static const char * kind_name[N_KIND] = { "gate", "up", "down" };
         ggml_context_ptr pctx(ggml_init({ (N_KIND + 2) * ggml_tensor_overhead(), nullptr, true }));
         for (int k = 0; k < N_KIND; k++) {
+            if (exps[k] == nullptr) continue;
             ggml_tensor * t = ggml_new_tensor_3d(pctx.get(), exps[k]->type,
                                                  exps[k]->ne[0], exps[k]->ne[1], n_slot);
             ggml_format_name(t, "blk.%d.moe_lru_pool.%s", il, kind_name[k]);
@@ -569,6 +572,7 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
         }
         if (!chosen.empty()) {
             for (int k = 0; k < N_KIND; k++) {
+                if (exps[k] == nullptr) continue;
                 const size_t es = exps[k]->nb[2];
                 std::vector<uint8_t> stage((size_t) n_slot * es, 0);
                 for (size_t r = 0; r < chosen.size(); r++) {
@@ -597,6 +601,7 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
 
             ggml_context_ptr hctx(ggml_init({ N_KIND * ggml_tensor_overhead(), nullptr, true }));
             for (int k = 0; k < N_KIND; k++) {
+                if (exps[k] == nullptr) continue;
                 L.hpool[k] = ggml_new_tensor_3d(hctx.get(), exps[k]->type, exps[k]->ne[0], exps[k]->ne[1], n_host);
                 ggml_format_name(L.hpool[k], "blk.%d.moe_lru_host.%s", il, kind_name[k]);
             }
@@ -607,6 +612,7 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
             bufs.emplace_back(hb);
             pool_ctxs.emplace_back(std::move(hctx));
             for (int k = 0; k < N_KIND; k++) {
+                if (exps[k] == nullptr) continue;
                 L.mexps[k] = exps[k];
                 if (n_split > 1) {
                     GGML_ASSERT(exps[k]->nb[2] % n_split == 0);
