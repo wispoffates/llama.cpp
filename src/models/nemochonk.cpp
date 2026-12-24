@@ -258,6 +258,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
+        // p100-series: small ubatches build the routed experts before the mixer (LLAMA_NC_MOE_EARLY=0: after it, as upstream;
+        // LLAMA_NC_MOE_EARLY_MAX: the largest such ubatch, default 32). The values are the same, only the node order differs.
+        static const bool moe_early     = [] { const char * e = getenv("LLAMA_NC_MOE_EARLY");     return !e || atoi(e) != 0; }();
+        static const int  moe_early_max = [] { const char * e = getenv("LLAMA_NC_MOE_EARLY_MAX"); return e ? atoi(e) : 32; }();
+        ggml_tensor * routed_latent = nullptr;
+        if (moe_early && shortcut && l.ffn_norm && n_tokens <= moe_early_max) {
+            routed_latent = build_moe_routed(shortcut, il);
+        }
         if (hparams.is_recr(il)) {
             cur = build_gdp(inp->get_recr(), cur, il);
         } else {
@@ -267,7 +275,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
-                cur = build_moe(cur, shortcut, il);
+                cur = build_moe(cur, shortcut, il, routed_latent);
             } else {
                 cur = build_ffn(cur,
                         l.ffn_up,   nullptr,
@@ -319,11 +327,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, nullptr, top_k);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
+// p100-series: the routed experts of a layer read only the shortcut (the streams before the layer's mixer), not the mixer's output.
+// Building them apart lets build_trunk put the router, the MoE cache lookup, its copies of missing experts and its host call into
+// the graph before the mixer, so that those run on their side streams / CPU threads while the mixer computes.
+ggml_tensor * llama_model_nemochonk::graph::build_moe_routed(ggml_tensor * routed, int il) {
     const auto & l = model.layers[il];
     auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
-    latent = build_moe_ffn(latent,
+    return build_moe_ffn(latent,
             l.ffn_gate_inp,
             l.ffn_up_exps,
             nullptr,
@@ -334,6 +345,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
             il, logits);
+}
+
+ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il, ggml_tensor * routed_latent) {
+    const auto & l = model.layers[il];
+    ggml_tensor * latent = routed_latent ? routed_latent : build_moe_routed(routed, il);
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
     auto * shared = build_ffn(x,
             l.ffn_up_shexp,   nullptr,
