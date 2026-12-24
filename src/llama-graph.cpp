@@ -7,6 +7,7 @@
 #include "llama-cparams.h"
 #include "llama-sampler.h"
 #include "llama-moe-lru.h"
+#include "ggml-cpu.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -2399,6 +2400,82 @@ ggml_tensor * llm_graph_context::build_ffn(
     return cur;
 }
 
+// p100-series (exp/nano-tp3): the experts that the LRU pools skip (LLAMA_MOE_LRU_TAIL_SKIP) computed on the CPU threads instead of being
+// dropped (LLAMA_MOE_LRU_HOST=1). Two custom ops, both split by rows over the threads:
+//   up   : src = { x [n_in, n_tok] F32, ids [n_used, n_tok] I32, keep [n_used*n_tok] I32, up_exps [n_in, n_ff, n_expert] }
+//          dst = act(up_e x) [n_ff, n_used*n_tok], only the columns of skipped experts are written
+//   down : src = { h (the op above), ids, keep, weights [1, n_used, n_tok] F32, down_exps [n_ff, n_out, n_expert] }
+//          dst = sum over the skipped experts of weight * down_e h, [n_out, n_tok]
+// userdata = relu clamp (float *), activation = sqr(relu(clamp*tanh(x/clamp)))
+static void llama_moe_lru_host_up(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const ggml_tensor * x = dst->src[0], * ids = dst->src[1], * keep = dst->src[2], * up = dst->src[3];
+    const float   clamp  = *(const float *) userdata;
+    const int64_t n_in   = x->ne[0], n_tok = x->ne[1], n_used = ids->ne[0], n_ff = dst->ne[0];
+    const auto *  traits = ggml_get_type_traits_cpu(up->type);
+    const auto    from_float = ggml_get_type_traits_cpu(traits->vec_dot_type)->from_float;
+    const size_t  row_size = ggml_row_size(up->type, n_in);
+    const int64_t r0 = n_ff*ith/nth, r1 = n_ff*(ith + 1)/nth;
+    static thread_local std::vector<uint8_t> xq;
+    xq.resize(ggml_row_size(traits->vec_dot_type, n_in));
+    const int32_t * kp = (const int32_t *) keep->data;
+    const int32_t * id = (const int32_t *) ids->data;
+    for (int64_t t = 0; t < n_tok; t++) {
+        bool quantized = false;
+        for (int64_t k = 0; k < n_used; k++) {
+            if (kp[t*n_used + k] != 0) {
+                continue;
+            }
+            if (!quantized) {
+                from_float((const float *) x->data + t*n_in, xq.data(), n_in);
+                quantized = true;
+            }
+            const char * w = (const char *) up->data + (size_t) id[t*n_used + k]*up->nb[2];
+            float * h = (float *) dst->data + (t*n_used + k)*n_ff;
+            for (int64_t r = r0; r < r1; r++) {
+                float v;
+                traits->vec_dot((int) n_in, &v, 0, w + r*row_size, 0, xq.data(), 0, 1);
+                if (clamp > 0.0f) {
+                    v = clamp*tanhf(v/clamp);
+                }
+                h[r] = v > 0.0f ? v*v : 0.0f;
+            }
+        }
+    }
+}
+
+static void llama_moe_lru_host_down(ggml_tensor * dst, int ith, int nth, void * /*userdata*/) {
+    const ggml_tensor * h = dst->src[0], * ids = dst->src[1], * keep = dst->src[2], * wts = dst->src[3], * down = dst->src[4];
+    const int64_t n_ff = h->ne[0], n_used = ids->ne[0], n_out = dst->ne[0], n_tok = dst->ne[1];
+    const auto *  traits = ggml_get_type_traits_cpu(down->type);
+    const auto    from_float = ggml_get_type_traits_cpu(traits->vec_dot_type)->from_float;
+    const size_t  row_size = ggml_row_size(down->type, n_ff);
+    const int64_t r0 = n_out*ith/nth, r1 = n_out*(ith + 1)/nth;
+    static thread_local std::vector<uint8_t> hq;
+    hq.resize(ggml_row_size(traits->vec_dot_type, n_ff));
+    const int32_t * kp = (const int32_t *) keep->data;
+    const int32_t * id = (const int32_t *) ids->data;
+    const float *   wt = (const float *) wts->data;
+    for (int64_t t = 0; t < n_tok; t++) {
+        float * o = (float *) dst->data + t*n_out;
+        for (int64_t r = r0; r < r1; r++) {
+            o[r] = 0.0f;
+        }
+        for (int64_t k = 0; k < n_used; k++) {
+            if (kp[t*n_used + k] != 0) {
+                continue;
+            }
+            from_float((const float *) h->data + (t*n_used + k)*n_ff, hq.data(), n_ff);
+            const char * w = (const char *) down->data + (size_t) id[t*n_used + k]*down->nb[2];
+            const float  s = wt[t*n_used + k];
+            for (int64_t r = r0; r < r1; r++) {
+                float v;
+                traits->vec_dot((int) n_ff, &v, 0, w + r*row_size, 0, hq.data(), 0, 1);
+                o[r] += s*v;
+            }
+        }
+    }
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2647,6 +2724,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
     }
 
+    ggml_tensor * lru_host_out = nullptr; // LLAMA_MOE_LRU_HOST: the skipped experts' part of the output, computed on the host
     if (lru != nullptr && lru->pooled(il) &&
         n_tokens > 0 && (int64_t) n_tokens * n_expert_used <= lru->n_slots_min()) {
         GGML_ASSERT(gate_up_exps == nullptr && up_exps_b == nullptr && gate_exps_b == nullptr &&
@@ -2666,6 +2744,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (tail > 0) {
             ggml_tensor * keep = ggml_view_1d(ctx0, out, (int64_t) n_expert_used * n_tokens,
                                               ((int64_t) n_expert_used * n_tokens + 3 * lru->n_slots(il) + 1) * sizeof(int32_t));
+            // LLAMA_MOE_LRU_HOST=1: the skipped experts are computed on the CPU threads and added to the layer's output
+            static const bool host_on = [] { const char * e = getenv("LLAMA_MOE_LRU_HOST"); return e && atoi(e) != 0; }();
+            if (host_on && !lru->is_exclusive() && type_op == LLM_FFN_RELU_SQR && !weight_before_ffn && gate_exps == nullptr) {
+                static float relu_clamp;
+                relu_clamp = hparams.relu_clamp;
+                ggml_tensor * h_up   = lru->exps_get(il, llama_moe_lru::KIND_UP);
+                ggml_tensor * h_down = lru->exps_get(il, llama_moe_lru::KIND_DOWN);
+                ggml_tensor * h_ids  = ggml_cont(ctx0, selected_experts);
+                ggml_tensor * h_keep = ggml_cont(ctx0, keep);
+                ggml_tensor * h_x    = ggml_cont(ctx0, cur);
+                ggml_tensor * h_w    = ggml_cont(ctx0, weights);
+                ggml_tensor * a_up[4] = { h_x, h_ids, h_keep, h_up };
+                ggml_tensor * hh = ggml_custom_4d(ctx0, GGML_TYPE_F32, h_up->ne[1], (int64_t) n_expert_used * n_tokens, 1, 1,
+                                                  a_up, 4, llama_moe_lru_host_up, GGML_N_TASKS_MAX, &relu_clamp);
+                ggml_tensor * a_dn[5] = { hh, h_ids, h_keep, h_w, h_down };
+                lru_host_out = ggml_custom_4d(ctx0, GGML_TYPE_F32, h_down->ne[1], n_tokens, 1, 1,
+                                              a_dn, 5, llama_moe_lru_host_down, GGML_N_TASKS_MAX, nullptr);
+                cb(lru_host_out, "ffn_moe_lru_host", il);
+            }
             keep = ggml_reshape_3d(ctx0, ggml_cast(ctx0, keep, GGML_TYPE_F32), 1, n_expert_used, n_tokens);
             weights = ggml_mul(ctx0, weights, keep);
             cb(weights, "ffn_moe_weights_tail", il);
@@ -2959,6 +3056,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (n_expert_used_il == 1) {
         // avoid returning a non-contiguous tensor
         moe_out = ggml_cont(ctx0, moe_out);
+    }
+
+    if (lru_host_out != nullptr) {
+        moe_out = ggml_add(ctx0, moe_out, lru_host_out);
     }
 
     cb(moe_out, "ffn_moe_out", il);

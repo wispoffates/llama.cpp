@@ -23,7 +23,7 @@ struct llama_model_tensor_buft_override;
 struct llama_moe_lru {
     static constexpr int N_KIND = 3; // 0 = gate, 1 = up, 2 = down
     // graph nodes the pooled path adds per layer: decide, 2 views, 3 fills
-    static constexpr int NODES_PER_LAYER = 6;
+    static constexpr int NODES_PER_LAYER = 6 + 16;
     enum kind { KIND_GATE = 0, KIND_UP = 1, KIND_DOWN = 2 };
 
     // rewrite the expert overrides to the pinned host buffer; call before
