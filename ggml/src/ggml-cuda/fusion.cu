@@ -36,6 +36,7 @@
 #include <unordered_map>
 
 
+#include "mm-small-k.cuh"
 #include "fusion-hc-p100.cuh"
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
@@ -2369,6 +2370,31 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
+
+    // p100-series: NemoChonk stream write, MUL_MAT(w, u) -> MUL_MAT(mix, streams) -> ADD in one launch (GGML_CUDA_NC_HC_FUSE=0: off).
+    // The column kernel reads all of a column before it writes it, so dst may be the buffer of streams or of u at the same offsets;
+    // any other overlap with an input refuses.
+    if (node->op == GGML_OP_MUL_MAT && !scaled_mm && i + 2 < cgraph->n_nodes) {
+        static const bool nc_hc_fuse = [] { const char * e = getenv("GGML_CUDA_NC_HC_FUSE"); return !e || atoi(e) != 0; }();
+        ggml_tensor * mm_mix = cgraph->nodes[i + 1];
+        ggml_tensor * add    = cgraph->nodes[i + 2];
+        if (nc_hc_fuse && mm_mix->op == GGML_OP_MUL_MAT && add->op == GGML_OP_ADD && !ggml_get_src_scale(mm_mix, 0) &&
+                node->src[0]->ne[0] == 1 && ggml_are_same_shape(node, mm_mix) && ggml_are_same_shape(node, add) &&
+                ((add->src[0] == node && add->src[1] == mm_mix) || (add->src[0] == mm_mix && add->src[1] == node))) {
+            const ggml_op ops[3]  = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD };
+            const int     outs[1] = { i + 2 };
+            auto clear_of = [&](const ggml_tensor * in) {
+                const char * a0 = (const char *) add->data, * b0 = (const char *) in->data;
+                const bool same = a0 == b0 && in->nb[1] == add->nb[1] && in->ne[0] <= add->ne[0];
+                return same || a0 >= b0 + ggml_nbytes(in) || b0 >= a0 + ggml_nbytes(add);
+            };
+            if (ggml_can_fuse_subgraph(cgraph, i, 3, ops, outs, 1) &&
+                    clear_of(node->src[1]) && clear_of(mm_mix->src[1]) && clear_of(node->src[0]) && clear_of(mm_mix->src[0]) &&
+                    ggml_cuda_hc_write_small_k(*cuda_ctx, node, mm_mix, add)) {
+                return 2;
+            }
+        }
+    }
 
     // p100-series: GLU read only by an h1s (fp16 short-K) MUL_MAT_ID: no launch, the matvec computes it
     if (node->op == GGML_OP_GLU && ggml_cuda_mmvq_h1s_glu_defer(*cuda_ctx, cgraph, i)) {
