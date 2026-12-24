@@ -726,7 +726,17 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 }
                 if (src_ss[0].n_segments == 1) {
                     base_ne_in /= src_ss[0].nr[0];
-                    if (src_ss[0].axis == ggml_n_dims(tensor->src[0]) - 1 && src_ss[0].nr[0] == 1) {
+                    // p100-series: only when the devices' shares divide that dim (NemoChonk GDP with one token: [groups*steps]
+                    // is 1-D then, and the split is on the groups of [1, groups, steps, 1])
+                    bool last_fits = true;
+                    {
+                        const int     dim_last = ggml_n_dims(tensor) - 1;
+                        const int64_t ne_src   = tensor->src[0]->ne[src_ss[0].axis];
+                        for (size_t j = 0; j < n_bufs; j++) {
+                            last_fits = last_fits && ne_src > 0 && (src_ss[0].ne[j]*tensor->ne[dim_last]) % ne_src == 0;
+                        }
+                    }
+                    if (src_ss[0].axis == ggml_n_dims(tensor->src[0]) - 1 && src_ss[0].nr[0] == 1 && last_fits) {
                         return {ggml_backend_meta_split_axis(ggml_n_dims(tensor) - 1), {0}, {1}, 1};
                     }
                     if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && tensor->ne[0] == tensor->src[0]->ne[0] &&
