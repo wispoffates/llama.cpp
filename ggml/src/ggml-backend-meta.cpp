@@ -810,8 +810,15 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         }
         // p100-series: a view of a part of the source is not a reshape, even when a last dim of 1 makes it look contiguous
         // (NemoChonk GDP with one token: the k block [d, groups, steps, 1] out of the [channels, 1] conv output)
-        const bool part_of_split = axis >= 0 && axis < GGML_MAX_DIMS-1 && ggml_nelements(tensor) < ggml_nelements(tensor->src[0]) &&
+        bool part_of_split = axis >= 0 && axis < GGML_MAX_DIMS-1 && ggml_nelements(tensor) < ggml_nelements(tensor->src[0]) &&
             tensor->ne[axis] != tensor->src[0]->ne[axis];
+        if (part_of_split) {
+            // only when a dim of 1 carries a stride that a contiguous tensor would not have
+            part_of_split = false;
+            for (int dim = 1; dim < GGML_MAX_DIMS; dim++) {
+                part_of_split = part_of_split || (tensor->ne[dim] == 1 && tensor->nb[dim] != tensor->nb[dim - 1]*tensor->ne[dim - 1]);
+            }
+        }
         if (!part_of_split && ggml_is_contiguous(tensor) && ggml_is_contiguous(tensor->src[0])) {
             return handle_reshape(src_ss);
         }
