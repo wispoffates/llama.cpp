@@ -1210,6 +1210,54 @@ void ggml_cuda_lru_fill_n(ggml_backend_cuda_context & ctx, ggml_tensor * const *
     for (int k = 0; k < n && staged; k++) {
         staged = descs.d[k].estride % 16 == 0;
     }
+    // p100-series (exp/nano-tp3): copy-engine decode fill (GGML_CUDA_LRU_FILL_DMA=1, inclusive pools). The fill kernel reads host
+    // memory on the SMs of the main stream, so a miss stalls the graph for its whole transfer (Nano, 64 slots: ~57 misses and
+    // ~14 ms per token). Here the host reads the fill list back (one sync of the main stream), then the copy engine moves the
+    // missing experts on the side stream while the main stream goes on; readers of the pools wait as with GGML_CUDA_LRU_OVERLAP.
+    static const bool fill_dma = [] { const char * e = getenv("GGML_CUDA_LRU_FILL_DMA"); return e != nullptr && atoi(e) != 0; }();
+    if (fill_dma && !staged && ctrl == nullptr && !st.decode && !descs.d[0].swap) {
+        if (ctx.lru_ovl_stream == nullptr) {
+            ggml_cuda_set_device(ctx.device);
+            CUDA_CHECK(cudaStreamCreateWithFlags(&ctx.lru_ovl_stream, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ctx.lru_ovl_dec_event, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ctx.lru_ovl_fill_event, cudaEventDisableTiming));
+        }
+        static thread_local std::vector<int32_t> hfl;
+        hfl.resize(3 * (size_t) n_slot + 1);
+        // the fill count first, then only the entries in use
+        ggml_cuda_lru_ovl_join(ctx);   // one fill in flight at a time
+        CUDA_CHECK(cudaMemcpyAsync(hfl.data(), fl, hfl.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream()));
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        const int n_fill = hfl[3 * (size_t) n_slot];
+        if (n_fill <= 0) {
+            return;
+        }
+        for (int j = 0; j < n_fill; j++) {
+            const int32_t sl = hfl[3 * j + 1];
+            const int32_t h  = hfl[3 * j + 2] & 0x3fffffff;
+            for (int k = 0; k < n; k++) {
+                const lru_fill_desc & d = descs.d[k];
+                const char * src_e = d.src + (size_t) h * d.src_estride + d.src_off;
+                char * dst_e = d.pool + (size_t) sl * d.estride;
+                if (d.n_rows == 1) {
+                    CUDA_CHECK(cudaMemcpyAsync(dst_e, src_e, d.seg_bytes, cudaMemcpyHostToDevice, ctx.lru_ovl_stream));
+                } else {
+                    CUDA_CHECK(cudaMemcpy2DAsync(dst_e, d.seg_bytes, src_e, d.src_row_stride, d.seg_bytes, d.n_rows,
+                                                 cudaMemcpyHostToDevice, ctx.lru_ovl_stream));
+                }
+            }
+        }
+        CUDA_CHECK(cudaEventRecord(ctx.lru_ovl_fill_event, ctx.lru_ovl_stream));
+        ctx.lru_ovl_active = true;
+        ctx.lru_ovl_fill   = fl;
+        ctx.lru_ovl_nslot  = n_slot;
+        ctx.lru_ovl_npools = n;
+        for (int k = 0; k < n; k++) {
+            ctx.lru_ovl_pool[k]       = descs.d[k].pool;
+            ctx.lru_ovl_pool_bytes[k] = (size_t) n_slot * descs.d[k].estride;
+        }
+        return;
+    }
     if (!staged) {
         if (ggml_cuda_lru_overlap_enabled() && ctrl == nullptr) {
             if (ctx.lru_ovl_stream == nullptr) {
