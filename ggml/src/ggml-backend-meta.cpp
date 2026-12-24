@@ -808,7 +808,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 return src_ss[0];
             }
         }
-        if (ggml_is_contiguous(tensor) && ggml_is_contiguous(tensor->src[0])) {
+        // p100-series: a view of a part of the source is not a reshape, even when a last dim of 1 makes it look contiguous
+        // (NemoChonk GDP with one token: the k block [d, groups, steps, 1] out of the [channels, 1] conv output)
+        const bool part_of_split = axis >= 0 && axis < GGML_MAX_DIMS-1 && ggml_nelements(tensor) < ggml_nelements(tensor->src[0]) &&
+            tensor->ne[axis] != tensor->src[0]->ne[axis];
+        if (!part_of_split && ggml_is_contiguous(tensor) && ggml_is_contiguous(tensor->src[0])) {
             return handle_reshape(src_ss);
         }
         if (!ggml_is_permuted(tensor) && !ggml_is_permuted(tensor->src[0]) && axis >= 0 && axis < GGML_MAX_DIMS-1) {
