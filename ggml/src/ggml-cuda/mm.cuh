@@ -29,6 +29,11 @@ struct ggml_cuda_mm_fusion_args_device {
     void * shared_dst = nullptr; // of the type of dst
     uint32_t shared_stride_col_dst = 0;
     ggml_type x_bias_type = GGML_TYPE_F32;
+    // p100-series LRU fill overlap (GGML_CUDA_LRU_OVERLAP=1): an entry is pending when its pool slot is a fill target of the
+    // in-flight fill (fill list: [3*j+1] = slot, count at [3*n_slot]); mode 1 = skip pending entries, 2 = only pending entries
+    const int32_t * ovl_fill = nullptr;
+    int ovl_nslot = 0;
+    int ovl_mode = 0;
 };
 
 // p100-series (phase CVT): the cuBLAS fp16 src1 cache of a context (mm.cu), freed by ggml-cuda.cu

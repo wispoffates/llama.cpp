@@ -1128,9 +1128,12 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 
     "SIGMOID_BACK",
+    "LRU_DECIDE",
+    "LRU_FILL",
+    "LRU_ASSEMBLE",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1245,9 +1248,12 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 
     "sigmoid_back(x)",
+    "lru_decide(ids,state)",
+    "pool[slot]=src[expert]",
+    "w[expert]=pool[slot]|src[expert]",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6179,6 +6185,135 @@ struct ggml_tensor * ggml_rwkv_wkv7(
     result->src[6] = state;
 
     return result;
+}
+
+struct ggml_tensor * ggml_lru_decide(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ids,
+        struct ggml_tensor  * state,
+        int32_t               n_expert,
+        int32_t               n_slot) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(state->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_nelements(state) >= (int64_t) n_expert + 2 * n_slot + 3);
+
+    const int64_t ne[1] = { ggml_nelements(ids) + 3 * (int64_t) n_slot + 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_I32, 1, ne);
+
+    ggml_set_op_params_i32(result, 0, n_expert);
+    ggml_set_op_params_i32(result, 1, n_slot);
+
+    result->op     = GGML_OP_LRU_DECIDE;
+    result->src[0] = ids;
+    result->src[1] = state;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_lru_fill(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * fill_list,
+        struct ggml_tensor  * src,
+        struct ggml_tensor  * pool) {
+    struct ggml_tensor * result = ggml_view_tensor(ctx, pool);
+
+    ggml_set_op_params(result, &src, sizeof(src));
+    // op param 2: the decide's id count = an upper bound on the fills (fill_list is a view of the decide output
+    // [slot ids (n_ids) | fill list (2*n_slot + 1)]); the backend sizes the fill grid by it
+    const int64_t n_ids = fill_list->view_src ? fill_list->view_src->ne[0] - fill_list->ne[0] : 0;
+    ggml_set_op_params_i32(result, 2, (int32_t) n_ids);
+    // op param 3: exclusive cache (the decide's state carries the expert -> host slot map): the fill swaps
+    const struct ggml_tensor * dec = fill_list->view_src;
+    int32_t swap = 0;
+    if (dec != NULL && dec->op == GGML_OP_LRU_DECIDE) {
+        const int64_t n_expert = ggml_get_op_params_i32(dec, 0), n_slot = ggml_get_op_params_i32(dec, 1);
+        swap = ggml_nelements(dec->src[1]) >= 2 * n_expert + 2 * n_slot + 3;
+    }
+    ggml_set_op_params_i32(result, 3, swap);
+    // op param 7: exclusive (host pool laid out per device: [device][host slot][slice]); set even when a refill clears swap
+    ggml_set_op_params_i32(result, 7, swap);
+    result->op     = GGML_OP_LRU_FILL;
+    result->src[0] = fill_list;
+    result->src[1] = pool;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_lru_assemble(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * src,
+        struct ggml_tensor  * pool,
+        int64_t               n_expert) {
+    GGML_ASSERT(state->type == GGML_TYPE_I32);
+    GGML_ASSERT(src->type == pool->type && src->ne[0] == pool->ne[0] && src->ne[1] == pool->ne[1]);
+    GGML_ASSERT(ggml_nelements(state) >= n_expert + 2 * pool->ne[2] + 3);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, pool->type, pool->ne[0], pool->ne[1], n_expert);
+
+    ggml_set_op_params(result, &src, sizeof(src));
+    result->op     = GGML_OP_LRU_ASSEMBLE;
+    result->src[0] = state;
+    result->src[1] = pool;
+
+    return result;
+}
+
+// op params: decide [0] n_expert [1] n_slot [2..3] ctrl [4] layer; fill [0..1] src [2] n_ids [3] swap [4..5] ctrl [6] layer;
+// assemble [0..1] src [2..3] ctrl [4] layer
+struct ggml_tensor * ggml_lru_remap(
+        struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * state, int32_t n_expert, int32_t n_slot) {
+    struct ggml_tensor * r = ggml_lru_decide(ctx, ids, state, n_expert, n_slot);
+    ggml_set_op_params_i32(r, 5, 1);   // remap only
+    return r;
+}
+
+struct ggml_tensor * ggml_lru_decide_ext(
+        struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * state,
+        int32_t n_expert, int32_t n_slot, struct ggml_lru_ctrl * ctrl, int32_t layer) {
+    struct ggml_tensor * r = ggml_lru_decide(ctx, ids, state, n_expert, n_slot);
+    memcpy((char *) r->op_params + 8, &ctrl, sizeof(ctrl));
+    ggml_set_op_params_i32(r, 4, layer);
+    return r;
+}
+
+struct ggml_tensor * ggml_lru_decide_tail(
+        struct ggml_context * ctx, struct ggml_tensor * ids, struct ggml_tensor * state,
+        int32_t n_expert, int32_t n_slot, struct ggml_lru_ctrl * ctrl, int32_t layer, int32_t tail) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && state->type == GGML_TYPE_I32 && tail > 0);
+    GGML_ASSERT(ggml_nelements(state) >= (int64_t) n_expert + 2 * n_slot + 3);
+    const int64_t ne[1] = { 2 * ggml_nelements(ids) + 3 * (int64_t) n_slot + 1 };   // slots | fill list | keep flags
+    struct ggml_tensor * r = ggml_new_tensor(ctx, GGML_TYPE_I32, 1, ne);
+    ggml_set_op_params_i32(r, 0, n_expert);
+    ggml_set_op_params_i32(r, 1, n_slot);
+    memcpy((char *) r->op_params + 8, &ctrl, sizeof(ctrl));
+    ggml_set_op_params_i32(r, 4, layer);
+    ggml_set_op_params_i32(r, 6, tail);
+    r->op     = GGML_OP_LRU_DECIDE;
+    r->src[0] = ids;
+    r->src[1] = state;
+    return r;
+}
+
+struct ggml_tensor * ggml_lru_fill_ext(
+        struct ggml_context * ctx, struct ggml_tensor * fill_list, struct ggml_tensor * src, struct ggml_tensor * pool,
+        struct ggml_lru_ctrl * ctrl, int32_t layer) {
+    struct ggml_tensor * r = ggml_lru_fill(ctx, fill_list, src, pool);
+    if (ctrl != NULL) {
+        ggml_set_op_params_i32(r, 3, 0);   // refill: no write-back
+    }
+    memcpy((char *) r->op_params + 16, &ctrl, sizeof(ctrl));
+    ggml_set_op_params_i32(r, 6, layer);
+    return r;
+}
+
+struct ggml_tensor * ggml_lru_assemble_ext(
+        struct ggml_context * ctx, struct ggml_tensor * state, struct ggml_tensor * src, struct ggml_tensor * pool,
+        int64_t n_expert, struct ggml_lru_ctrl * ctrl, int32_t layer) {
+    struct ggml_tensor * r = ggml_lru_assemble(ctx, state, src, pool, n_expert);
+    memcpy((char *) r->op_params + 8, &ctrl, sizeof(ctrl));
+    ggml_set_op_params_i32(r, 4, layer);
+    return r;
 }
 
 // ggml_unary

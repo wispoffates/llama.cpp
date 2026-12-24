@@ -6,6 +6,7 @@
 #include "llama-batch.h"
 #include "llama-cparams.h"
 #include "llama-sampler.h"
+#include "llama-moe-lru.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -1817,6 +1818,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     cb_func          (params.cb),
+    lru              (params.lru),
     res              (params.res),
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
@@ -2621,6 +2623,106 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // host experts: compute the ids on the device, as the router ids are, because the MoE cache and the expert copy read them there
         if (down_exps->buffer && ggml_backend_buffer_is_host(down_exps->buffer)) {
             selected_experts = ggml_cont(ctx0, selected_experts);
+        }
+    }
+
+    // lookahead measurement (LLAMA_MOE_LOOKAHEAD_TRACE=1, with LLAMA_MOE_TRACE): predict the next pooled layer's experts by
+    // applying its router to this layer's MoE input; the node "ffn_moe_pred-<next layer>" is dumped by the trace hook
+    static const bool la_trace = [] { const char * e = getenv("LLAMA_MOE_LOOKAHEAD_TRACE"); return e && atoi(e) != 0; }();
+    if (la_trace && lru != nullptr && lru->pooled(il) && n_tokens > 0) {
+        const int nx = lru->next_pooled(il);
+        if (nx >= 0 && lru->router_get(nx, 0) != nullptr) {
+            ggml_tensor * pl = ggml_mul_mat(ctx0, lru->router_get(nx, 0), cur);   // [n_expert, n_tokens]
+            if (lru->router_get(nx, 1)) {
+                pl = ggml_add(ctx0, pl, lru->router_get(nx, 1));
+            }
+            ggml_tensor * sel = pl;
+            if (lru->router_get(nx, 2)) {   // selection bias is added to the gated probabilities
+                ggml_tensor * pp = gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID ? ggml_sigmoid(ctx0, pl) : ggml_soft_max(ctx0, pl);
+                sel = ggml_add(ctx0, pp, lru->router_get(nx, 2));
+            }
+            ggml_tensor * pred = ggml_argsort_top_k(ctx0, sel, n_expert_used);
+            ggml_format_name(pred, "ffn_moe_pred-%d", nx);
+            ggml_build_forward_expand(gf, pred);
+        }
+    }
+
+    if (lru != nullptr && lru->pooled(il) &&
+        n_tokens > 0 && (int64_t) n_tokens * n_expert_used <= lru->n_slots_min()) {
+        GGML_ASSERT(gate_up_exps == nullptr && up_exps_b == nullptr && gate_exps_b == nullptr &&
+                    down_exps_b == nullptr && gate_up_exps_b == nullptr &&
+                    // #32669: ".scale" tensors now come from the model (build_lora_mm_id applies them); the pooled path has none
+                    get_weight_scale(up_exps) == nullptr && get_weight_scale(gate_exps) == nullptr &&
+                    get_weight_scale(down_exps) == nullptr);
+        // LLAMA_MOE_LRU_TAIL_SKIP=R (Strata's route-tail skip, 1-based rank): a missing expert that every token of the batch ranks R or
+        // lower is neither filled nor computed and its routing weight is dropped (no renormalisation). 0 / unset = off.
+        static const int tail_rank = [] { const char * e = getenv("LLAMA_MOE_LRU_TAIL_SKIP"); return e ? atoi(e) : 0; }();
+        const int tail = tail_rank > 1 && tail_rank <= n_expert_used ? tail_rank - 1 : 0;
+        ggml_tensor * out = tail > 0 ?
+            ggml_lru_decide_tail(ctx0, selected_experts, lru->state_get(il), (int32_t) hparams.n_expert, (int32_t) lru->n_slots(il),
+                                 lru->ctrl(), lru->pool_index(il), tail) :
+            ggml_lru_decide_ext(ctx0, selected_experts, lru->state_get(il),
+                                            (int32_t) hparams.n_expert, (int32_t) lru->n_slots(il), lru->ctrl(), lru->pool_index(il));
+        if (tail > 0) {
+            ggml_tensor * keep = ggml_view_1d(ctx0, out, (int64_t) n_expert_used * n_tokens,
+                                              ((int64_t) n_expert_used * n_tokens + 3 * lru->n_slots(il) + 1) * sizeof(int32_t));
+            keep = ggml_reshape_3d(ctx0, ggml_cast(ctx0, keep, GGML_TYPE_F32), 1, n_expert_used, n_tokens);
+            weights = ggml_mul(ctx0, weights, keep);
+            cb(weights, "ffn_moe_weights_tail", il);
+        }
+        ggml_tensor * slot = ggml_view_2d(ctx0, out, n_expert_used, n_tokens,
+                                          n_expert_used * sizeof(int32_t), 0);
+        ggml_build_forward_expand(gf, slot);
+        ggml_tensor * flist = ggml_view_1d(ctx0, out, 3 * lru->n_slots(il) + 1,
+                                           (int64_t) n_expert_used * n_tokens * sizeof(int32_t));
+        ggml_tensor * upd[llama_moe_lru::N_KIND];
+        for (int fk = 0; fk < 3; fk++) {
+            upd[fk] = ggml_lru_fill_ext(ctx0, flist, lru->exps_get(il, fk), lru->pool_get(il, fk), lru->ctrl(), lru->pool_index(il));
+            ggml_build_forward_expand(gf, upd[fk]);
+        }
+        up_exps   = upd[llama_moe_lru::KIND_UP];
+        gate_exps = upd[llama_moe_lru::KIND_GATE];
+        down_exps = upd[llama_moe_lru::KIND_DOWN];
+        selected_experts = slot;
+    } else if (lru != nullptr && lru->pooled(il) && n_tokens > 0 && lru->assemble()) {
+        // large batch: the pools hold the recently used experts, so build the full expert tensors on the GPU from the
+        // pools plus the missing experts from pinned host memory, instead of the scheduler uploading every expert
+        ggml_tensor * asmb[llama_moe_lru::N_KIND];
+        auto ahead = lru_asm_ahead.find(il);
+        if (ahead != lru_asm_ahead.end()) {
+            for (int fk = 0; fk < 3; fk++) {
+                asmb[fk] = ahead->second[fk];
+            }
+            lru_asm_ahead.erase(ahead);
+        } else {
+            for (int fk = 0; fk < 3; fk++) {
+                asmb[fk] = ggml_lru_assemble_ext(ctx0, lru->state_get(il), lru->exps_get(il, fk), lru->pool_get(il, fk), hparams.n_expert, lru->ctrl(), lru->pool_index(il));
+            }
+        }
+        // the next pooled layer's experts do not depend on anything computed here: put their assembly into the graph now,
+        // before this layer's expert matmuls, so the backend can run it on a side stream during this layer's MoE and the
+        // next layer's attention (one extra layer of assembled experts stays live)
+        if (lru->prefetch()) {
+            int nx = il + 1;
+            while (nx < (int) hparams.n_layer() && !lru->pooled(nx)) {
+                nx++;
+            }
+            if (nx < (int) hparams.n_layer() && lru_asm_ahead.find(nx) == lru_asm_ahead.end()) {
+                std::array<ggml_tensor *, 3> nxt;
+                for (int fk = 0; fk < 3; fk++) {
+                    nxt[fk] = ggml_lru_assemble_ext(ctx0, lru->state_get(nx), lru->exps_get(nx, fk), lru->pool_get(nx, fk), hparams.n_expert, lru->ctrl(), lru->pool_index(nx));
+                    ggml_build_forward_expand(gf, nxt[fk]);
+                }
+                lru_asm_ahead[nx] = nxt;
+            }
+        }
+        up_exps   = asmb[llama_moe_lru::KIND_UP];
+        gate_exps = asmb[llama_moe_lru::KIND_GATE];
+        down_exps = asmb[llama_moe_lru::KIND_DOWN];
+        if (lru->is_exclusive()) {
+            // the exclusive assembly is laid out [pool slots | host slots]: remap the expert ids to match
+            ggml_tensor * rm = ggml_lru_remap(ctx0, selected_experts, lru->state_get(il), (int32_t) hparams.n_expert, (int32_t) lru->n_slots(il));
+            selected_experts = ggml_view_2d(ctx0, rm, n_expert_used, n_tokens, n_expert_used * sizeof(int32_t), 0);
         }
     }
 
