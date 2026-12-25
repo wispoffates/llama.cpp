@@ -22,7 +22,7 @@ void ggml_cuda_op_nc_gdp_gate(ggml_backend_cuda_context & ctx, const float * alp
 
 // output tail: (x * silu(gate)) -> rms_norm over V -> * w
 void ggml_cuda_op_nc_gdp_tail(ggml_backend_cuda_context & ctx, const float * x, const float * gate, const float * w, float * dst,
-                              int V, int H, int T, float eps);
+                              int V, int H, int T, float eps, char * prep = nullptr, size_t off_ys = 0, size_t off_s16 = 0);
 
 // stream read: mul_mat(w [K, 1], streams [K, E*T]) -> rms_norm over E -> * nw
 void ggml_cuda_op_nc_hc_read_norm(ggml_backend_cuda_context & ctx, const float * w, const float * streams, const float * nw, float * dst,

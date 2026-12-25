@@ -77,22 +77,50 @@ void ggml_cuda_op_nc_gdp_gate(ggml_backend_cuda_context & ctx, const float * alp
     nc_gdp_gate_f32<<<(n + 127) / 128, 128, 0, ctx.stream()>>>(alpha, sa1, dt, a, dst, H, R, n);
 }
 
-// one block per (head, token) row of V values
+// one block per (head, token) row of V values. y != nullptr (one token): also the GP100 fp16 activation prep of the result
+// (gp100_prep_act's layout and expressions, one 32-value block per warp) for the matvec that reads it.
 static __global__ void nc_gdp_tail_f32(const float * x, const float * gate, const float * w, float * dst, const int V, const int H,
-                                       const float eps) {
+                                       const float eps, half * y, float2 * ys, float * s16) {
     __shared__ float s_sum[32];
     const int     i = threadIdx.x;
     const int     h = blockIdx.x % H;
     const int64_t o = (int64_t) blockIdx.x * V + i;
-    const float   y = ggml_cuda_op_silu_single(gate[o]) * x[o];
-    const float sum = nc_block_sum(y * y, s_sum);
+    const float   g = ggml_cuda_op_silu_single(gate[o]) * x[o];
+    const float sum = nc_block_sum(g * g, s_sum);
     const float sc  = rsqrtf(sum / V + eps);
-    dst[o] = (sc * y) * w[h*V + i];
+    const float v   = (sc * g) * w[h*V + i];
+    dst[o] = v;
+    if (y != nullptr) {
+        const int b = blockIdx.x * (V / WARP_SIZE) + threadIdx.x / WARP_SIZE;
+        const int l = threadIdx.x % WARP_SIZE;
+        float a = fabsf(v);
+        float s = v;
+#pragma unroll
+        for (int k = 1; k < 16; k <<= 1) {
+            a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, k));
+            s += __shfl_xor_sync(0xFFFFFFFF, s, k);
+        }
+        if (l % 16 == 0) {
+            s16[2 * b + l / 16] = s;
+        }
+        a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, 16));
+        s += __shfl_xor_sync(0xFFFFFFFF, s, 16);
+        int e = 0;
+        if (a > 0.0f) {
+            frexpf(a, &e);
+        }
+        const int k = 15 - e;
+        y[b * 32 + l] = __float2half_rn(ldexpf(v, k));
+        if (l == 0) {
+            ys[b] = make_float2(ldexpf(1.0f, 24 - k), s);
+        }
+    }
 }
 
 void ggml_cuda_op_nc_gdp_tail(ggml_backend_cuda_context & ctx, const float * x, const float * gate, const float * w, float * dst,
-                              int V, int H, int T, float eps) {
-    nc_gdp_tail_f32<<<H * T, V, 0, ctx.stream()>>>(x, gate, w, dst, V, H, eps);
+                              int V, int H, int T, float eps, char * prep, size_t off_ys, size_t off_s16) {
+    nc_gdp_tail_f32<<<H * T, V, 0, ctx.stream()>>>(x, gate, w, dst, V, H, eps, (half *) prep,
+        prep ? (float2 *) (prep + off_ys) : nullptr, prep ? (float *) (prep + off_s16) : nullptr);
 }
 
 // one block per token, each thread takes the columns tid, tid + 1024, ...
