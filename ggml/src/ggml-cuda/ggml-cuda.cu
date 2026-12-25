@@ -2153,7 +2153,8 @@ static void ggml_cuda_node_dump(const ggml_backend_cuda_context & ctx, const ggm
     static int last_i = 1 << 30, n_graph = 0;
     if (i < last_i || (i == last_i && what[0] == 'n')) {   // a new graph
         if (f) { fclose(f); f = nullptr; }
-        if (n_graph < max_graphs) {
+        static const int skip = [] { const char * e = getenv("GGML_CUDA_NODE_DUMP_SKIP"); return e ? atoi(e) : 0; }();
+        if (n_graph >= skip && n_graph < skip + max_graphs) {
             char path[512];
             snprintf(path, sizeof(path), "%s.%d.txt", prefix, n_graph);
             f = fopen(path, "w");
