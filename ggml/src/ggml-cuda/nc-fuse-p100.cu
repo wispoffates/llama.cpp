@@ -1,5 +1,6 @@
 #include "nc-fuse-p100.cuh"
 #include "common.cuh"
+#include "common-reduce.cuh"
 #include "unary.cuh"
 
 // block-wide sum of one value per thread (block size a multiple of 32, at most 1024)
