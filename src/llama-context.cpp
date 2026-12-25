@@ -2774,8 +2774,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    // moe-lru: a short token batch (a chat turn, a prompt tail) read in one pass touches more experts per pooled layer than
+    // the pool keeps warm, so it pays one host->GPU fill per miss (36 tokens: 2.4 s vs ~21 ms/token decode). Read batches of
+    // <= LLAMA_MOE_LRU_SMALL_N tokens in pieces of LLAMA_MOE_LRU_SMALL_UB tokens instead (the decode path).
+    uint32_t n_ubatch_eff = cparams.n_ubatch;
+    if (lru && !embd_all && !balloc->has_spans()) {
+        static const uint32_t small_n  = getenv("LLAMA_MOE_LRU_SMALL_N")  ? (uint32_t) atoi(getenv("LLAMA_MOE_LRU_SMALL_N"))  : 0;
+        static const uint32_t small_ub = getenv("LLAMA_MOE_LRU_SMALL_UB") ? (uint32_t) atoi(getenv("LLAMA_MOE_LRU_SMALL_UB")) : 4;
+        if (small_n > 0 && n_tokens_all <= small_n && small_ub > 0 && small_ub < n_ubatch_eff) {
+            n_ubatch_eff = small_ub;
+        }
+    }
+
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, n_ubatch_eff, embd_all);
         if (!mctx) {
             return -2;
         }
