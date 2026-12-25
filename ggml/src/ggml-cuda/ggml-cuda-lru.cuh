@@ -1301,8 +1301,35 @@ void ggml_cuda_lru_fill_n(ggml_backend_cuda_context & ctx, ggml_tensor * const *
         hfl.resize(3 * (size_t) n_slot + 1);
         // the fill count first, then only the entries in use
         ggml_cuda_lru_ovl_join(ctx);   // one fill in flight at a time
-        CUDA_CHECK(cudaMemcpyAsync(hfl.data(), fl, hfl.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream()));
-        CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        // p100-series (LH1, 12-25): the read-back went to pageable memory, which the driver stages, page-locks and completes
+        // synchronously: 36 % of the dispatch threads' decode samples sat in this one cudaMemcpyAsync (with TLB-shootdown IPIs on
+        // the other vCPUs). Now a pinned buffer per dispatch thread, and only the count unless something is missing
+        // (GGML_CUDA_LRU_FL_PINNED=0: as before).
+        static const bool fl_pinned = [] { const char * e = getenv("GGML_CUDA_LRU_FL_PINNED"); return e == nullptr || atoi(e) != 0; }();
+        if (fl_pinned) {
+            static thread_local int32_t * hfl_p   = nullptr;
+            static thread_local size_t    hfl_cap = 0;
+            if (hfl_cap < hfl.size()) {
+                if (hfl_p != nullptr) {
+                    CUDA_CHECK(cudaFreeHost(hfl_p));
+                }
+                CUDA_CHECK(cudaHostAlloc((void **) &hfl_p, hfl.size() * sizeof(int32_t), cudaHostAllocDefault));
+                hfl_cap = hfl.size();
+            }
+            CUDA_CHECK(cudaMemcpyAsync(hfl_p, fl + 3 * (size_t) n_slot, sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            const int nf = hfl_p[0];
+            if (nf <= 0) {
+                return;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(hfl_p, fl, 3 * (size_t) nf * sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            memcpy(hfl.data(), hfl_p, 3 * (size_t) nf * sizeof(int32_t));
+            hfl[3 * (size_t) n_slot] = nf;
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(hfl.data(), fl, hfl.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+        }
         const int n_fill = hfl[3 * (size_t) n_slot];
         if (n_fill <= 0) {
             return;
