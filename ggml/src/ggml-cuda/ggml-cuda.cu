@@ -2141,6 +2141,41 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 
 #include "ggml-cuda-lru.cuh"
 
+// p100-series debug: GGML_CUDA_NODE_DUMP=<prefix> writes the node list of device 0's first graphs (GGML_CUDA_NODE_DUMP_MAX, default 6)
+// with what the dispatch did with each node (noop / fused +n / run) to <prefix>.<n>.txt
+static void ggml_cuda_node_dump(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, const char * what, int n = 0) {
+    static const char * prefix = getenv("GGML_CUDA_NODE_DUMP");
+    if (prefix == nullptr || ctx.device != 0) {
+        return;
+    }
+    static const int max_graphs = [] { const char * e = getenv("GGML_CUDA_NODE_DUMP_MAX"); return e ? atoi(e) : 6; }();
+    static FILE * f = nullptr;
+    static int last_i = 1 << 30, n_graph = 0;
+    if (i < last_i || (i == last_i && what[0] == 'n')) {   // a new graph
+        if (f) { fclose(f); f = nullptr; }
+        if (n_graph < max_graphs) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s.%d.txt", prefix, n_graph);
+            f = fopen(path, "w");
+            if (f) { fprintf(f, "# graph %d: %d nodes\n", n_graph, cgraph->n_nodes); }
+        }
+        n_graph++;
+    }
+    last_i = i;
+    if (!f) {
+        return;
+    }
+    const ggml_tensor * t = cgraph->nodes[i];
+    fprintf(f, "%5d %-6s %2d %-18s %-28s [%lld,%lld,%lld,%lld] %s", i, what, n, ggml_op_name(t->op), t->name,
+            (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], ggml_type_name(t->type));
+    for (int k = 0; k < GGML_MAX_SRC && t->src[k]; ++k) {
+        const ggml_tensor * q = t->src[k];
+        fprintf(f, " | %s:%s:%s[%lld,%lld,%lld]", ggml_op_name(q->op), q->name, ggml_type_name(q->type), (long long) q->ne[0], (long long) q->ne[1], (long long) q->ne[2]);
+    }
+    fprintf(f, "\n");
+    fflush(f);
+}
+
 // p100-series: prefill copy/compute overlap for LRU_ASSEMBLE (GGML_CUDA_LRU_ASYNC=0: on the main stream). The side stream gets
 // a narrow grid (GGML_CUDA_LRU_ASYNC_GX, default 4 blocks per expert): zero-copy reads need only a few warps in flight to fill
 // PCIe, and every SM the assembly takes is one the overlapped compute does not get.
@@ -3113,10 +3148,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 prev_i = i;
 
                 if (ggml_cuda_is_view_or_noop(node)) {
+                    ggml_cuda_node_dump(*cuda_ctx, cgraph, i, "noop");
                     continue;
                 }
 
                 if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    ggml_cuda_node_dump(*cuda_ctx, cgraph, i, "nocmp");
                     continue;
                 }
 
@@ -3148,6 +3185,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                ggml_cuda_node_dump(*cuda_ctx, cgraph, i, nodes_to_skip != 0 ? "FUSE" : "run", nodes_to_skip);
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
