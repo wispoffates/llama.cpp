@@ -775,6 +775,7 @@ static bool ggml_cuda_same_or_disjoint(const ggml_tensor * a, const ggml_tensor 
 }
 
 #include "fusion-gdn-p100.cuh"
+#include "fusion-nc-p100.cuh"
 
 
 static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, ggml_cuda_topk_moe_args & args) {
@@ -2347,6 +2348,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (ggml_cuda_nc_fuse_mask() & 30) {
+        if (int n = ggml_cuda_try_nc_fuse(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
 
     if (ggml_cuda_info().devices[cuda_ctx->device].cc >= GGML_CUDA_CC_VOLTA) {
         if (node->op == GGML_OP_GET_ROWS) {

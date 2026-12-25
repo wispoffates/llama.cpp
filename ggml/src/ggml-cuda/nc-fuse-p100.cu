@@ -1,0 +1,134 @@
+#include "nc-fuse-p100.cuh"
+#include "common.cuh"
+#include "unary.cuh"
+
+// block-wide sum of one value per thread (block size a multiple of 32, at most 1024)
+static __device__ __forceinline__ float nc_block_sum(float v, float * s_sum) {
+    v = warp_reduce_sum(v);
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    if (blockDim.x > WARP_SIZE) {
+        if (lane == 0) {
+            s_sum[warp] = v;
+        }
+        __syncthreads();
+        v = threadIdx.x < blockDim.x / WARP_SIZE ? s_sum[threadIdx.x] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (threadIdx.x == 0) {
+            s_sum[0] = v;
+        }
+        __syncthreads();
+        v = s_sum[0];
+        __syncthreads();
+    }
+    return v;
+}
+
+// one block per (head, step, token) row of D values
+static __global__ void nc_gdp_prep_f32(const ggml_cuda_nc_gdp_prep p) {
+    __shared__ float s_sum[32];
+    const int b = blockIdx.x;
+    const int h = b % p.H;
+    const int s = (b / p.H) % p.R;
+    const int t = b / (p.H * p.R);
+    const int i = threadIdx.x;
+    const int64_t o = (int64_t) b * p.D + i;
+
+    // k: rms_norm -> scale
+    {
+        const float x   = p.k[i + h*p.sk1 + s*p.sk2 + t*p.sk3];
+        const float sum = nc_block_sum(x * x, s_sum);
+        const float sc  = rsqrtf(sum / p.D + p.eps_k);
+        p.k_out[o] = p.scale_k * (sc * x);
+    }
+    // value: zeros behind the V values
+    p.v_out[o] = i < p.V ? p.v[i + h*p.sv1 + s*p.sv2 + t*p.sv3] : 0.0f;
+    // q: only the last step, zeros in front
+    if (s == p.R - 1) {
+        const float x   = p.q[i + h*p.sq1 + t*p.sq3];
+        const float sum = nc_block_sum(x * x, s_sum);
+        const float sc  = rsqrtf(sum / p.D + p.eps_q);
+        p.q_out[o] = p.scale_q * (sc * x);
+    } else {
+        p.q_out[o] = 0.0f;
+    }
+}
+
+void ggml_cuda_op_nc_gdp_prep(ggml_backend_cuda_context & ctx, const ggml_cuda_nc_gdp_prep & p) {
+    nc_gdp_prep_f32<<<p.H * p.R * p.T, p.D, 0, ctx.stream()>>>(p);
+}
+
+static __global__ void nc_gdp_gate_f32(const float * alpha, const int64_t sa1, const float * dt, const float * a, float * dst,
+                                       const int H, const int R, const int n) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) {
+        return;
+    }
+    const int h = idx % H;
+    const int s = (idx / H) % R;
+    const int t = idx / (H * R);
+    dst[idx] = s == 0 ? ggml_cuda_op_softplus_single(alpha[h + t*sa1] + dt[h]) * a[h] : 0.0f;
+}
+
+void ggml_cuda_op_nc_gdp_gate(ggml_backend_cuda_context & ctx, const float * alpha, int64_t sa1, const float * dt, const float * a,
+                              float * dst, int H, int R, int T) {
+    const int n = H * R * T;
+    nc_gdp_gate_f32<<<(n + 127) / 128, 128, 0, ctx.stream()>>>(alpha, sa1, dt, a, dst, H, R, n);
+}
+
+// one block per (head, token) row of V values
+static __global__ void nc_gdp_tail_f32(const float * x, const float * gate, const float * w, float * dst, const int V, const int H,
+                                       const float eps) {
+    __shared__ float s_sum[32];
+    const int     i = threadIdx.x;
+    const int     h = blockIdx.x % H;
+    const int64_t o = (int64_t) blockIdx.x * V + i;
+    const float   y = ggml_cuda_op_silu_single(gate[o]) * x[o];
+    const float sum = nc_block_sum(y * y, s_sum);
+    const float sc  = rsqrtf(sum / V + eps);
+    dst[o] = (sc * y) * w[h*V + i];
+}
+
+void ggml_cuda_op_nc_gdp_tail(ggml_backend_cuda_context & ctx, const float * x, const float * gate, const float * w, float * dst,
+                              int V, int H, int T, float eps) {
+    nc_gdp_tail_f32<<<H * T, V, 0, ctx.stream()>>>(x, gate, w, dst, V, H, eps);
+}
+
+// one block per token, each thread takes the columns tid, tid + 1024, ...
+template <int K>
+static __global__ void nc_hc_read_norm_f32(const float * w, const float * streams, const float * nw, float * dst, const int E, const float eps) {
+    __shared__ float s_sum[32];
+    const float * sc = streams + (int64_t) blockIdx.x * E * K;
+    float *       dc = dst     + (int64_t) blockIdx.x * E;
+    float wk[K];
+    for (int k = 0; k < K; ++k) {
+        wk[k] = w[k];
+    }
+    float xs[4];
+    float sum = 0.0f;
+    int   n   = 0;
+    for (int col = threadIdx.x; col < E; col += blockDim.x, ++n) {
+        float x = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            x += wk[k] * sc[(int64_t) col * K + k];
+        }
+        xs[n] = x;
+        sum  += x * x;
+    }
+    sum = nc_block_sum(sum, s_sum);
+    const float scale = rsqrtf(sum / E + eps);
+    n = 0;
+    for (int col = threadIdx.x; col < E; col += blockDim.x, ++n) {
+        dc[col] = (scale * xs[n]) * nw[col];
+    }
+}
+
+void ggml_cuda_op_nc_hc_read_norm(ggml_backend_cuda_context & ctx, const float * w, const float * streams, const float * nw, float * dst,
+                                  int K, int E, int T, float eps) {
+    GGML_ASSERT(E <= 4096 && (K == 2 || K == 3 || K == 4));
+    switch (K) {
+        case 2: nc_hc_read_norm_f32<2><<<T, 1024, 0, ctx.stream()>>>(w, streams, nw, dst, E, eps); break;
+        case 3: nc_hc_read_norm_f32<3><<<T, 1024, 0, ctx.stream()>>>(w, streams, nw, dst, E, eps); break;
+        case 4: nc_hc_read_norm_f32<4><<<T, 1024, 0, ctx.stream()>>>(w, streams, nw, dst, E, eps); break;
+    }
+}
