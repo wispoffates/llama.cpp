@@ -6316,6 +6316,11 @@ struct ggml_tensor * ggml_lru_assemble_ext(
     return r;
 }
 
+void ggml_lru_assemble_set_ids(struct ggml_tensor * assembled, struct ggml_tensor * ids) {
+    GGML_ASSERT(assembled->op == GGML_OP_LRU_ASSEMBLE && ids->type == GGML_TYPE_I32);
+    assembled->src[2] = ids;
+}
+
 // ggml_unary
 
 static struct ggml_tensor * ggml_unary_impl(

@@ -2797,6 +2797,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             for (int fk = 0; fk < 3; fk++) {
                 if (lru->pool_get(il, fk) == nullptr) continue;
                 asmb[fk] = ggml_lru_assemble_ext(ctx0, lru->state_get(il), lru->exps_get(il, fk), lru->pool_get(il, fk), hparams.n_expert, lru->ctrl(), lru->pool_index(il));
+                // LLAMA_MOE_LRU_SPARSE=1: bring only the experts this batch selected (inclusive pools, no prefetch)
+                static const bool sparse = [] { const char * e = getenv("LLAMA_MOE_LRU_SPARSE"); return e && atoi(e) != 0; }();
+                if (sparse && !lru->is_exclusive()) {
+                    ggml_lru_assemble_set_ids(asmb[fk], selected_experts);
+                }
             }
         }
         // the next pooled layer's experts do not depend on anything computed here: put their assembly into the graph now,

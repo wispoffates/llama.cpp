@@ -2565,6 +2565,8 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_lru_assemble_ext(
             struct ggml_context * ctx, struct ggml_tensor * state, struct ggml_tensor * src, struct ggml_tensor * pool,
             int64_t n_expert, struct ggml_lru_ctrl * ctrl, int32_t layer);
+    // sparse assembly: only the experts named in ids ([n_used, n_tokens], I32) are brought; the other entries stay undefined
+    GGML_API void ggml_lru_assemble_set_ids(struct ggml_tensor * assembled, struct ggml_tensor * ids);
 
     /* Solves a specific equation of the form Ax=B, where A is a triangular matrix
     *  without zeroes on the diagonal (i.e. invertible).

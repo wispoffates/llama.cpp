@@ -411,8 +411,12 @@ static __global__ void k_lru_assemble(
         const int32_t * __restrict__ owner, int n_slot,
         const char * __restrict__ src, const char * __restrict__ pool, char * __restrict__ dst,
         size_t src_estride, size_t estride, size_t seg_bytes, size_t n_rows, size_t src_row_stride, size_t src_off,
-        const int32_t * __restrict__ hslot, int pooled_only, const ggml_lru_ctrl * ctrl, int layer) {
+        const int32_t * __restrict__ hslot, int pooled_only, const ggml_lru_ctrl * ctrl, int layer,
+        const int32_t * __restrict__ used = nullptr) {
     const int e = blockIdx.y;
+    if (used != nullptr && used[e] == 0) {
+        return;                                  // sparse: no token of this batch selected the expert
+    }
     const int32_t s = owner[e];
     char * dst_e = dst + (size_t) e * estride;
     const bool pooled = s >= 0 && s < n_slot;
@@ -434,6 +438,21 @@ static __global__ void k_lru_assemble(
     } else {
         lru_copy_rows_unaligned(dst_e, src_e, n_rows, seg_bytes, n_rows > 1 ? rstride : seg_bytes,
                                 blockIdx.x * (size_t) blockDim.x + threadIdx.x, (size_t) gridDim.x * blockDim.x);
+    }
+}
+
+// sparse assembly: used[e] = 1 for every expert in ids
+static __global__ void k_lru_mark_used(const int32_t * __restrict__ ids, int n_used, int n_tokens, int ids_stride,
+                                       int32_t * __restrict__ used, int n_expert) {
+    for (int i = threadIdx.x; i < n_expert; i += blockDim.x) {
+        used[i] = 0;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n_used * n_tokens; i += blockDim.x) {
+        const int32_t e = ids[(size_t) (i / n_used) * ids_stride + i % n_used];
+        if (e >= 0 && e < n_expert) {
+            used[e] = 1;
+        }
     }
 }
 
@@ -812,14 +831,52 @@ static void ggml_cuda_lru_assemble(ggml_backend_cuda_context & ctx, ggml_tensor 
     const bool vec = seg_bytes % 16 == 0 && src_row_stride % 16 == 0 && src_off % 16 == 0 && src->nb[2] % 16 == 0 &&
                      pool->nb[2] % 16 == 0 && (uintptr_t) src->data % 16 == 0;
     const dim3 grid(gx, n_expert), block(256);
+    const int32_t * used = nullptr;
+    if (const ggml_tensor * ids = dst->src[2]) {   // sparse (LLAMA_MOE_LRU_SPARSE): flags in a per-device scratch, stream ordered
+        static int32_t * used_buf[GGML_CUDA_MAX_DEVICES] = {};
+        static int used_cap[GGML_CUDA_MAX_DEVICES] = {};
+        const int d = ctx.device;
+        if (used_cap[d] < n_expert) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (used_buf[d] != nullptr) {
+                CUDA_CHECK(cudaFree(used_buf[d]));
+            }
+            CUDA_CHECK(cudaMalloc(&used_buf[d], (size_t) n_expert * sizeof(int32_t)));
+            used_cap[d] = n_expert;
+        }
+        GGML_ASSERT(ids->nb[0] == sizeof(int32_t));
+        const int n_used = (int) ids->ne[0], n_tok = (int) ids->ne[1];
+        k_lru_mark_used<<<1, 1024, 0, stream>>>((const int32_t *) ids->data, n_used, n_tok, (int) (ids->nb[1] / sizeof(int32_t)),
+                                                used_buf[d], n_expert);
+        used = used_buf[d];
+        static const bool stats = [] { const char * e = getenv("GGML_CUDA_LRU_SPARSE_STATS"); return e != nullptr && atoi(e) != 0; }();
+        if (stats && d == 0) {
+            static std::vector<int32_t> h;
+            static int64_t calls = 0, sum = 0, sum_host = 0;
+            h.resize(n_expert);
+            std::vector<int32_t> own(ggml_nelements(state));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CUDA_CHECK(cudaMemcpy(h.data(), used_buf[d], (size_t) n_expert * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(own.data(), state->data, ggml_nbytes(state), cudaMemcpyDeviceToHost));
+            for (int e = 0; e < n_expert; e++) {
+                sum += h[e];
+                sum_host += h[e] && !(own[e] >= 0 && own[e] < n_slot);
+            }
+            if (++calls % 42 == 0) {
+                fprintf(stderr, "lru sparse stats: n_tokens %d: %.1f of %d experts used, %.1f from host (mean of 42 assemblies)\n",
+                        n_tok, sum / 42.0, n_expert, sum_host / 42.0);
+                sum = sum_host = 0;
+            }
+        }
+    }
     if (vec) {
         k_lru_assemble<true><<<grid, block, 0, stream>>>((const int32_t *) state->data, n_slot,
             (const char *) src->data, pool_data, (char *) dst->data,
-            src->nb[2], dst->nb[2], seg_bytes, n_rows, src_row_stride, src_off, hslot, pooled_only, ctrl, layer);
+            src->nb[2], dst->nb[2], seg_bytes, n_rows, src_row_stride, src_off, hslot, pooled_only, ctrl, layer, used);
     } else {
         k_lru_assemble<false><<<grid, block, 0, stream>>>((const int32_t *) state->data, n_slot,
             (const char *) src->data, pool_data, (char *) dst->data,
-            src->nb[2], dst->nb[2], seg_bytes, n_rows, src_row_stride, src_off, hslot, pooled_only, ctrl, layer);
+            src->nb[2], dst->nb[2], seg_bytes, n_rows, src_row_stride, src_off, hslot, pooled_only, ctrl, layer, used);
     }
 }
 
