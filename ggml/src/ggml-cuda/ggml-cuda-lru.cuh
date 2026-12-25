@@ -269,6 +269,14 @@ struct lru_stash_args {
     int decode, use;
 };
 
+// decode fill read-back without a driver wait: the count into pinned host memory, then the sequence word the host spins on
+static __global__ void k_lru_post_count(const int32_t * __restrict__ cnt, int32_t * host, int32_t seq) {
+    ((volatile int32_t *) host)[0] = cnt[0];
+    __threadfence_system();
+    ((volatile int32_t *) host)[1] = seq;
+    __threadfence_system();
+}
+
 // blockIdx.z = descriptor, block rows walk the fill list (the grid is sized by the batch's ids, not by the slot count:
 // most decode steps fill nothing, and 16K blocks that only read the count cost ~45 us per launch on sm_60)
 static __global__ void k_lru_fill(const int32_t * __restrict__ fill_list, int n_slot, const lru_fill_descs descs,
@@ -1305,8 +1313,33 @@ void ggml_cuda_lru_fill_n(ggml_backend_cuda_context & ctx, ggml_tensor * const *
         // synchronously: 36 % of the dispatch threads' decode samples sat in this one cudaMemcpyAsync (with TLB-shootdown IPIs on
         // the other vCPUs). Now a pinned buffer per dispatch thread, and only the count unless something is missing
         // (GGML_CUDA_LRU_FL_PINNED=0: as before).
-        static const bool fl_pinned = [] { const char * e = getenv("GGML_CUDA_LRU_FL_PINNED"); return e == nullptr || atoi(e) != 0; }();
-        if (fl_pinned) {
+        // LH2: the pinned copy (mode 1) was SLOWER than the pageable one (47.9 vs 50.1 t/s: a copy-engine job per layer). Mode 2: a
+        // one-thread kernel posts the count into pinned host memory (zero copy) and the host spins on its sequence word: no driver
+        // call waits. Default 0 (pageable copy) until mode 2 is measured.
+        static const int fl_mode = [] { const char * e = getenv("GGML_CUDA_LRU_FL_PINNED"); return e == nullptr ? 0 : atoi(e); }();
+        static const bool fl_pinned = fl_mode == 1;
+        if (fl_mode == 2) {
+            static thread_local int32_t * hpost = nullptr;
+            static thread_local int32_t   seq   = 0;
+            if (hpost == nullptr) {
+                CUDA_CHECK(cudaHostAlloc((void **) &hpost, 64, cudaHostAllocDefault));
+                memset(hpost, 0, 64);
+            }
+            ++seq;
+            k_lru_post_count<<<1, 1, 0, ctx.stream()>>>(fl + 3 * (size_t) n_slot, hpost, seq);
+            CUDA_CHECK(cudaGetLastError());
+            const volatile int32_t * hv = hpost;
+            while (hv[1] != seq) {
+                __builtin_ia32_pause();
+            }
+            const int nf = hv[0];
+            if (nf <= 0) {
+                return;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(hfl.data(), fl, 3 * (size_t) nf * sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.stream()));
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+            hfl[3 * (size_t) n_slot] = nf;
+        } else if (fl_pinned) {
             static thread_local int32_t * hfl_p   = nullptr;
             static thread_local size_t    hfl_cap = 0;
             if (hfl_cap < hfl.size()) {
