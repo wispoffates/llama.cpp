@@ -5,14 +5,14 @@
 > upstream commits and gated on real P100s (correctness, KL divergence, speed, serving) before each `p100-series-vX.Y` tag.
 > Other GPUs keep upstream's code paths.
 >
-> **Current release: [`p100-series-v5.65`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.65)** (on upstream [`ca717f3052`](https://github.com/ggml-org/llama.cpp/commit/ca717f3052), 2026-12-22; major NemoChonk Nano `Q3_K_M` long-context prefill & decode overhaul: fixes multi-GPU `borrow_prepare` compute-buffer offset thrashing in `ggml-backend.cpp` (`123× → 33×` refills, `0` warnings), adds GP100 FP16 `gp100_mmvq_q3_K_id` (`-29.5%` on `ffn_up_exps`) + large-dense `gp100_mmvq_q3_K` (`nrows >= 2048`) + `tile_mm<Q3_K>` (`-38%` `Q3_K` prefill compute), and adds async `hw_copy_stream` host-weight prefetch overlapped with compute (`GGML_SCHED_HW_PREFETCH=1`) — lifting 64K cold reload to **324.7 t/s (`220 s`, `+81%` vs `-ub 2048`)**, 32K cold reload to **267.8 t/s (`+41%`)**, and 36-prompt decode median to **30.55–34.99 t/s**; fully gated via G65).
+> **Current release: [`p100-series-v5.66`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.66)** (on upstream [`d5805a3105`](https://github.com/ggml-org/llama.cpp/commit/d5805a3105), 2026-12-25; NemoChonk Nano `Q3_K_M` moves from the layer split to **tensor parallelism (`-sm tensor`) with per-layer expert pools** (`--moe-lru-slots`, restored for this model): decode `28 → 43-48 t/s`, first token on a 36-token prompt `0.65 s`, `76K`-token prompt `335 t/s`, `119K` `274 t/s`. New **sparse expert assembly** (`LLAMA_MOE_LRU_SPARSE=1`) copies only the experts a prompt batch selected (`286-346` of `512` on varied text) instead of the whole table. **Gated for NemoChonk Nano only** (gates GSA + GSB: KLD `0.00057-0.00090` against v5.65, inside v5.65's own path noise); the other models were not gated on this upstream base and stay on [`p100-series-v5.65`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.65).)
 >
 > - What's in it and how to build: [P100-SERIES.md](P100-SERIES.md)
 > - Measured gains, step by step vs stock llama.cpp (decode up to 1.7x, plus better accuracy): [docs/p100/PERFORMANCE.md](docs/p100/PERFORMANCE.md)
 > - Much of this builds on other people's work: [CREDITS.md](CREDITS.md)
 > - Contributing (AI-written PRs welcome here): [CONTRIBUTING.md](CONTRIBUTING.md)
 >
-> Who wrote the code patches in `p100-series-v5.65` (git authorship; carried commits link their originals):
+> Who wrote the code patches in `p100-series-v5.66` (git authorship; carried commits link their originals):
 >
 > | Author | Patches | What |
 > |---|---|---|

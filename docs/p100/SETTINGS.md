@@ -389,6 +389,25 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Async host-weight prefetch (`ggml-cuda.cu`, `common-context.cuh`, `ggml-backend.cpp`):** `GGML_SCHED_HW_PREFETCH=1` (default on) pre-allocates the next split's large host weight (`>= 64 MiB`) and DMAs it on a dedicated `hw_copy_stream` overlapped with the current split's GPU compute (`98.7%` hardware overlap on GP100).
   - **NemoChonk Nano `Q3_K_M` prod config (`-ub 4096 -b 4096 --moe-cache-mib 3600 --moe-cache-cpu-share 0.30`, `GGML_CUDA_TILE_PREP_CACHE=0`, `GGML_SCHED_HW_PREFETCH=1`):** `64K` needle (`71.5K` tok) **`324.7 t/s` (`220 s`, `+81%` vs `-ub 2048`)**, `32K` needle **`267.8 t/s` (`142 s`, `+41%` vs `v5.64`)**, 36-prompt wall `536 s` (`-40 s`), peak VRAM `16,107 / 15,327 MiB`.
   - **Gate G65:** 12,048/12,048 `test-backend-ops` PASS; `longctx`, `audit` (6/6), `det` (4/4), `par2` (3/3 KLD + 3/3 `par2srv`) PASS; 5/5 `nvprof` censuses clean (`nano` `-8,896` launches); NemoChonk & Glimmer 1.5 vision PASS.
+- Since v5.66 (on upstream `d5805a3105`; gates GSA + GSB, **NemoChonk Nano only**; the other models stay on v5.65 until a full gate on this base):
+  - **NemoChonk under `-sm tensor`:** split rules for the GDP / MQA layers and `ssm_a`; `LLAMA_NC_MQA_DEV=1` keeps the MQA layers whole on one
+    device (KV cache once instead of mirrored). `LLAMA_BATCH_EMBD_HOST=1` keeps image embedding rows in host memory (upstream `#35273` otherwise
+    re-reserves `+816 MiB` at the first image).
+  - **`--moe-lru-slots` restored (retired in v5.63) for gate-less experts:** per-layer pools of recently used experts on both cards
+    (`104` slots = the experts of `10` tokens), the rest in pinned host memory. `LLAMA_MOE_LRU_DOWN_DEVLAYOUT=1` stores the host down experts per
+    device, `GGML_CUDA_LRU_FILL_DMA=1` fills a slot with one copy-engine transfer, `LLAMA_MOE_LRU_LEND_MIB=600` lends pool memory to prompt batches.
+  - **Sparse expert assembly (`LLAMA_MOE_LRU_SPARSE=1`):** a prompt batch larger than the pools used to rebuild the full `512`-expert table of
+    all `21` pooled layers (`12.4 GiB` per card per pass over PCIe Gen3 x8 = `2.4 s`). Now only the experts the batch selected are copied:
+    `~103` of `512` for `32` tokens, `~151` for `480`, `286-346` for a `2048`-token chunk of varied text. Same build, full vs sparse: identical KLD;
+    first token `36` tok `2.4 → 0.65 s`, `480` tok `3.0 → 1.4 s`; varied-text prefill `362 → 427 t/s` at `29K` tokens.
+    `LLAMA_MOE_LRU_SMALL_N` / `_SMALL_UB` (short prompts in small pieces) is the older workaround, off by default and not needed with sparse.
+  - **Nano prod config:** `--split-mode tensor --no-repack --moe-lru-slots 104 -ub 2048 -b 2048 --load-mode mmap`, `21` layers' `ffn_(up|down)_exps`
+    on the host, mmproj on GPU. Decode `43-48 t/s` (v5.65: `~28`), needle `76K` `228 s`, `119K` `435 s`, big image `17 s`, 36-prompt wall `320 s`
+    (v5.65: `536 s`), peak VRAM `15,643 / 14,433 MiB`. Load takes about `6.5 min`.
+  - **Gates GSA + GSB:** no F32 reference fits (95B), so the yardstick is v5.65 against itself at other ubatch sizes (KLD `0.00076-0.00109`).
+    v5.66 against v5.65 bases: `0.00057-0.00090` over 14 rows (prefill `ub 256/1024/2048`, decode `ub 1/2/4/8/16/64`, `8K` context), repeat run
+    identical, sparse = full copy bit for bit; needles exact at `76K` / `119K`; vision ×2; 36/36 prompts. Not run: `par2` (Nano serves one slot),
+    kernel census, and the other models.
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
