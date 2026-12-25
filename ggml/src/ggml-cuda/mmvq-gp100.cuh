@@ -51,3 +51,7 @@ bool ggml_cuda_gp100_hc_up(ggml_backend_cuda_context & ctx, const ggml_tensor * 
 
 // p100-series: Q8_0 2..8-column matmuls the GP100 path takes (gp100_mmvq_b32_nc; GGML_CUDA_B32_NC_MAXROWS)
 bool ggml_cuda_gp100_q8_0_nc_take(const ggml_tensor * src0, const ggml_tensor * src1);
+
+// p100-series: NemoChonk stream read -> RMS_NORM -> MUL(w) with the GP100 activation prep, one launch (GGML_CUDA_NC_FUSE bit 16)
+bool ggml_cuda_gp100_hc_read_rms_norm_mul(ggml_backend_cuda_context & ctx, const float * rw, const float * st, const int KS,
+                                          const ggml_tensor * rms_norm, ggml_tensor * mul);

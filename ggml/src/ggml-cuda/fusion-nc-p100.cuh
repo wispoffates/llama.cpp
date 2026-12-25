@@ -211,6 +211,11 @@ static int ggml_cuda_try_nc_hc_read_norm(ggml_backend_cuda_context * cuda_ctx, c
             return 0;
         }
     }
+    // one token: with the fp16 activation prep of the matvecs that read the norm, as the unfused norm writes it
+    if (T == 1 && ggml_cuda_gp100_hc_read_rms_norm_mul(*cuda_ctx, (const float *) w->data, (const float *) st->data, (int) K, rms,
+                                                       cgraph->nodes[i + 3])) {
+        return 3;
+    }
     ggml_cuda_op_nc_hc_read_norm(*cuda_ctx, (const float *) w->data, (const float *) st->data, (const float *) nw->data, (float *) out->data,
                                  (int) K, (int) E, (int) T, ggml_get_op_params_f32(rms, 0));
     return 3;
