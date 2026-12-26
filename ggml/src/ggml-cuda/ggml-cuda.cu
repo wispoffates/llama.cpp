@@ -3204,7 +3204,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     uint8_t * neg = ggml_cuda_fuse_negcache(cuda_ctx, cgraph, i);
                     if (neg == nullptr || *neg == 0) {
                         nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
-                        if (neg != nullptr && nodes_to_skip == 0) {
+                        // not for flash attention: try_fuse marks it for the merged combine + h1 prep (ctx.fa_h1_dst) and returns 0
+                        if (neg != nullptr && nodes_to_skip == 0 && node->op != GGML_OP_FLASH_ATTN_EXT) {
                             *neg = 1;
                         }
                     }
