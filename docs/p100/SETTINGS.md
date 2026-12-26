@@ -241,6 +241,8 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
     lists on Pascal too (v5.63 to v5.67 scanned the whole cache instead: prompts at 32K / 64K ran 30 % / 49 % slower than v5.62).
     Prompts use the lists from 6144 cells on (`LLAMA_KV_ROWS_MIN_KV`), decode from 32768 (`LLAMA_KV_ROWS_MIN_KV_DECODE`); below that
     the dense mask is as fast or faster. `LLAMA_KV_ROWS_DISABLE=1` turns them off.
+    The other models' attention layers do not use the lists (`LLAMA_KV_ROWS_PER_SEQ=1` turns them on for a unified cache): each decode
+    step would also scan the mask, which cost Glimmer 1.7 % and Nemotron 1.3 %.
   - **Adapted:** #33256's per-split host weight copies sit beside the series' pipeline-parallel host weights (#29963): one host-weight
     check that also follows views, user inputs are still uploaded once per device. #33963's MoE-cache join runs before the series'
     deferred-node skips in the CUDA graph loop. The series' port of #33707 (hc_post gate fusion) gave way to upstream's identical

@@ -23,6 +23,7 @@
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -71,12 +72,20 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+// per-sequence cell lists of a unified cache for the plain (not top-k) attention layers. p100-series: off by default. With the tile
+// kernel each launch then also scans the mask, on every decode step: glimmer -1.7 %, nemotron -1.3 % (gate GM8).
+// LLAMA_KV_ROWS_PER_SEQ=1 turns it on. The top-k layers of qwen4exp decide for themselves (LLAMA_KV_ROWS_MIN_KV)
+static bool use_kv_rows_per_seq(const llama_cparams & cparams) {
+    static const bool on = [] { const char * e = getenv("LLAMA_KV_ROWS_PER_SEQ"); return e != nullptr && atoi(e) != 0; }();
+    return on && cparams.fused_kv_rows && cparams.kv_unified;
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = use_kv_rows_per_seq(cparams) ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -113,7 +122,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = use_kv_rows_per_seq(cparams) ? mctx->get_n_kv_rows() : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
