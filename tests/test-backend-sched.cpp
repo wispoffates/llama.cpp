@@ -1341,6 +1341,59 @@ static test_result test_user_input_overwrite_after_async(ggml_backend_t gpu, ggm
     return TEST_OK;
 }
 
+// p100-series: with pipeline copies, graphs that follow each other must not get the same memory for their user inputs: the graph
+// before may still be in flight and read it. (v5.65 allocated all original leafs first -> one address for every copy.)
+static test_result test_user_input_pipeline_slots(ggml_backend_t cpu, int64_t tensor_len) {
+    const size_t graph_size = 64;
+    ggml_backend_sched_ptr sched = create_test_scheduler({ cpu }, graph_size, false, /*parallel =*/ true);
+    const int n_copies = ggml_backend_sched_get_n_copies(sched.get());
+    if (n_copies < 2) {
+        return skip("the scheduler has no pipeline copies");
+    }
+
+    std::vector<const void *> addr;
+    for (int k = 0; k < n_copies; k++) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_tensor * a = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, tensor_len);
+        ggml_tensor * b = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, tensor_len);
+        ggml_set_input(a);
+        ggml_set_input(b);
+        ggml_tensor * out = ggml_add(ctx.get(), a, b);
+        ggml_set_output(out);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_size, false);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_sched_reset(sched.get());
+        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+            return fail("failed to allocate graph %d", k);
+        }
+        for (const ggml_tensor * t : { a, b }) {
+            if (std::find(addr.begin(), addr.end(), t->data) != addr.end()) {
+                return fail("graph %d: a user input shares its memory with an input of a graph that may be in flight", k);
+            }
+            addr.push_back(t->data);
+        }
+        std::vector<float> va(tensor_len, 1.0f + k), vb(tensor_len, 10.0f);
+        ggml_backend_tensor_set(a, va.data(), 0, ggml_nbytes(a));
+        ggml_backend_tensor_set(b, vb.data(), 0, ggml_nbytes(b));
+        if (ggml_backend_sched_graph_compute_async(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("failed to compute graph %d", k);
+        }
+        ggml_backend_sched_synchronize(sched.get());
+        ggml_backend_tensor_get(out, va.data(), 0, ggml_nbytes(out));
+        if (va[0] != 11.0f + k) {
+            return fail("graph %d: got %f, expected %f", k, va[0], 11.0f + k);
+        }
+    }
+
+    return TEST_OK;
+}
+
 // Tests Y-shaped scheduling: two parallel lanes merging into 1. Lane A and B, merging into a single split.
 // The lanes join in a final split on backend_a that receives one activation from each of the two backend_b splits.
 static test_result test_y_shaped_graph(const std::vector<ggml_backend_t> & backends, int backend_a, int backend_b, int64_t tensor_len,
@@ -1551,6 +1604,17 @@ int main(int argc, char ** argv) {
     }
 
     ggml_backend_load_all();
+
+    // does not need a second backend
+    {
+        ggml_backend_ptr cpu_only(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+        case_begin("test_user_input_pipeline_slots CPU");
+        const test_result res = test_user_input_pipeline_slots(cpu_only.get(), 4096);
+        case_end(res);
+        if (res == TEST_FAIL) {
+            return 1;
+        }
+    }
 
     std::vector<ggml_backend_ptr> backends;
 
