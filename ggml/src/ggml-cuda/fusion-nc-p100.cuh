@@ -7,6 +7,8 @@
 //  16  stream read (MUL_MAT small-K -> RMS_NORM -> MUL) in one launch instead of 2 (one token: with the matvecs' fp16 prep)
 //  32  the output tail of bit 8 also writes the fp16 prep of the output matvec (one token)
 //  64  q / k / v matvecs write straight into their concat's buffer (one token): no concat launches
+// 128  (opt-in) the one-token matvecs that read the same activations (q, k, v, alpha, beta, gate of a recurrent layer) are made
+//      adjacent before allocation (ggml_cuda_fusion_reorder_gp100_mm_group) and run in ONE launch (gp100_mmvq_multi)
 // GGML_CUDA_NC_FUSE_MAX_T: the largest ubatch they apply to (default 32)
 static int ggml_cuda_nc_fuse_mask() {
     static const int m = [] { const char * e = getenv("GGML_CUDA_NC_FUSE"); return e ? atoi(e) : 127; }();
@@ -273,6 +275,108 @@ static int ggml_cuda_try_nc_qkv_concat(ggml_backend_cuda_context * cuda_ctx, con
     return 4;
 }
 
+// GGML_CUDA_NC_FUSE bit 128, by structure only (usable before allocation): a one-column MUL_MAT of a Q3_K / Q4_K matrix on src1
+static bool ggml_cuda_nc_mmg_src1(const ggml_tensor * src1) {
+    return src1 != nullptr && src1->type == GGML_TYPE_F32 && src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 && src1->ne[0] % 256 == 0;
+}
+static bool ggml_cuda_nc_mmg_candidate(const ggml_tensor * node, const ggml_tensor * src1) {
+    if (node->op != GGML_OP_MUL_MAT || node->type != GGML_TYPE_F32 || node->src[1] != src1 || node->src[2] != nullptr ||
+        ggml_get_src_scale(node, 0)) {
+        return false;
+    }
+    const ggml_tensor * w = node->src[0];
+    return (w->type == GGML_TYPE_Q3_K || w->type == GGML_TYPE_Q4_K) && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == src1->ne[0] &&
+           node->ne[0] == w->ne[1] && node->ne[1] == 1 && node->ne[2] == 1 && node->ne[3] == 1;
+}
+static constexpr int GGML_CUDA_NC_MMG_MAX = 8;
+
+// node i = the first of n >= 2 adjacent one-token matvecs on the same src1 that take the GP100 path: one launch. When the two
+// CONCATs of q / k / v follow the group (bit 64), those three write their rows of the second concat's buffer and the concats are
+// skipped: the reorder keeps src1 allocated up to that concat, the other members' results are still live, so its buffer is free.
+static int ggml_cuda_try_nc_mm_group(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+    ggml_tensor ** nd = cgraph->nodes;
+    const ggml_tensor * src1 = nd[i]->src[1];
+    if (!ggml_cuda_nc_mmg_src1(src1) || !ggml_cuda_nc_f32(src1)) {
+        return 0;
+    }
+    int n = 0;
+    while (n < GGML_CUDA_NC_MMG_MAX && i + n < cgraph->n_nodes) {
+        const ggml_tensor * t = nd[i + n];
+        if (!ggml_cuda_nc_mmg_candidate(t, src1) || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !ggml_cuda_nc_f32(t) ||
+            t->src[0]->data == nullptr || !ggml_cuda_mmvq_dense_takes_gp100(cuda_ctx->device, t->src[0], src1, t)) {
+            break;
+        }
+        n++;
+    }
+    if (n < 2) {
+        return 0;
+    }
+    for (int a = 0; a < n; ++a) {
+        if (!ggml_cuda_nc_disjoint(nd[i + a], src1)) {
+            return 0;
+        }
+        for (int b = 0; b < n; ++b) {
+            if ((b > a && !ggml_cuda_nc_disjoint(nd[i + a], nd[i + b])) || !ggml_cuda_nc_disjoint(nd[i + a], nd[i + b]->src[0])) {
+                return 0;
+            }
+        }
+    }
+    const ggml_tensor * mm[GGML_CUDA_NC_MMG_MAX];
+    float * dstp[GGML_CUDA_NC_MMG_MAX];
+    for (int m = 0; m < n; ++m) {
+        mm[m]   = nd[i + m];
+        dstp[m] = (float *) nd[i + m]->data;
+    }
+    int extra = 0;
+    if ((ggml_cuda_nc_fuse_mask() & 64) && i + n + 1 < cgraph->n_nodes) {
+        const ggml_tensor * c1 = nd[i + n], * c2 = nd[i + n + 1];
+        int ia = -1, ib = -1, ic = -1;
+        for (int m = 0; m < n; ++m) {
+            if (c1->src[0] == nd[i + m]) { ia = m; }
+            if (c1->src[1] == nd[i + m]) { ib = m; }
+            if (c2->src[1] == nd[i + m]) { ic = m; }
+        }
+        bool ok = c1->op == GGML_OP_CONCAT && c2->op == GGML_OP_CONCAT && c2->src[0] == c1 && ia >= 0 && ib >= 0 && ic >= 0 &&
+                  ia != ib && ia != ic && ib != ic && ggml_get_op_params_i32(c1, 0) == 0 && ggml_get_op_params_i32(c2, 0) == 0 &&
+                  ggml_cuda_nc_f32(c2) && c1->type == GGML_TYPE_F32;
+        if (ok) {
+            for (const ggml_tensor * t : { c1, c2 }) {
+                ok = ok && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1;
+            }
+            for (const ggml_tensor * t : { mm[ia], mm[ib], mm[ic], c1 }) {
+                ok = ok && (t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0;
+            }
+            ok = ok && c1->ne[0] == mm[ia]->ne[0] + mm[ib]->ne[0] && c2->ne[0] == c1->ne[0] + mm[ic]->ne[0] &&
+                 mm[ia]->ne[0] % 4 == 0 && c1->ne[0] % 4 == 0 &&
+                 ggml_cuda_nc_only_user(cgraph, i + ia, c1) && ggml_cuda_nc_only_user(cgraph, i + ib, c1) &&
+                 ggml_cuda_nc_only_user(cgraph, i + n, c2) && ggml_cuda_nc_only_user(cgraph, i + ic, c2) &&
+                 ggml_cuda_nc_disjoint(c2, src1);
+            for (int m = 0; ok && m < n; ++m) {
+                ok = ggml_cuda_nc_disjoint(c2, mm[m]->src[0]) && (m == ia || m == ib || m == ic || ggml_cuda_nc_disjoint(c2, mm[m]));
+            }
+        }
+        if (ok) {
+            dstp[ia] = (float *) c2->data;
+            dstp[ib] = (float *) c2->data + mm[ia]->ne[0];
+            dstp[ic] = (float *) c2->data + c1->ne[0];
+            extra    = 2;
+        }
+    }
+    const uint32_t taken = ggml_cuda_gp100_mmvq_multi(*cuda_ctx, mm, dstp, n);
+    if (taken == 0) {
+        return 0;
+    }
+    for (int m = 0; m < n; ++m) {
+        if ((taken >> m) & 1) {
+            continue;
+        }
+        ggml_tensor tmp = *nd[i + m];
+        tmp.data = dstp[m];
+        ggml_cuda_op_mul_mat(*cuda_ctx, &tmp);
+    }
+    return n - 1 + extra;
+}
+
 static int ggml_cuda_try_nc_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
     const int mask = ggml_cuda_nc_fuse_mask();
     const ggml_tensor * node = cgraph->nodes[i];
@@ -286,6 +390,11 @@ static int ggml_cuda_try_nc_fuse(ggml_backend_cuda_context * cuda_ctx, const ggm
         case GGML_OP_MUL_MAT:
             if (mask & 16) {
                 if (int n = ggml_cuda_try_nc_hc_read_norm(cuda_ctx, cgraph, i)) {
+                    return n;
+                }
+            }
+            if (mask & 128) {
+                if (int n = ggml_cuda_try_nc_mm_group(cuda_ctx, cgraph, i)) {
                     return n;
                 }
             }

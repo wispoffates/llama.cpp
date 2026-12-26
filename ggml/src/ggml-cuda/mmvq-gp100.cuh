@@ -55,3 +55,7 @@ bool ggml_cuda_gp100_q8_0_nc_take(const ggml_tensor * src0, const ggml_tensor * 
 // p100-series: NemoChonk stream read -> RMS_NORM -> MUL(w) with the GP100 activation prep, one launch (GGML_CUDA_NC_FUSE bit 16)
 bool ggml_cuda_gp100_hc_read_rms_norm_mul(ggml_backend_cuda_context & ctx, const float * rw, const float * st, const int KS,
                                           const ggml_tensor * rms_norm, ggml_tensor * mul);
+
+// p100-series (MMG): several one-column GP100 matvecs on the same src1 in one launch (Q3_K and Q4_K members); member m writes
+// dst_data[m]. Returns the bit mask of the members taken, 0 when fewer than two fit (nothing launched).
+uint32_t ggml_cuda_gp100_mmvq_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mm, float * const * dst_data, int n);

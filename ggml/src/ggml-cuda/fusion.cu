@@ -3259,8 +3259,11 @@ void ggml_cuda_hc_fold_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optim
     }
 }
 
+static void ggml_cuda_gp100_mm_group_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_cuda_hc_fold_alloc_deps(cgraph, params);
+    ggml_cuda_gp100_mm_group_alloc_deps(cuda_ctx, cgraph, params);
 
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
 
@@ -3528,9 +3531,62 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 // the reorder looks for group members in the MMVQ_GROUP_LOOKAHEAD - 1 nodes after the head (like NUM_TO_CHECK in the Vulkan reorder); the farthest member seen so far is 65 nodes away
 static constexpr int MMVQ_GROUP_LOOKAHEAD = 80;
 
+// p100-series (MMG, GGML_CUDA_NC_FUSE bit 128): on Pascal, the one-token matvecs of Q3_K / Q4_K matrices that read the same
+// activations are moved next to the first one, so that ggml_cuda_try_nc_mm_group runs them in one launch. Like the reorder below it
+// runs before allocation, so every member's result gets a buffer that is free from the group's position on. Graphs with more
+// than one token are left alone.
+static bool ggml_cuda_fusion_reorder_gp100_mm_group(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
+    if (ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_PASCAL || (ggml_cuda_nc_fuse_mask() & 128) == 0) {
+        return false;
+    }
+    bool grouped = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_MUL_MAT || !ggml_cuda_nc_mmg_src1(node->src[1]) || !ggml_cuda_nc_mmg_candidate(node, node->src[1])) {
+            continue;
+        }
+        int n = 1;
+        for (int j = i + 1; j < std::min(i + MMVQ_GROUP_LOOKAHEAD, cgraph->n_nodes) && n < GGML_CUDA_NC_MMG_MAX; ++j) {
+            const ggml_tensor * cand = cgraph->nodes[j];
+            if (cand->op == GGML_OP_SOFT_MAX || cand->op == GGML_OP_MUL_MAT_ID) {
+                break;
+            }
+            if (!ggml_cuda_nc_mmg_candidate(cand, node->src[1]) || !ggml_cuda_can_move_before(cgraph, i + n, j)) {
+                continue;
+            }
+            std::rotate(cgraph->nodes + i + n, cgraph->nodes + j, cgraph->nodes + j + 1);
+            ++n;
+        }
+        grouped = grouped || n > 1;
+        i += n - 1;
+    }
+    return grouped;
+}
+
+// the alloc deps of those groups: src1 stays allocated up to the second CONCAT behind a group (q / k / v write its buffer early)
+static void ggml_cuda_gp100_mm_group_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if (ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_PASCAL || (ggml_cuda_nc_fuse_mask() & 128) == 0) {
+        return;
+    }
+    for (int i = 0; i + 3 < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_MUL_MAT || !ggml_cuda_nc_mmg_src1(node->src[1]) || !ggml_cuda_nc_mmg_candidate(node, node->src[1])) {
+            continue;
+        }
+        int n = 1;
+        while (n < GGML_CUDA_NC_MMG_MAX && i + n < cgraph->n_nodes && ggml_cuda_nc_mmg_candidate(cgraph->nodes[i + n], node->src[1])) {
+            ++n;
+        }
+        if (n >= 2 && i + n + 1 < cgraph->n_nodes && cgraph->nodes[i + n]->op == GGML_OP_CONCAT && cgraph->nodes[i + n + 1]->op == GGML_OP_CONCAT) {
+            params->add_alloc_dep(params->user_data, node->src[1], cgraph->nodes[i + n + 1]);
+        }
+        i += n - 1;
+    }
+}
+
 bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     if (!ggml_cuda_mul_mat_vec_q_group_supported(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
-        return false;
+        return ggml_cuda_fusion_reorder_gp100_mm_group(cuda_ctx, cgraph);
     }
 
     bool grouped = false;
