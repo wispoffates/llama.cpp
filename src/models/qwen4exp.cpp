@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -882,7 +883,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
-        res &= n_group           == sel_group(params.cparams, params.ubatch);
+        res &= n_group           == sel_group(params.cparams, params.ubatch, idx->get_n_kv());
 
         return res;
     }
@@ -898,13 +899,24 @@ public:
     // sequences of a unified cache cost nothing
     // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per 8 tokens,
     // the query tile of the flash attention kernels
-    // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
-    // the growing graphs of a prompt then re-plan it at every ubatch
-    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+    // p100-series: a prompt takes the lists from LLAMA_KV_ROWS_MIN_KV cells on, a decode from LLAMA_KV_ROWS_MIN_KV_DECODE. below
+    // that the dense scan of the n_kv-wide mask is as fast (prompt) or faster (decode) on the P100, which outweighs re-planning the
+    // reserved allocation for a graph of another shape. measured on 2x P100: prompt even at 4K and +5 % at 8K with the lists,
+    // decode -6 % at 4K, -4 % at 8K, -2 % at 16K, even at 32K
+    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch, uint32_t n_kv) {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        static const auto env_cells = [](const char * name, uint32_t def) {
+            const char * s = getenv(name);
+            return s ? (uint32_t) std::max(atoi(s), 0) : def;
+        };
+        static const uint32_t min_kv_prompt = env_cells("LLAMA_KV_ROWS_MIN_KV",        6144);
+        static const uint32_t min_kv_decode = env_cells("LLAMA_KV_ROWS_MIN_KV_DECODE", 32768);
+
+        const uint32_t n_group = ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+
+        return n_kv < (n_group == 1 ? min_kv_decode : min_kv_prompt) ? 0 : n_group;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
@@ -954,7 +966,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, inp->n_kv);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);

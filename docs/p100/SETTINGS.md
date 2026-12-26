@@ -237,8 +237,10 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
     matmul. KL divergence against the F32 reference moves within its error bars in both directions (decode 0.0127 -> 0.0087, 4-token
     verify 0.0251 -> 0.0224, two-sequence 2-token decode 0.0178 -> 0.0223); served prompts +2..6 %, decode unchanged.
     `LLAMA_PLE_CONV_DW=0` keeps the previous conv and gives v5.53's outputs bit for bit (every Qwen4 set, served text and chat turn).
-  - **QSA through K/V row lists (#33007):** the row-list flash attention needs tensor cores, so on Pascal the startup probe turns it
-    off and Qwen4's QSA layers keep the mask that the series' sparse tile FA reads (identical with `LLAMA_KV_ROWS_DISABLE=1`).
+  - **QSA through K/V row lists (#33007):** upstream's row-list flash attention needs tensor cores. With #35817 the tile kernel reads the
+    lists on Pascal too (v5.63 to v5.67 scanned the whole cache instead: prompts at 32K / 64K ran 30 % / 49 % slower than v5.62).
+    Prompts use the lists from 6144 cells on (`LLAMA_KV_ROWS_MIN_KV`), decode from 32768 (`LLAMA_KV_ROWS_MIN_KV_DECODE`); below that
+    the dense mask is as fast or faster. `LLAMA_KV_ROWS_DISABLE=1` turns them off.
   - **Adapted:** #33256's per-split host weight copies sit beside the series' pipeline-parallel host weights (#29963): one host-weight
     check that also follows views, user inputs are still uploaded once per device. #33963's MoE-cache join runs before the series'
     deferred-node skips in the CUDA graph loop. The series' port of #33707 (hc_post gate fusion) gave way to upstream's identical
