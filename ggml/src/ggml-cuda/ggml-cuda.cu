@@ -3323,7 +3323,9 @@ struct ggml_cuda_negcache_entry {
 };
 
 // the entry of node i in the negative fusion cache of this graph (nullptr: cache off). The signature is taken once per graph
-// evaluation (at its first asked node): node count, ops and output shapes of every node.
+// evaluation (at its first asked node): node count, ops and output shapes of every node, the source types and the weights of the
+// matmuls. The sub-graphs of layers with one shape but different weight types (glimmer: Q6_K and Q8_0) must not share an entry: the
+// "no match" of one layer hid the gate/up/GLU fusion of the others. Weights only, no other addresses: those of K/V views move.
 static uint8_t * ggml_cuda_fuse_negcache(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
     static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_NEGCACHE"); return e == nullptr || atoi(e) != 0; }();
     if (!on) {
@@ -3348,6 +3350,12 @@ static uint8_t * ggml_cuda_fuse_negcache(ggml_backend_cuda_context * cuda_ctx, c
             h = (h ^ (uint64_t) t->ne[1]) * 1099511628211ull;
             h = (h ^ (uint64_t) (t->ne[2] * 131 + t->ne[3])) * 1099511628211ull;
             h = (h ^ (uint64_t) (t->flags & GGML_TENSOR_FLAG_COMPUTE)) * 1099511628211ull;
+            for (int j = 0; j < GGML_MAX_SRC && t->src[j] != nullptr; ++j) {
+                h = (h ^ (uint64_t) t->src[j]->type) * 1099511628211ull;
+            }
+            if ((t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) && t->src[0]->op == GGML_OP_NONE) {
+                h = (h ^ (uint64_t) (uintptr_t) t->src[0]->data) * 1099511628211ull;
+            }
         }
         ggml_cuda_negcache_entry & e = st.map[h];
         if (e.sig != h || e.no_fuse.size() != (size_t) cgraph->n_nodes || (++e.evals & 255) == 0) {
