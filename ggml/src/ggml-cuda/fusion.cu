@@ -2403,9 +2403,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 return same || a0 >= b0 + ggml_nbytes(in) || b0 >= a0 + ggml_nbytes(add);
             };
             if (ggml_can_fuse_subgraph(cgraph, i, 3, ops, outs, 1) &&
-                    clear_of(node->src[1]) && clear_of(mm_mix->src[1]) && clear_of(node->src[0]) && clear_of(mm_mix->src[0]) &&
-                    ggml_cuda_hc_write_small_k(*cuda_ctx, node, mm_mix, add)) {
-                return 2;
+                    clear_of(node->src[1]) && clear_of(mm_mix->src[1]) && clear_of(node->src[0]) && clear_of(mm_mix->src[0])) {
+                if (ggml_cuda_should_use_mm_small_k(node->src[0], node->src[1], node) &&
+                        ggml_cuda_should_use_mm_small_k(mm_mix->src[0], mm_mix->src[1], mm_mix)) {
+                    if (const int n = ggml_cuda_try_nc_hc_write_read(cuda_ctx, cgraph, i)) {
+                        return n;
+                    }
+                }
+                if (ggml_cuda_hc_write_small_k(*cuda_ctx, node, mm_mix, add)) {
+                    return 2;
+                }
             }
         }
     }
@@ -3576,6 +3583,25 @@ static void ggml_cuda_gp100_mm_group_alloc_deps(ggml_backend_cuda_context * cuda
         if (rms->op == GGML_OP_RMS_NORM && mul->op == GGML_OP_MUL && (mul->src[0] == rms || mul->src[1] == rms) &&
             ggml_cuda_nc_mmg_src1(mul) && ggml_cuda_nc_mmg_candidate(mm, mul)) {
             params->add_alloc_dep(params->user_data, rms->src[0], mul);
+        }
+    }
+    // bit 1024: stream write + reads; the write's streams and input stay allocated up to the last read's MUL, so that no output of
+    // the merged launch gets their buffers
+    for (int i = 0; (ggml_cuda_nc_fuse_mask() & 1024) && i + 6 < cgraph->n_nodes; ++i) {
+        ggml_tensor * mm_w = cgraph->nodes[i], * mm_mix = cgraph->nodes[i + 1], * add = cgraph->nodes[i + 2];
+        if (mm_w->op != GGML_OP_MUL_MAT || mm_mix->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD || mm_w->src[0]->ne[0] != 1 ||
+            !((add->src[0] == mm_w && add->src[1] == mm_mix) || (add->src[0] == mm_mix && add->src[1] == mm_w))) {
+            continue;
+        }
+        int nr = 0;
+        while (nr < 2 && ggml_cuda_nc_hc_read_shape(cgraph, i + 3 + 4*nr, add)) {
+            nr++;
+        }
+        if (nr > 0) {
+            ggml_tensor * last = cgraph->nodes[i + 2 + 4*nr];
+            params->add_alloc_dep(params->user_data, mm_w->src[1], last);
+            params->add_alloc_dep(params->user_data, mm_mix->src[1], last);
+            i += 2 + 4*nr;
         }
     }
     if ((ggml_cuda_nc_fuse_mask() & 128) == 0) {

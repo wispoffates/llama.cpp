@@ -59,3 +59,8 @@ bool ggml_cuda_gp100_hc_read_rms_norm_mul(ggml_backend_cuda_context & ctx, const
 // p100-series (MMG): several one-column GP100 matvecs on the same src1 in one launch (Q3_K and Q4_K members); member m writes
 // dst_data[m]. Returns the bit mask of the members taken, 0 when fewer than two fit (nothing launched).
 uint32_t ggml_cuda_gp100_mmvq_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mm, float * const * dst_data, int n);
+
+// p100-series (GGML_CUDA_NC_FUSE bit 1024): NemoChonk stream write + the one or two stream reads (with norm and fp16 prep) behind it in
+// one launch. The outputs (add, mul[q]) must not overlap the write's inputs. false = not applicable, nothing launched.
+bool ggml_cuda_gp100_hc_write_read(ggml_backend_cuda_context & ctx, const ggml_tensor * mm_w, const ggml_tensor * mm_mix, const ggml_tensor * add,
+                                   int nr, const float * const * rw, const ggml_tensor * const * rms_norm, const ggml_tensor * const * mul);

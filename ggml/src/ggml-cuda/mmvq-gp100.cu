@@ -2641,6 +2641,197 @@ bool ggml_cuda_gp100_hc_read_rms_norm_mul(ggml_backend_cuda_context & ctx, const
     return true;
 }
 
+// p100-series (GGML_CUDA_NC_FUSE bit 1024): NemoChonk stream write (hc_write_small_k: dst[n, m] = w[m] * u[n] + sum_k mix[m, k] * s[n, k])
+// and the one or two stream reads behind it (gp100_hc_read_rms_norm_mul_prep on the written streams) in ONE launch instead of two or
+// three. Every block computes the new streams of the whole row from the OLD ones for the norms' sums, then writes its own 32-value
+// chunks: the new streams, each read's norm output and each read's fp16 prep. The outputs must not overlap s or u (the caller checks).
+// The stream and read expressions are those of the kernels it replaces, in their order.
+struct gp100_hc_wr_args {
+    const float * mix; int64_t sm1;
+    const float * s;   int64_t ss1;
+    const float * w;   int64_t sw1;
+    const float * u;   int64_t su1;
+    float *       dst;                 // [KS, K] contiguous
+    int           nr;
+    const float * rw[2];
+    const float * nw[2];
+    float *       out[2];
+    half *        y[2];
+    float2 *      ys[2];
+    float *       s16[2];
+    float         eps[2];
+    int           K;
+};
+
+template <int KS>
+static __global__ void __launch_bounds__(128) gp100_hc_write_read_prep(const gp100_hc_wr_args a) {
+#if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    __shared__ float red[2][4];
+    float mixv[KS][KS], wv[KS], r[2][KS];
+#pragma unroll
+    for (int m = 0; m < KS; m++) {
+        wv[m] = a.w[m * a.sw1];
+#pragma unroll
+        for (int k = 0; k < KS; k++) {
+            mixv[m][k] = a.mix[m * a.sm1 + k];
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < 2; q++) {
+#pragma unroll
+        for (int k = 0; k < KS; k++) {
+            r[q][k] = q < a.nr ? a.rw[q][k] : 0.0f;
+        }
+    }
+    auto column = [&](const int64_t n, float * o) {
+        float yv[KS];
+#pragma unroll
+        for (int k = 0; k < KS; k++) {
+            yv[k] = __ldg(a.s + n * a.ss1 + k);
+        }
+        const float un = __ldg(a.u + n * a.su1);
+#pragma unroll
+        for (int m = 0; m < KS; m++) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < KS; k++) {
+                acc += mixv[m][k] * yv[k];
+            }
+            float b = 0.0f;
+            b += wv[m] * un;
+            o[m] = __fadd_rn(b, acc);
+        }
+    };
+    float ss[2] = { 0.0f, 0.0f };
+    for (int i = threadIdx.x; i < a.K; i += blockDim.x) {
+        float o[KS];
+        column(i, o);
+#pragma unroll
+        for (int q = 0; q < 2; q++) {
+            float x = 0.0f;
+#pragma unroll
+            for (int k = 0; k < KS; k++) {
+                x += r[q][k] * o[k];
+            }
+            ss[q] += x * x;
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < 2; q++) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            ss[q] += __shfl_xor_sync(0xFFFFFFFF, ss[q], o);
+        }
+        if (threadIdx.x % WARP_SIZE == 0) {
+            red[q][threadIdx.x / WARP_SIZE] = ss[q];
+        }
+    }
+    __syncthreads();
+
+    const int b = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE; // 32-block
+    const int l = threadIdx.x % WARP_SIZE;
+    if (b >= a.K / 32) {
+        return;
+    }
+    const int64_t e = (int64_t) b * 32 + l;
+    float o[KS];
+    column(e, o);
+#pragma unroll
+    for (int m = 0; m < KS; m++) {
+        a.dst[e * KS + m] = o[m];
+    }
+#pragma unroll
+    for (int q = 0; q < 2; q++) {
+        if (q >= a.nr) {
+            break;
+        }
+        const float sq    = red[q][0] + red[q][1] + red[q][2] + red[q][3];
+        const float scale = rsqrtf(sq / a.K + a.eps[q]);
+        float x = 0.0f;
+#pragma unroll
+        for (int k = 0; k < KS; k++) {
+            x += r[q][k] * o[k];
+        }
+        const float v = scale * x * a.nw[q][e];
+        a.out[q][e] = v;
+
+        float av = fabsf(v);
+        float sv = v;
+#pragma unroll
+        for (int d = 1; d < 16; d <<= 1) {
+            av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFF, av, d));
+            sv += __shfl_xor_sync(0xFFFFFFFF, sv, d);
+        }
+        if (l % 16 == 0) {
+            a.s16[q][2 * b + l / 16] = sv;
+        }
+        av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFF, av, 16));
+        sv += __shfl_xor_sync(0xFFFFFFFF, sv, 16);
+        int ex = 0;
+        if (av > 0.0f) {
+            frexpf(av, &ex);
+        }
+        const int kk = 15 - ex;
+        a.y[q][e] = __float2half_rn(ldexpf(v, kk));
+        if (l == 0) {
+            a.ys[q][b] = make_float2(ldexpf(1.0f, 24 - kk), sv);
+        }
+    }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+}
+
+// mm_w = MUL_MAT(w [1, KS], u [1, K]), mm_mix = MUL_MAT(mix [KS, KS], s [KS, K]), add = their sum (the new streams); read q:
+// rw[q] = the [KS] read weights, mul[q] = MUL(RMS_NORM(read), norm weight). false = not applicable, nothing launched.
+bool ggml_cuda_gp100_hc_write_read(ggml_backend_cuda_context & ctx, const ggml_tensor * mm_w, const ggml_tensor * mm_mix, const ggml_tensor * add,
+                                   const int nr, const float * const * rw, const ggml_tensor * const * rms_norm, const ggml_tensor * const * mul) {
+    static const bool disabled = getenv("GGML_CUDA_GP100_NO_NORM_FUSION") != nullptr;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const ggml_tensor * w = mm_w->src[0],   * u = mm_w->src[1];
+    const ggml_tensor * mix = mm_mix->src[0], * s = mm_mix->src[1];
+    const int64_t K = s->ne[1];
+    if (disabled || cc != GGML_CUDA_CC_PASCAL || !gp100_cache_enabled() || gp100_cache_n() < 2 || nr < 1 || nr > 2 ||
+        mix->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 ||
+        add->type != GGML_TYPE_F32 || mix->ne[0] != 3 || mix->ne[1] != 3 || s->ne[0] != 3 || w->ne[0] != 1 || w->ne[1] != 3 ||
+        u->ne[0] != 1 || u->ne[1] != K || add->ne[0] != 3 || add->ne[1] != K || add->ne[2] != 1 || add->ne[3] != 1 ||
+        !ggml_is_contiguous(add) || K % QK_K != 0 || K > GP100_ACT_CACHE_MAX_K || s->ne[2] != 1 || s->ne[3] != 1) {
+        return false;
+    }
+    gp100_hc_wr_args a = {};
+    a.mix = (const float *) mix->data; a.sm1 = mix->nb[1] / sizeof(float);
+    a.s   = (const float *) s->data;   a.ss1 = s->nb[1] / sizeof(float);
+    a.w   = (const float *) w->data;   a.sw1 = w->nb[1] / sizeof(float);
+    a.u   = (const float *) u->data;   a.su1 = u->nb[1] / sizeof(float);
+    a.dst = (float *) add->data;
+    a.nr  = nr;
+    a.K   = (int) K;
+    for (int q = 0; q < nr; q++) {
+        const ggml_tensor * nw = mul[q]->src[0] == rms_norm[q] ? mul[q]->src[1] : mul[q]->src[0];
+        if (nw->type != GGML_TYPE_F32 || mul[q]->type != GGML_TYPE_F32 || ggml_nrows(rms_norm[q]) != 1 || rms_norm[q]->ne[0] != K ||
+            ggml_nrows(nw) != 1 || nw->ne[0] != K || ggml_nrows(mul[q]) != 1 || mul[q]->ne[0] != K || !ggml_is_contiguous(nw) ||
+            !ggml_is_contiguous(mul[q])) {
+            return false;
+        }
+    }
+    for (int q = 0; q < nr; q++) {
+        const ggml_tensor * nw = mul[q]->src[0] == rms_norm[q] ? mul[q]->src[1] : mul[q]->src[0];
+        bool hit;
+        gp100_act_cache & c = gp100_cache_slot(ctx, mul[q], K, 1, 0, hit);
+        a.rw[q]  = rw[q];
+        a.nw[q]  = (const float *) nw->data;
+        a.out[q] = (float *) mul[q]->data;
+        a.y[q]   = (half *) c.buf;
+        a.ys[q]  = (float2 *) (c.buf + GP100_OFF_YS);
+        a.s16[q] = (float *) (c.buf + GP100_OFF_S16);
+        memcpy(&a.eps[q], rms_norm[q]->op_params, sizeof(float));
+    }
+    const int nb32 = K / 32;
+    gp100_hc_write_read_prep<3><<<(nb32 + 3) / 4, 128, 0, ctx.stream()>>>(a);
+    return true;
+}
+
 char * ggml_cuda_gp100_act_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const int64_t K,
                                        size_t * off_ys, size_t * off_s16) {
     return ggml_cuda_gp100_act_cache_claim_cols(ctx, key, K, 1, 0, off_ys, off_s16);

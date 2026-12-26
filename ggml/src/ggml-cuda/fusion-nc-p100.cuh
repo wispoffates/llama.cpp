@@ -9,6 +9,7 @@
 //  64  q / k / v matvecs write straight into their concat's buffer (one token): no concat launches
 // 128  (opt-in) the one-token matvecs that read the same activations (q, k, v, alpha, beta, gate of a recurrent layer) are made
 //      adjacent before allocation (ggml_cuda_fusion_reorder_gp100_mm_group) and run in ONE launch (gp100_mmvq_multi)
+// 1024 (opt-in) stream write + the one or two stream reads (norm + prep) behind it in one launch (one token)
 // 512  (opt-in) RMS_NORM -> MUL of one row also writes the fp16 prep of the dense matvec that reads it (no prep launch)
 // 256  (opt-in) softcap -> relu -> sqr of one token also writes the fp16 prep of the matvec that reads it (no prep launch)
 // GGML_CUDA_NC_FUSE_MAX_T: the largest ubatch they apply to (default 32)
@@ -432,6 +433,83 @@ static bool ggml_cuda_try_nc_norm_prep(ggml_backend_cuda_context * cuda_ctx, con
         return false;
     }
     return ggml_cuda_gp100_rms_norm_mul(*cuda_ctx, nd[i], nd[i + 1]);
+}
+
+// node j = MUL_MAT(w [K, 1], st [K, E]) -> RESHAPE -> RMS_NORM -> MUL(norm weight) of one token on the streams `st` (the structure
+// ggml_cuda_try_nc_hc_read_norm takes); data pointers are not looked at
+static bool ggml_cuda_nc_hc_read_shape(const ggml_cgraph * cgraph, int j, const ggml_tensor * st) {
+    if (j + 3 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor ** nd = cgraph->nodes;
+    const ggml_tensor * mm = nd[j], * rs = nd[j + 1], * rms = nd[j + 2], * out = nd[j + 3];
+    if (mm->op != GGML_OP_MUL_MAT || rs->op != GGML_OP_RESHAPE || rms->op != GGML_OP_RMS_NORM || out->op != GGML_OP_MUL ||
+        mm->src[1] != st || rs->src[0] != mm || rms->src[0] != rs || (out->src[0] != rms && out->src[1] != rms) || ggml_get_src_scale(mm, 0)) {
+        return false;
+    }
+    const ggml_tensor * w = mm->src[0], * nw = out->src[0] == rms ? out->src[1] : out->src[0];
+    const int64_t K = w->ne[0], E = rms->ne[0];
+    return w->type == GGML_TYPE_F32 && nw->type == GGML_TYPE_F32 && mm->type == GGML_TYPE_F32 && rms->type == GGML_TYPE_F32 &&
+           out->type == GGML_TYPE_F32 && K == 3 && w->ne[1] == 1 && ggml_nelements(w) == K && st->ne[0] == K && st->ne[1] == E &&
+           st->ne[2] == 1 && st->ne[3] == 1 && mm->ne[0] == 1 && mm->ne[1] == E && E <= 4096 && E >= 1024 && rms->ne[1] == 1 &&
+           rms->ne[2] == 1 && rms->ne[3] == 1 && ggml_are_same_shape(out, rms) && nw->ne[0] == E && ggml_nelements(nw) == E;
+}
+
+// node i = the first MUL_MAT of an already matched stream write (MUL_MAT, MUL_MAT, ADD) of one token (GGML_CUDA_NC_FUSE bit 1024,
+// opt-in): with the one or two stream reads behind it in one launch. Returns the nodes to skip, 0 = not taken.
+static int ggml_cuda_try_nc_hc_write_read(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+    if ((ggml_cuda_nc_fuse_mask() & 1024) == 0) {
+        return 0;
+    }
+    ggml_tensor ** nd = cgraph->nodes;
+    const ggml_tensor * mm_w = nd[i], * mm_mix = nd[i + 1], * add = nd[i + 2];
+    int nr = 0;
+    while (nr < 2 && ggml_cuda_nc_hc_read_shape(cgraph, i + 3 + 4*nr, add)) {
+        nr++;
+    }
+    if (nr == 0) {
+        return 0;
+    }
+    const float *       rw[2]  = { nullptr, nullptr };
+    const ggml_tensor * rms[2] = { nullptr, nullptr };
+    const ggml_tensor * mul[2] = { nullptr, nullptr };
+    const ggml_tensor * ins[8];
+    int n_in = 0;
+    for (const ggml_tensor * t : { mm_w->src[0], mm_w->src[1], mm_mix->src[0], mm_mix->src[1] }) {
+        ins[n_in++] = t;
+    }
+    for (int q = 0; q < nr; ++q) {
+        const int j = i + 3 + 4*q;
+        rms[q] = nd[j + 2];
+        mul[q] = nd[j + 3];
+        if (!ggml_cuda_nc_only_user(cgraph, j, nd[j + 1]) || !ggml_cuda_nc_only_user(cgraph, j + 1, rms[q]) ||
+            !ggml_cuda_nc_only_user(cgraph, j + 2, mul[q]) || !ggml_cuda_nc_f32(mul[q]) || !ggml_is_contiguous(mul[q])) {
+            return 0;
+        }
+        ins[n_in++] = nd[j]->src[0];
+        ins[n_in++] = mul[q]->src[0] == rms[q] ? mul[q]->src[1] : mul[q]->src[0];
+        rw[q] = (const float *) nd[j]->src[0]->data;
+    }
+    const ggml_tensor * outs[3] = { add, mul[0], mul[1] };
+    for (int a = 0; a < 1 + nr; ++a) {
+        if (!ggml_cuda_nc_f32(outs[a])) {
+            return 0;
+        }
+        for (int b = a + 1; b < 1 + nr; ++b) {
+            if (!ggml_cuda_nc_disjoint(outs[a], outs[b])) {
+                return 0;
+            }
+        }
+        for (int b = 0; b < n_in; ++b) {
+            if (ins[b]->data == nullptr || !ggml_cuda_nc_disjoint(outs[a], ins[b])) {
+                return 0;
+            }
+        }
+    }
+    if (!ggml_cuda_gp100_hc_write_read(*cuda_ctx, mm_w, mm_mix, add, nr, rw, rms, mul)) {
+        return 0;
+    }
+    return 2 + 4*nr;
 }
 
 static int ggml_cuda_try_nc_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
