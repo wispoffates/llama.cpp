@@ -408,6 +408,22 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
     v5.66 against v5.65 bases: `0.00057-0.00090` over 14 rows (prefill `ub 256/1024/2048`, decode `ub 1/2/4/8/16/64`, `8K` context), repeat run
     identical, sparse = full copy bit for bit; needles exact at `76K` / `119K`; vision ×2; 36/36 prompts. Not run: `par2` (Nano serves one slot),
     kernel census, and the other models.
+- Since v5.67 (same upstream `d5805a3105`; gate GSC, **NemoChonk Nano only**; the other models stay on v5.65):
+  - **NemoChonk decode fusions (`GGML_CUDA_NC_FUSE`, bit mask, default `127`, `0` = off):** at one token per batch a NemoChonk token is
+    ~104 sub-graphs of tiny kernels, and decode speed is bound by launches, not GPU time. Default bits: stream read + norm, the delta-net
+    gate chains, the output tail and the MQA q/k norms each run as one kernel and also write the fp16 activation prep of the matvec behind them.
+  - **Opt-in bits:** `128` = the six matvecs of a recurrent layer that read the same activations in one launch; `2048` (needs `128`) = one
+    token of a recurrent layer (prep, gate, sigmoid, gated delta net + state store, output tail) in one launch. Mask `2303` = default + both:
+    text and KLD bit-identical to mask `127`, decode `50.1 → 55.6 t/s`, launches per token and card `1,453 → 1,129`.
+    Bits `256` / `512` (softcap chain / norm also write the prep) remove 85 more launches without a measurable gain, `512` is not bit-identical;
+    bit `1024` (stream write + reads) cannot match yet. All three stay off.
+  - **`GGML_CUDA_HYBRID_Q3K_MIN_ROWS=1`:** smallest `Q3_K` matrix that takes the GP100 fp16 matvec path (used with the fusions above).
+  - **Nano prod config:** v5.66 config + `GGML_CUDA_NC_FUSE=2303 GGML_CUDA_HYBRID_Q3K_MIN_ROWS=1`. Decode `55.5 t/s` (v5.66: `43-48`), 36-prompt
+    workload decode median `48.7 t/s` (v5.66: `43.1`); prefill, first-token times, needles (`76K` `227 s`, `119K` `435 s`) and peak VRAM
+    (`15,643 / 14,433 MiB`) unchanged. Decode speed follows the host's single-thread clock (about `4 %` between boost states on a Ryzen 7 2700).
+  - **Gate GSC:** KLD against the v5.65 bases `0.00059-0.00090` over 12 rows (prefill `ub 256/1024/2048`, decode `ub 1/2/4/8/16/64`, `8K`
+    context; yardstick v5.65 against itself `0.00076-0.00109`), needles exact at `76K` / `119K`, vision ×2, 36/36 prompts, no server errors.
+    Not run: `par2` (Nano serves one slot) and the other models.
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
