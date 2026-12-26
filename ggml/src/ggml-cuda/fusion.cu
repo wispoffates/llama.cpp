@@ -3590,10 +3590,23 @@ static void ggml_cuda_gp100_mm_group_alloc_deps(ggml_backend_cuda_context * cuda
                 out = cgraph->nodes[j]->src[1];
             }
         }
-        if (out == nullptr || out->op != GGML_OP_MUL) {
+        const auto root = [](ggml_tensor * t) { return t != nullptr && t->view_src != nullptr ? t->view_src : t; };
+        // one token, and `out` is the tail of this gdn: MUL(RMS_NORM(MUL(SILU(gate), CONT(view of the gdn))), w). Without the grouped
+        // matvecs (more tokens) the first matvec behind the gdn is the gate's, whose src1 is computed long before the chain.
+        if (out == nullptr || out->op != GGML_OP_MUL || gdn->src[2] == nullptr || gdn->src[2]->ne[3] != 1) {
             continue;
         }
-        const auto root = [](ggml_tensor * t) { return t != nullptr && t->view_src != nullptr ? t->view_src : t; };
+        {
+            ggml_tensor * rms = root(out->src[0]);
+            ggml_tensor * mul = rms != nullptr && rms->op == GGML_OP_RMS_NORM ? root(rms->src[0]) : nullptr;
+            if (mul == nullptr || mul->op != GGML_OP_MUL || mul->src[0] == nullptr || mul->src[1] == nullptr) {
+                continue;
+            }
+            ggml_tensor * x = mul->src[0]->op == GGML_OP_UNARY ? mul->src[1] : mul->src[0];
+            if (x->op != GGML_OP_CONT || x->src[0] == nullptr || x->src[0]->view_src != gdn) {
+                continue;
+            }
+        }
         // q: view -> RMS_NORM -> SCALE -> PAD -> gdn; alpha: MUL_MAT -> ADD -> SOFTPLUS -> MUL -> PAD -> gdn; beta: MUL_MAT -> SIGMOID -> gdn
         ggml_tensor * pq = root(gdn->src[0]);
         if (pq != nullptr && pq->op == GGML_OP_PAD && pq->src[0] != nullptr && pq->src[0]->op == GGML_OP_SCALE &&
