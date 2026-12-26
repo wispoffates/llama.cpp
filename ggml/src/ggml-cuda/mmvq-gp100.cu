@@ -143,7 +143,7 @@ template <> struct gp100_kq<GGML_TYPE_Q5_K> { typedef block_q5_K block; static c
 template <ggml_type type, int R, bool GLU, int GS = 4>
 static __device__ __forceinline__ void gp100_mmvq_kq_impl(
         const void * __restrict__ vW, const void * __restrict__ vG, const half * __restrict__ y, const float2 * __restrict__ ys,
-        float * __restrict__ dst, const int nrows, const int nsb, const int stride_row) {
+        float * __restrict__ dst, const int nrows, const int nsb, const int stride_row, const int bx0 = 0) {
 #if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
     static_assert(GS == 4 || GS == 2 || GS == 1, "GS must divide 4");
     constexpr int RT = GLU ? 2*R : R; // with GLU: R rows of ffn_up, then the same R rows of ffn_gate
@@ -152,7 +152,8 @@ static __device__ __forceinline__ void gp100_mmvq_kq_impl(
     static_assert(sizeof(block) % sizeof(uint4) == 0, "block must be a whole number of uint4");
 
     const int lane = threadIdx.x % WARP_SIZE;
-    const int row0 = ((blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE) * (4 / GS) + (GS == 4 ? 0 : lane / (8 * GS))) * R;
+    // bx0: the first block of this matrix in a multi-matrix launch (gp100_mmvq_multi), 0 otherwise
+    const int row0 = (((blockIdx.x - bx0) * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE) * (4 / GS) + (GS == 4 ? 0 : lane / (8 * GS))) * R;
     const int g  = GS == 4 ? lane / 8 : (lane / 8) % GS;
     const int t  = lane % 8;
     const int jj = t / 2;
@@ -252,7 +253,7 @@ static __device__ __forceinline__ void gp100_mmvq_kq_impl(
         }
     }
 #else
-    GGML_UNUSED_VARS(vW, vG, y, ys, dst, nrows, nsb, stride_row);
+    GGML_UNUSED_VARS(vW, vG, y, ys, dst, nrows, nsb, stride_row, bx0);
     NO_DEVICE_CODE;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
 }
@@ -1000,7 +1001,7 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_q6_K_nc(
 template <int R, bool GLU>
 static __device__ __forceinline__ void gp100_mmvq_q3_K_impl(
         const void * __restrict__ vW, const void * __restrict__ vG, const half * __restrict__ y, const float2 * __restrict__ ys, const float * __restrict__ s16,
-        float * __restrict__ dst, const int nrows, const int nsb, const int stride_row) {
+        float * __restrict__ dst, const int nrows, const int nsb, const int stride_row, const int bx0 = 0) {
 #if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
     constexpr int RT = GLU ? 2*R : R;
     constexpr int BS = sizeof(block_q3_K); // 110
@@ -1009,7 +1010,7 @@ static __device__ __forceinline__ void gp100_mmvq_q3_K_impl(
 
     const int lane = threadIdx.x % WARP_SIZE;
     const int warp = threadIdx.x / WARP_SIZE;
-    const int row0 = (blockIdx.x * 4 + warp) * R;
+    const int row0 = ((blockIdx.x - bx0) * 4 + warp) * R; // bx0: see gp100_mmvq_kq_impl
     const int g = lane / 8;
     const int t = lane % 8;
     const int n = t / 4;
@@ -1119,7 +1120,7 @@ static __device__ __forceinline__ void gp100_mmvq_q3_K_impl(
 
     gp100_store<R, GLU>(sum, dst, row0, nrows, lane);
 #else
-    GGML_UNUSED_VARS(vW, vG, y, ys, s16, dst, nrows, nsb, stride_row);
+    GGML_UNUSED_VARS(vW, vG, y, ys, s16, dst, nrows, nsb, stride_row, bx0);
     NO_DEVICE_CODE;
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
 }
@@ -1157,6 +1158,39 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_q3_K_id(
     const int     K   = nsb * QK_K;
     gp100_mmvq_q3_K_impl<R, GLU>(vW + off, GLU ? vG + off : nullptr, y + (int64_t) c * K, ys + (int64_t) c * (K / 32),
                                  s16 + (int64_t) c * (K / 16), dst + e * stride_dst, nrows, nsb, stride_row);
+}
+
+// p100-series (MMG): several one-column matvecs on the SAME activations in one launch. Decode is bound by the number of launches
+// (~4.6 us of host time each), and a recurrent layer runs six projections of attn_norm (q, k, v, alpha, beta, gate). Block b belongs
+// to matrix m with bend[m-1] <= b < bend[m] and runs that matrix's own kernel body with its own block index, so every row is computed
+// exactly as in the matrix's separate launch (same R, same staging, same reduce) and the result is bit-identical to it.
+// Members are Q3_K (R = 4, as gp100_dispatch picks) and Q4_K at KR rows per warp (2 or 8; 0 = no Q4_K member, the body is not built).
+static constexpr int GP100_MULTI_MAX = 8;
+struct gp100_multi_args {
+    const void * W[GP100_MULTI_MAX];
+    float *      dst[GP100_MULTI_MAX];
+    int          nrows[GP100_MULTI_MAX];
+    int          stride_row[GP100_MULTI_MAX];
+    int          bend[GP100_MULTI_MAX];
+    int          kq[GP100_MULTI_MAX];
+    int          n;
+};
+
+template <int KR>
+static __global__ void __launch_bounds__(128) gp100_mmvq_multi(
+        const gp100_multi_args a, const half * __restrict__ y, const float2 * __restrict__ ys, const float * __restrict__ s16, const int nsb) {
+    int m = 0;
+    while (m < a.n - 1 && (int) blockIdx.x >= a.bend[m]) {
+        m++;
+    }
+    const int bx0 = m > 0 ? a.bend[m - 1] : 0;
+    if constexpr (KR > 0) {
+        if (a.kq[m]) {
+            gp100_mmvq_kq_impl<GGML_TYPE_Q4_K, KR, false>(a.W[m], nullptr, y, ys, a.dst[m], a.nrows[m], nsb, a.stride_row[m], bx0);
+            return;
+        }
+    }
+    gp100_mmvq_q3_K_impl<4, false>(a.W[m], nullptr, y, ys, s16, a.dst[m], a.nrows[m], nsb, a.stride_row[m], bx0);
 }
 
 // Blocks of 32 weights with one fp16 scale: Q8_0 (34 bytes) and IQ4_NL (18 bytes). For K % 256 == 0 a row
@@ -1785,6 +1819,63 @@ void ggml_cuda_gp100_mmvq(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     } else {
         gp100_dispatch<false>(src0->type, src0->data, nullptr,            y, ys, s16, (float *) dst->data, nrows, nsb, stride_row, stream);
     }
+}
+
+// p100-series (MMG): one launch for the members of mm[0..n) it can take (one column, the same src1, Q3_K at R = 4 or Q4_K at one
+// common R, no GP100_RMAP override); member m writes dst_data[m]. Returns the bit mask of the members taken (0: nothing launched,
+// fewer than two fit). The caller has checked ggml_cuda_mmvq_dense_takes_gp100 for every member.
+uint32_t ggml_cuda_gp100_mmvq_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mm, float * const * dst_data, const int n) {
+    const ggml_tensor * src1 = mm[0]->src[1];
+    const int64_t       K    = src1->ne[0];
+    gp100_multi_args a = {};
+    uint32_t taken = 0;
+    int kr = 0, nblocks = 0;
+    for (int m = 0; m < n && a.n < GP100_MULTI_MAX; m++) {
+        const ggml_tensor * src0  = mm[m]->src[0];
+        const int64_t       nrows = src0->ne[1];
+        if (mm[m]->src[1] != src1 || src0->ne[0] != K || src1->ne[1] != 1 || gp100_rows_override(nrows, false) != 0) {
+            continue;
+        }
+        int rpb;
+        if (src0->type == GGML_TYPE_Q3_K) {
+            rpb = 4 * 4;
+        } else if (src0->type == GGML_TYPE_Q4_K) {
+            const int r = nrows < 2048 ? 2 : 8; // gp100_dispatch
+            if (kr != 0 && kr != r) {
+                continue;
+            }
+            kr  = r;
+            rpb = 4 * r;
+        } else {
+            continue;
+        }
+        nblocks += (nrows + rpb - 1) / rpb;
+        a.W[a.n]          = src0->data;
+        a.dst[a.n]        = dst_data[m];
+        a.nrows[a.n]      = nrows;
+        a.stride_row[a.n] = src0->nb[1] / ggml_type_size(src0->type);
+        a.bend[a.n]       = nblocks;
+        a.kq[a.n]         = src0->type == GGML_TYPE_Q4_K;
+        a.n++;
+        taken |= 1u << m;
+    }
+    if (a.n < 2) {
+        return 0;
+    }
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<char> tmp(ctx.pool());
+    size_t off_ys, off_s16;
+    char * base = gp100_prep(ctx, src1, K, 1, tmp, off_ys, off_s16);
+    const half   * y   = (const half   *) base;
+    const float2 * ys  = (const float2 *) (base + off_ys);
+    const float  * s16 = (const float  *) (base + off_s16);
+    const int      nsb = K / QK_K;
+    switch (kr) {
+        case 0:  gp100_mmvq_multi<0><<<nblocks, 128, 0, stream>>>(a, y, ys, s16, nsb); break;
+        case 2:  gp100_mmvq_multi<2><<<nblocks, 128, 0, stream>>>(a, y, ys, s16, nsb); break;
+        default: gp100_mmvq_multi<8><<<nblocks, 128, 0, stream>>>(a, y, ys, s16, nsb); break;
+    }
+    return taken;
 }
 
 // p100-series: GGML_CUDA_GP100_ID_MT = largest token count the GP100 MUL_MAT_ID kernels take (default 8; 1 = one token only, the
@@ -2440,6 +2531,305 @@ char * ggml_cuda_gp100_act_cache_claim_cols(ggml_backend_cuda_context & ctx, con
     *off_ys  = GP100_OFF_YS;
     *off_s16 = GP100_OFF_S16;
     return c.buf;
+}
+
+// p100-series (GGML_CUDA_NC_FUSE bit 16): gp100_rms_norm_mul_prep with NemoChonk's stream read in front, x[i] = sum_k rw[k] * st[k + i*KS]
+// (mul_mat of the [KS, 1] read weights with the [KS, K] streams): one launch instead of the read's and the norm's.
+template <int KS>
+static __global__ void gp100_hc_read_rms_norm_mul_prep(const float * __restrict__ rw, const float * __restrict__ st,
+                                                       const float * __restrict__ w, float * __restrict__ out,
+                                                       half * __restrict__ y, float2 * __restrict__ ys, float * __restrict__ s16,
+                                                       const int K, const float eps) {
+#if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    __shared__ float red[4];
+    float r[KS];
+#pragma unroll
+    for (int k = 0; k < KS; k++) {
+        r[k] = rw[k];
+    }
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < K; i += blockDim.x) {
+        float x = 0.0f;
+#pragma unroll
+        for (int k = 0; k < KS; k++) {
+            x += r[k] * __ldg(st + (int64_t) i * KS + k);
+        }
+        ss += x * x;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        ss += __shfl_xor_sync(0xFFFFFFFF, ss, o);
+    }
+    if (threadIdx.x % WARP_SIZE == 0) {
+        red[threadIdx.x / WARP_SIZE] = ss;
+    }
+    __syncthreads();
+    ss = red[0] + red[1] + red[2] + red[3];
+    const float scale = rsqrtf(ss / K + eps);
+
+    const int b = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE; // 32-block
+    const int l = threadIdx.x % WARP_SIZE;
+    if (b >= K / 32) {
+        return;
+    }
+    float x = 0.0f;
+#pragma unroll
+    for (int k = 0; k < KS; k++) {
+        x += r[k] * __ldg(st + (int64_t) (b * 32 + l) * KS + k);
+    }
+    const float v = scale * x * w[b * 32 + l];
+    out[b * 32 + l] = v;
+
+    float a = fabsf(v);
+    float s = v;
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) {
+        a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, o));
+        s += __shfl_xor_sync(0xFFFFFFFF, s, o);
+    }
+    if (l % 16 == 0) {
+        s16[2 * b + l / 16] = s;
+    }
+    a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, 16));
+    s += __shfl_xor_sync(0xFFFFFFFF, s, 16);
+    int e = 0;
+    if (a > 0.0f) {
+        frexpf(a, &e);
+    }
+    const int k = 15 - e;
+    y[b * 32 + l] = __float2half_rn(ldexpf(v, k));
+    if (l == 0) {
+        ys[b] = make_float2(ldexpf(1.0f, 24 - k), s);
+    }
+#else
+    GGML_UNUSED_VARS(rw, st, w, out, y, ys, s16, K, eps);
+    NO_DEVICE_CODE;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+}
+
+// rw = the [KS] read weights, st = the [KS, K] streams (contiguous), mul = MUL(RMS_NORM(read), w): false = not applicable, nothing launched
+bool ggml_cuda_gp100_hc_read_rms_norm_mul(ggml_backend_cuda_context & ctx, const float * rw, const float * st, const int KS,
+                                          const ggml_tensor * rms_norm, ggml_tensor * mul) {
+    static const bool disabled = getenv("GGML_CUDA_GP100_NO_NORM_FUSION") != nullptr;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (disabled || cc != GGML_CUDA_CC_PASCAL || !gp100_cache_enabled() || KS < 2 || KS > 4) {
+        return false;
+    }
+    const ggml_tensor * w = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+    const int64_t K = rms_norm->ne[0];
+    if (w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || ggml_nrows(rms_norm) != 1 || ggml_nrows(w) != 1 || w->ne[0] != K ||
+        ggml_nrows(mul) != 1 || mul->ne[0] != K || !ggml_is_contiguous(w) || !ggml_is_contiguous(mul) ||
+        K % QK_K != 0 || K > GP100_ACT_CACHE_MAX_K) {
+        return false;
+    }
+    float eps;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+    bool hit;
+    gp100_act_cache & c = gp100_cache_slot(ctx, mul, K, 1, 0, hit);
+    const int nb32 = K / 32;
+    half *   y   = (half *) c.buf;
+    float2 * ys  = (float2 *) (c.buf + GP100_OFF_YS);
+    float *  s16 = (float *) (c.buf + GP100_OFF_S16);
+    const float * wd = (const float *) w->data;
+    float * out = (float *) mul->data;
+    switch (KS) {
+        case 2: gp100_hc_read_rms_norm_mul_prep<2><<<(nb32 + 3) / 4, 128, 0, ctx.stream()>>>(rw, st, wd, out, y, ys, s16, K, eps); break;
+        case 3: gp100_hc_read_rms_norm_mul_prep<3><<<(nb32 + 3) / 4, 128, 0, ctx.stream()>>>(rw, st, wd, out, y, ys, s16, K, eps); break;
+        case 4: gp100_hc_read_rms_norm_mul_prep<4><<<(nb32 + 3) / 4, 128, 0, ctx.stream()>>>(rw, st, wd, out, y, ys, s16, K, eps); break;
+    }
+    return true;
+}
+
+// p100-series (GGML_CUDA_NC_FUSE bit 1024): NemoChonk stream write (hc_write_small_k: dst[n, m] = w[m] * u[n] + sum_k mix[m, k] * s[n, k])
+// and the one or two stream reads behind it (gp100_hc_read_rms_norm_mul_prep on the written streams) in ONE launch instead of two or
+// three. Every block computes the new streams of the whole row from the OLD ones for the norms' sums, then writes its own 32-value
+// chunks: the new streams, each read's norm output and each read's fp16 prep. The outputs must not overlap s or u (the caller checks).
+// The stream and read expressions are those of the kernels it replaces, in their order.
+struct gp100_hc_wr_args {
+    const float * mix; int64_t sm1;
+    const float * s;   int64_t ss1;
+    const float * w;   int64_t sw1;
+    const float * u;   int64_t su1;
+    float *       dst;                 // [KS, K] contiguous
+    int           nr;
+    const float * rw[2];
+    const float * nw[2];
+    float *       out[2];
+    half *        y[2];
+    float2 *      ys[2];
+    float *       s16[2];
+    float         eps[2];
+    int           K;
+};
+
+template <int KS>
+static __global__ void __launch_bounds__(128) gp100_hc_write_read_prep(const gp100_hc_wr_args a) {
+#if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    __shared__ float red[2][4];
+    float mixv[KS][KS], wv[KS], r[2][KS];
+#pragma unroll
+    for (int m = 0; m < KS; m++) {
+        wv[m] = a.w[m * a.sw1];
+#pragma unroll
+        for (int k = 0; k < KS; k++) {
+            mixv[m][k] = a.mix[m * a.sm1 + k];
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < 2; q++) {
+#pragma unroll
+        for (int k = 0; k < KS; k++) {
+            r[q][k] = q < a.nr ? a.rw[q][k] : 0.0f;
+        }
+    }
+    auto column = [&](const int64_t n, float * o) {
+        float yv[KS];
+#pragma unroll
+        for (int k = 0; k < KS; k++) {
+            yv[k] = __ldg(a.s + n * a.ss1 + k);
+        }
+        const float un = __ldg(a.u + n * a.su1);
+#pragma unroll
+        for (int m = 0; m < KS; m++) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < KS; k++) {
+                acc += mixv[m][k] * yv[k];
+            }
+            float b = 0.0f;
+            b += wv[m] * un;
+            o[m] = __fadd_rn(b, acc);
+        }
+    };
+    float ss[2] = { 0.0f, 0.0f };
+    for (int i = threadIdx.x; i < a.K; i += blockDim.x) {
+        float o[KS];
+        column(i, o);
+#pragma unroll
+        for (int q = 0; q < 2; q++) {
+            float x = 0.0f;
+#pragma unroll
+            for (int k = 0; k < KS; k++) {
+                x += r[q][k] * o[k];
+            }
+            ss[q] += x * x;
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < 2; q++) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            ss[q] += __shfl_xor_sync(0xFFFFFFFF, ss[q], o);
+        }
+        if (threadIdx.x % WARP_SIZE == 0) {
+            red[q][threadIdx.x / WARP_SIZE] = ss[q];
+        }
+    }
+    __syncthreads();
+
+    const int b = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE; // 32-block
+    const int l = threadIdx.x % WARP_SIZE;
+    if (b >= a.K / 32) {
+        return;
+    }
+    const int64_t e = (int64_t) b * 32 + l;
+    float o[KS];
+    column(e, o);
+#pragma unroll
+    for (int m = 0; m < KS; m++) {
+        a.dst[e * KS + m] = o[m];
+    }
+#pragma unroll
+    for (int q = 0; q < 2; q++) {
+        if (q >= a.nr) {
+            break;
+        }
+        const float sq    = red[q][0] + red[q][1] + red[q][2] + red[q][3];
+        const float scale = rsqrtf(sq / a.K + a.eps[q]);
+        float x = 0.0f;
+#pragma unroll
+        for (int k = 0; k < KS; k++) {
+            x += r[q][k] * o[k];
+        }
+        const float v = scale * x * a.nw[q][e];
+        a.out[q][e] = v;
+
+        float av = fabsf(v);
+        float sv = v;
+#pragma unroll
+        for (int d = 1; d < 16; d <<= 1) {
+            av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFF, av, d));
+            sv += __shfl_xor_sync(0xFFFFFFFF, sv, d);
+        }
+        if (l % 16 == 0) {
+            a.s16[q][2 * b + l / 16] = sv;
+        }
+        av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFF, av, 16));
+        sv += __shfl_xor_sync(0xFFFFFFFF, sv, 16);
+        int ex = 0;
+        if (av > 0.0f) {
+            frexpf(av, &ex);
+        }
+        const int kk = 15 - ex;
+        a.y[q][e] = __float2half_rn(ldexpf(v, kk));
+        if (l == 0) {
+            a.ys[q][b] = make_float2(ldexpf(1.0f, 24 - kk), sv);
+        }
+    }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+}
+
+// mm_w = MUL_MAT(w [1, KS], u [1, K]), mm_mix = MUL_MAT(mix [KS, KS], s [KS, K]), add = their sum (the new streams); read q:
+// rw[q] = the [KS] read weights, mul[q] = MUL(RMS_NORM(read), norm weight). false = not applicable, nothing launched.
+bool ggml_cuda_gp100_hc_write_read(ggml_backend_cuda_context & ctx, const ggml_tensor * mm_w, const ggml_tensor * mm_mix, const ggml_tensor * add,
+                                   const int nr, const float * const * rw, const ggml_tensor * const * rms_norm, const ggml_tensor * const * mul) {
+    static const bool disabled = getenv("GGML_CUDA_GP100_NO_NORM_FUSION") != nullptr;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const ggml_tensor * w = mm_w->src[0],   * u = mm_w->src[1];
+    const ggml_tensor * mix = mm_mix->src[0], * s = mm_mix->src[1];
+    const int64_t K = s->ne[1];
+    if (disabled || cc != GGML_CUDA_CC_PASCAL || !gp100_cache_enabled() || gp100_cache_n() < 2 || nr < 1 || nr > 2 ||
+        mix->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 ||
+        add->type != GGML_TYPE_F32 || mix->ne[0] != 3 || mix->ne[1] != 3 || s->ne[0] != 3 || w->ne[0] != 1 || w->ne[1] != 3 ||
+        u->ne[0] != 1 || u->ne[1] != K || add->ne[0] != 3 || add->ne[1] != K || add->ne[2] != 1 || add->ne[3] != 1 ||
+        !ggml_is_contiguous(add) || K % QK_K != 0 || K > GP100_ACT_CACHE_MAX_K || s->ne[2] != 1 || s->ne[3] != 1) {
+        return false;
+    }
+    gp100_hc_wr_args a = {};
+    a.mix = (const float *) mix->data; a.sm1 = mix->nb[1] / sizeof(float);
+    a.s   = (const float *) s->data;   a.ss1 = s->nb[1] / sizeof(float);
+    a.w   = (const float *) w->data;   a.sw1 = w->nb[1] / sizeof(float);
+    a.u   = (const float *) u->data;   a.su1 = u->nb[1] / sizeof(float);
+    a.dst = (float *) add->data;
+    a.nr  = nr;
+    a.K   = (int) K;
+    for (int q = 0; q < nr; q++) {
+        const ggml_tensor * nw = mul[q]->src[0] == rms_norm[q] ? mul[q]->src[1] : mul[q]->src[0];
+        if (nw->type != GGML_TYPE_F32 || mul[q]->type != GGML_TYPE_F32 || ggml_nrows(rms_norm[q]) != 1 || rms_norm[q]->ne[0] != K ||
+            ggml_nrows(nw) != 1 || nw->ne[0] != K || ggml_nrows(mul[q]) != 1 || mul[q]->ne[0] != K || !ggml_is_contiguous(nw) ||
+            !ggml_is_contiguous(mul[q])) {
+            return false;
+        }
+    }
+    for (int q = 0; q < nr; q++) {
+        const ggml_tensor * nw = mul[q]->src[0] == rms_norm[q] ? mul[q]->src[1] : mul[q]->src[0];
+        bool hit;
+        gp100_act_cache & c = gp100_cache_slot(ctx, mul[q], K, 1, 0, hit);
+        a.rw[q]  = rw[q];
+        a.nw[q]  = (const float *) nw->data;
+        a.out[q] = (float *) mul[q]->data;
+        a.y[q]   = (half *) c.buf;
+        a.ys[q]  = (float2 *) (c.buf + GP100_OFF_YS);
+        a.s16[q] = (float *) (c.buf + GP100_OFF_S16);
+        memcpy(&a.eps[q], rms_norm[q]->op_params, sizeof(float));
+    }
+    const int nb32 = K / 32;
+    gp100_hc_write_read_prep<3><<<(nb32 + 3) / 4, 128, 0, ctx.stream()>>>(a);
+    return true;
 }
 
 char * ggml_cuda_gp100_act_cache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * key, const int64_t K,

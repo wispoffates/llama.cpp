@@ -99,6 +99,7 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <unordered_map>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
 #include "ggml-backend-dl.h"
@@ -2148,6 +2149,42 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 
 #include "ggml-cuda-lru.cuh"
 
+// p100-series debug: GGML_CUDA_NODE_DUMP=<prefix> writes the node list of device 0's first graphs (GGML_CUDA_NODE_DUMP_MAX, default 6)
+// with what the dispatch did with each node (noop / fused +n / run) to <prefix>.<n>.txt
+static void ggml_cuda_node_dump(const ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, const char * what, int n = 0) {
+    static const char * prefix = getenv("GGML_CUDA_NODE_DUMP");
+    if (prefix == nullptr || ctx.device != 0) {
+        return;
+    }
+    static const int max_graphs = [] { const char * e = getenv("GGML_CUDA_NODE_DUMP_MAX"); return e ? atoi(e) : 6; }();
+    static FILE * f = nullptr;
+    static int last_i = 1 << 30, n_graph = 0;
+    if (i < last_i || (i == last_i && what[0] == 'n')) {   // a new graph
+        if (f) { fclose(f); f = nullptr; }
+        static const int skip = [] { const char * e = getenv("GGML_CUDA_NODE_DUMP_SKIP"); return e ? atoi(e) : 0; }();
+        if (n_graph >= skip && n_graph < skip + max_graphs) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s.%d.txt", prefix, n_graph);
+            f = fopen(path, "w");
+            if (f) { fprintf(f, "# graph %d: %d nodes\n", n_graph, cgraph->n_nodes); }
+        }
+        n_graph++;
+    }
+    last_i = i;
+    if (!f) {
+        return;
+    }
+    const ggml_tensor * t = cgraph->nodes[i];
+    fprintf(f, "%5d %-6s %2d %-18s %-28s [%lld,%lld,%lld,%lld] %s", i, what, n, ggml_op_name(t->op), t->name,
+            (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], ggml_type_name(t->type));
+    for (int k = 0; k < GGML_MAX_SRC && t->src[k]; ++k) {
+        const ggml_tensor * q = t->src[k];
+        fprintf(f, " | %s:%s:%s[%lld,%lld,%lld]", ggml_op_name(q->op), q->name, ggml_type_name(q->type), (long long) q->ne[0], (long long) q->ne[1], (long long) q->ne[2]);
+    }
+    fprintf(f, "\n");
+    fflush(f);
+}
+
 // p100-series: prefill copy/compute overlap for LRU_ASSEMBLE (GGML_CUDA_LRU_ASYNC=0: on the main stream). The side stream gets
 // a narrow grid (GGML_CUDA_LRU_ASYNC_GX, default 4 blocks per expert): zero-copy reads need only a few warps in flight to fill
 // PCIe, and every SM the assembly takes is one the overlapped compute does not get.
@@ -2970,6 +3007,8 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+static uint8_t * ggml_cuda_fuse_negcache(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -3120,10 +3159,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 prev_i = i;
 
                 if (ggml_cuda_is_view_or_noop(node)) {
+                    ggml_cuda_node_dump(*cuda_ctx, cgraph, i, "noop");
                     continue;
                 }
 
                 if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    ggml_cuda_node_dump(*cuda_ctx, cgraph, i, "nocmp");
                     continue;
                 }
 
@@ -3154,7 +3195,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                // p100-series (LH5): negative cache of the fusion matcher. Decode re-evaluates the same ~100 sub-graphs every
+                // token and ~85 % of their nodes match no pattern; a node that matched nothing is not asked again while the
+                // graph keeps its signature (GGML_CUDA_FUSE_NEGCACHE=0 disables; re-learnt every 256 evaluations). Skipping a
+                // fusion is always valid, so a stale entry can only cost speed.
+                int nodes_to_skip = 0;
+                if (!ggml_cuda_fusion_disabled()) {
+                    uint8_t * neg = ggml_cuda_fuse_negcache(cuda_ctx, cgraph, i);
+                    if (neg == nullptr || *neg == 0) {
+                        nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                        if (neg != nullptr && nodes_to_skip == 0) {
+                            *neg = 1;
+                        }
+                    }
+                }
+                ggml_cuda_node_dump(*cuda_ctx, cgraph, i, nodes_to_skip != 0 ? "FUSE" : "run", nodes_to_skip);
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -3259,6 +3314,49 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
     return graph->is_enabled();
 }
 #endif // USE_CUDA_GRAPH
+
+struct ggml_cuda_negcache_entry {
+    uint64_t             sig = 0;
+    uint32_t             evals = 0;
+    std::vector<uint8_t> no_fuse;
+};
+
+// the entry of node i in the negative fusion cache of this graph (nullptr: cache off). The signature is taken once per graph
+// evaluation (at its first asked node): node count, ops and output shapes of every node.
+static uint8_t * ggml_cuda_fuse_negcache(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FUSE_NEGCACHE"); return e == nullptr || atoi(e) != 0; }();
+    if (!on) {
+        return nullptr;
+    }
+    struct state {
+        const ggml_cgraph * graph = nullptr;
+        uint64_t            epoch = ~0ull;
+        ggml_cuda_negcache_entry * cur = nullptr;
+        std::unordered_map<uint64_t, ggml_cuda_negcache_entry> map;
+    };
+    static thread_local std::unordered_map<const ggml_backend_cuda_context *, state> states;
+    state & st = states[cuda_ctx];
+    if (st.graph != cgraph || st.epoch != (uint64_t) cuda_ctx->graph_epoch) {
+        st.graph = cgraph;
+        st.epoch = (uint64_t) cuda_ctx->graph_epoch;
+        uint64_t h = 1469598103934665603ull ^ (uint64_t) cgraph->n_nodes;
+        for (int k = 0; k < cgraph->n_nodes; ++k) {
+            const ggml_tensor * t = cgraph->nodes[k];
+            h = (h ^ (uint64_t) t->op) * 1099511628211ull;
+            h = (h ^ (uint64_t) t->ne[0]) * 1099511628211ull;
+            h = (h ^ (uint64_t) t->ne[1]) * 1099511628211ull;
+            h = (h ^ (uint64_t) (t->ne[2] * 131 + t->ne[3])) * 1099511628211ull;
+            h = (h ^ (uint64_t) (t->flags & GGML_TENSOR_FLAG_COMPUTE)) * 1099511628211ull;
+        }
+        ggml_cuda_negcache_entry & e = st.map[h];
+        if (e.sig != h || e.no_fuse.size() != (size_t) cgraph->n_nodes || (++e.evals & 255) == 0) {
+            e.sig = h;
+            e.no_fuse.assign(cgraph->n_nodes, 0);
+        }
+        st.cur = &e;
+    }
+    return &st.cur->no_fuse[i];
+}
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;

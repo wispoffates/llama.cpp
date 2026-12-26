@@ -775,6 +775,7 @@ static bool ggml_cuda_same_or_disjoint(const ggml_tensor * a, const ggml_tensor 
 }
 
 #include "fusion-gdn-p100.cuh"
+#include "fusion-nc-p100.cuh"
 
 
 static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int node_idx, ggml_cuda_topk_moe_args & args) {
@@ -2348,6 +2349,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    if (ggml_cuda_nc_fuse_mask() & 126) {
+        if (int n = ggml_cuda_try_nc_fuse(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
     if (ggml_cuda_info().devices[cuda_ctx->device].cc >= GGML_CUDA_CC_VOLTA) {
         if (node->op == GGML_OP_GET_ROWS) {
             if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
@@ -2396,9 +2403,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 return same || a0 >= b0 + ggml_nbytes(in) || b0 >= a0 + ggml_nbytes(add);
             };
             if (ggml_can_fuse_subgraph(cgraph, i, 3, ops, outs, 1) &&
-                    clear_of(node->src[1]) && clear_of(mm_mix->src[1]) && clear_of(node->src[0]) && clear_of(mm_mix->src[0]) &&
-                    ggml_cuda_hc_write_small_k(*cuda_ctx, node, mm_mix, add)) {
-                return 2;
+                    clear_of(node->src[1]) && clear_of(mm_mix->src[1]) && clear_of(node->src[0]) && clear_of(mm_mix->src[0])) {
+                if (ggml_cuda_should_use_mm_small_k(node->src[0], node->src[1], node) &&
+                        ggml_cuda_should_use_mm_small_k(mm_mix->src[0], mm_mix->src[1], mm_mix)) {
+                    if (const int n = ggml_cuda_try_nc_hc_write_read(cuda_ctx, cgraph, i)) {
+                        return n;
+                    }
+                }
+                if (ggml_cuda_hc_write_small_k(*cuda_ctx, node, mm_mix, add)) {
+                    return 2;
+                }
             }
         }
     }
@@ -3085,7 +3099,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        if (!ggml_cuda_mmvq_h1_rms_norm_mul_try(*cuda_ctx, cgraph, i)) {
+        if (!ggml_cuda_try_nc_norm_prep(cuda_ctx, cgraph, i) && !ggml_cuda_mmvq_h1_rms_norm_mul_try(*cuda_ctx, cgraph, i)) {
             ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
         }
         return 1;
@@ -3166,7 +3180,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_TANH, GGML_UNARY_OP_RELU })) {
-        ggml_cuda_op_softcap_relu_sqr(*cuda_ctx, cgraph->nodes[i + 4], node, cgraph->nodes[i + 2]);
+        if (!ggml_cuda_try_nc_softcap_prep(cuda_ctx, cgraph, i)) {
+            ggml_cuda_op_softcap_relu_sqr(*cuda_ctx, cgraph->nodes[i + 4], node, cgraph->nodes[i + 2]);
+        }
         return 4;
     }
 
@@ -3252,8 +3268,11 @@ void ggml_cuda_hc_fold_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optim
     }
 }
 
+static void ggml_cuda_gp100_mm_group_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
+
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_cuda_hc_fold_alloc_deps(cgraph, params);
+    ggml_cuda_gp100_mm_group_alloc_deps(cuda_ctx, cgraph, params);
 
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
 
@@ -3521,9 +3540,143 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 // the reorder looks for group members in the MMVQ_GROUP_LOOKAHEAD - 1 nodes after the head (like NUM_TO_CHECK in the Vulkan reorder); the farthest member seen so far is 65 nodes away
 static constexpr int MMVQ_GROUP_LOOKAHEAD = 80;
 
+// p100-series (MMG, GGML_CUDA_NC_FUSE bit 128): on Pascal, the one-token matvecs of Q3_K / Q4_K matrices that read the same
+// activations are moved next to the first one, so that ggml_cuda_try_nc_mm_group runs them in one launch. Like the reorder below it
+// runs before allocation, so every member's result gets a buffer that is free from the group's position on. Graphs with more
+// than one token are left alone.
+static bool ggml_cuda_fusion_reorder_gp100_mm_group(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
+    if (ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_PASCAL || (ggml_cuda_nc_fuse_mask() & 128) == 0) {
+        return false;
+    }
+    bool grouped = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_MUL_MAT || !ggml_cuda_nc_mmg_src1(node->src[1]) || !ggml_cuda_nc_mmg_candidate(node, node->src[1])) {
+            continue;
+        }
+        int n = 1;
+        for (int j = i + 1; j < std::min(i + MMVQ_GROUP_LOOKAHEAD, cgraph->n_nodes) && n < GGML_CUDA_NC_MMG_MAX; ++j) {
+            const ggml_tensor * cand = cgraph->nodes[j];
+            if (cand->op == GGML_OP_SOFT_MAX || cand->op == GGML_OP_MUL_MAT_ID) {
+                break;
+            }
+            if (!ggml_cuda_nc_mmg_candidate(cand, node->src[1]) || !ggml_cuda_can_move_before(cgraph, i + n, j)) {
+                continue;
+            }
+            std::rotate(cgraph->nodes + i + n, cgraph->nodes + j, cgraph->nodes + j + 1);
+            ++n;
+        }
+        grouped = grouped || n > 1;
+        i += n - 1;
+    }
+    return grouped;
+}
+
+// the alloc deps of those groups: src1 stays allocated up to the second CONCAT behind a group (q / k / v write its buffer early)
+static void ggml_cuda_gp100_mm_group_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if (ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_PASCAL) {
+        return;
+    }
+    // bit 2048: the recurrent layer's chain in one launch (ggml_cuda_try_nc_gdn_step); what it reads (the conv output behind q / k / v,
+    // alpha, beta) stays allocated up to the chain's output, the src1 of the first matvec behind the gdn
+    for (int i = 0; (ggml_cuda_nc_fuse_mask() & 2048) && i < cgraph->n_nodes; ++i) {
+        ggml_tensor * gdn = cgraph->nodes[i];
+        if (gdn->op != GGML_OP_GATED_DELTA_NET) {
+            continue;
+        }
+        ggml_tensor * out = nullptr;
+        for (int j = i + 1; j < std::min(i + 32, cgraph->n_nodes) && out == nullptr; ++j) {
+            if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT) {
+                out = cgraph->nodes[j]->src[1];
+            }
+        }
+        const auto root = [](ggml_tensor * t) { return t != nullptr && t->view_src != nullptr ? t->view_src : t; };
+        // one token, and `out` is the tail of this gdn: MUL(RMS_NORM(MUL(SILU(gate), CONT(view of the gdn))), w). Without the grouped
+        // matvecs (more tokens) the first matvec behind the gdn is the gate's, whose src1 is computed long before the chain.
+        if (out == nullptr || out->op != GGML_OP_MUL || gdn->src[2] == nullptr || gdn->src[2]->ne[3] != 1) {
+            continue;
+        }
+        {
+            ggml_tensor * rms = root(out->src[0]);
+            ggml_tensor * mul = rms != nullptr && rms->op == GGML_OP_RMS_NORM ? root(rms->src[0]) : nullptr;
+            if (mul == nullptr || mul->op != GGML_OP_MUL || mul->src[0] == nullptr || mul->src[1] == nullptr) {
+                continue;
+            }
+            ggml_tensor * x = mul->src[0]->op == GGML_OP_UNARY ? mul->src[1] : mul->src[0];
+            if (x->op != GGML_OP_CONT || x->src[0] == nullptr || x->src[0]->view_src != gdn) {
+                continue;
+            }
+        }
+        // q: view -> RMS_NORM -> SCALE -> PAD -> gdn; alpha: MUL_MAT -> ADD -> SOFTPLUS -> MUL -> PAD -> gdn; beta: MUL_MAT -> SIGMOID -> gdn
+        ggml_tensor * pq = root(gdn->src[0]);
+        if (pq != nullptr && pq->op == GGML_OP_PAD && pq->src[0] != nullptr && pq->src[0]->op == GGML_OP_SCALE &&
+            pq->src[0]->src[0] != nullptr && pq->src[0]->src[0]->op == GGML_OP_RMS_NORM && pq->src[0]->src[0]->src[0] != nullptr) {
+            params->add_alloc_dep(params->user_data, root(pq->src[0]->src[0]->src[0]), out);
+        }
+        ggml_tensor * pad = root(gdn->src[3]);
+        if (pad != nullptr && pad->op == GGML_OP_PAD) {
+            ggml_tensor * t = root(pad->src[0]);
+            for (int d = 0; d < 3 && t != nullptr && t->op != GGML_OP_ADD; ++d) {
+                t = root(t->src[0]);
+            }
+            if (t != nullptr && t->op == GGML_OP_ADD && t->src[0] != nullptr) {
+                params->add_alloc_dep(params->user_data, root(t->src[0]), out);
+            }
+        }
+        ggml_tensor * sig = root(gdn->src[4]);
+        if (sig != nullptr && sig->op == GGML_OP_UNARY && sig->src[0] != nullptr) {
+            params->add_alloc_dep(params->user_data, root(sig->src[0]), out);
+        }
+    }
+    // bit 512: RMS_NORM -> MUL -> one-row matvec; the norm's input stays allocated up to the MUL, so neither is computed in place
+    for (int i = 0; (ggml_cuda_nc_fuse_mask() & 512) && i + 2 < cgraph->n_nodes; ++i) {
+        ggml_tensor * rms = cgraph->nodes[i], * mul = cgraph->nodes[i + 1], * mm = cgraph->nodes[i + 2];
+        if (rms->op == GGML_OP_RMS_NORM && mul->op == GGML_OP_MUL && (mul->src[0] == rms || mul->src[1] == rms) &&
+            ggml_cuda_nc_mmg_src1(mul) && ggml_cuda_nc_mmg_candidate(mm, mul)) {
+            params->add_alloc_dep(params->user_data, rms->src[0], mul);
+        }
+    }
+    // bit 1024: stream write + reads; the write's streams and input stay allocated up to the last read's MUL, so that no output of
+    // the merged launch gets their buffers
+    for (int i = 0; (ggml_cuda_nc_fuse_mask() & 1024) && i + 6 < cgraph->n_nodes; ++i) {
+        ggml_tensor * mm_w = cgraph->nodes[i], * mm_mix = cgraph->nodes[i + 1], * add = cgraph->nodes[i + 2];
+        if (mm_w->op != GGML_OP_MUL_MAT || mm_mix->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD || mm_w->src[0]->ne[0] != 1 ||
+            !((add->src[0] == mm_w && add->src[1] == mm_mix) || (add->src[0] == mm_mix && add->src[1] == mm_w))) {
+            continue;
+        }
+        int nr = 0;
+        while (nr < 2 && ggml_cuda_nc_hc_read_shape(cgraph, i + 3 + 4*nr, add)) {
+            nr++;
+        }
+        if (nr > 0) {
+            ggml_tensor * last = cgraph->nodes[i + 2 + 4*nr];
+            params->add_alloc_dep(params->user_data, mm_w->src[1], last);
+            params->add_alloc_dep(params->user_data, mm_mix->src[1], last);
+            i += 2 + 4*nr;
+        }
+    }
+    if ((ggml_cuda_nc_fuse_mask() & 128) == 0) {
+        return;
+    }
+    for (int i = 0; i + 3 < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_MUL_MAT || !ggml_cuda_nc_mmg_src1(node->src[1]) || !ggml_cuda_nc_mmg_candidate(node, node->src[1])) {
+            continue;
+        }
+        int n = 1;
+        while (n < GGML_CUDA_NC_MMG_MAX && i + n < cgraph->n_nodes && ggml_cuda_nc_mmg_candidate(cgraph->nodes[i + n], node->src[1])) {
+            ++n;
+        }
+        if (n >= 2 && i + n + 1 < cgraph->n_nodes && cgraph->nodes[i + n]->op == GGML_OP_CONCAT && cgraph->nodes[i + n + 1]->op == GGML_OP_CONCAT) {
+            params->add_alloc_dep(params->user_data, node->src[1], cgraph->nodes[i + n + 1]);
+        }
+        i += n - 1;
+    }
+}
+
 bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
     if (!ggml_cuda_mul_mat_vec_q_group_supported(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
-        return false;
+        return ggml_cuda_fusion_reorder_gp100_mm_group(cuda_ctx, cgraph);
     }
 
     bool grouped = false;

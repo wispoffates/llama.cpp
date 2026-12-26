@@ -2,6 +2,8 @@
 #include "gated-delta-net-p100.cuh"
 // Extracted from fusion.cu (p100-series)
 
+static int ggml_cuda_nc_fuse_mask();
+
 // one sequence: get_rows(conv state) -> concat(state, x^T) -> K x cpy(last columns -> cache slot) -> ssm_conv -> silu
 // runs as one kernel that reads and writes the cache rows directly (ggml_cuda_op_ssm_conv_state).
 // p100-series: K = n_rs_seq + 1 rollback slots (slot s ends s tokens earlier, [TAG_RECURRENT_ROLLBACK_SPLITS]); each slot copy may
@@ -209,6 +211,15 @@ static int ggml_cuda_try_ssm_conv_state_fusion(ggml_backend_cuda_context * cuda_
     for (int jj = i; jj < last_idx; ++jj) {
         if ((cgraph->nodes[jj]->op == GGML_OP_CPY && cgraph->nodes[jj] != chain[2]) || cgraph->nodes[jj]->op == GGML_OP_SET_ROWS) {
             continue;
+        }
+        // p100-series (GGML_CUDA_NC_FUSE bit 1): a view or empty node in between that is no view of the concat or of the conv needs
+        // nothing from the skipped launches (NemoChonk puts the views of the delta-net state between the store and the conv)
+        if ((ggml_cuda_nc_fuse_mask() & 1) && ggml_cuda_is_view_or_noop(cgraph->nodes[jj]) && jj != i) {
+            const ggml_tensor * root = cgraph->nodes[jj];
+            while (root->view_src) { root = root->view_src; }
+            if (root != concat && root != conv && root != silu) {
+                continue;
+            }
         }
         if (!ggml_cuda_uses_within(cgraph, jj, i + 1, last_idx)) {
             return 0;
