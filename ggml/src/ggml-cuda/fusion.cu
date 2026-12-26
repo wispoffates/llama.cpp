@@ -3577,6 +3577,44 @@ static void ggml_cuda_gp100_mm_group_alloc_deps(ggml_backend_cuda_context * cuda
     if (ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_PASCAL) {
         return;
     }
+    // bit 2048: the recurrent layer's chain in one launch (ggml_cuda_try_nc_gdn_step); what it reads (the conv output behind q / k / v,
+    // alpha, beta) stays allocated up to the chain's output, the src1 of the first matvec behind the gdn
+    for (int i = 0; (ggml_cuda_nc_fuse_mask() & 2048) && i < cgraph->n_nodes; ++i) {
+        ggml_tensor * gdn = cgraph->nodes[i];
+        if (gdn->op != GGML_OP_GATED_DELTA_NET) {
+            continue;
+        }
+        ggml_tensor * out = nullptr;
+        for (int j = i + 1; j < std::min(i + 32, cgraph->n_nodes) && out == nullptr; ++j) {
+            if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT) {
+                out = cgraph->nodes[j]->src[1];
+            }
+        }
+        if (out == nullptr || out->op != GGML_OP_MUL) {
+            continue;
+        }
+        const auto root = [](ggml_tensor * t) { return t != nullptr && t->view_src != nullptr ? t->view_src : t; };
+        // q: view -> RMS_NORM -> SCALE -> PAD -> gdn; alpha: MUL_MAT -> ADD -> SOFTPLUS -> MUL -> PAD -> gdn; beta: MUL_MAT -> SIGMOID -> gdn
+        ggml_tensor * pq = root(gdn->src[0]);
+        if (pq != nullptr && pq->op == GGML_OP_PAD && pq->src[0] != nullptr && pq->src[0]->op == GGML_OP_SCALE &&
+            pq->src[0]->src[0] != nullptr && pq->src[0]->src[0]->op == GGML_OP_RMS_NORM && pq->src[0]->src[0]->src[0] != nullptr) {
+            params->add_alloc_dep(params->user_data, root(pq->src[0]->src[0]->src[0]), out);
+        }
+        ggml_tensor * pad = root(gdn->src[3]);
+        if (pad != nullptr && pad->op == GGML_OP_PAD) {
+            ggml_tensor * t = root(pad->src[0]);
+            for (int d = 0; d < 3 && t != nullptr && t->op != GGML_OP_ADD; ++d) {
+                t = root(t->src[0]);
+            }
+            if (t != nullptr && t->op == GGML_OP_ADD && t->src[0] != nullptr) {
+                params->add_alloc_dep(params->user_data, root(t->src[0]), out);
+            }
+        }
+        ggml_tensor * sig = root(gdn->src[4]);
+        if (sig != nullptr && sig->op == GGML_OP_UNARY && sig->src[0] != nullptr) {
+            params->add_alloc_dep(params->user_data, root(sig->src[0]), out);
+        }
+    }
     // bit 512: RMS_NORM -> MUL -> one-row matvec; the norm's input stays allocated up to the MUL, so neither is computed in place
     for (int i = 0; (ggml_cuda_nc_fuse_mask() & 512) && i + 2 < cgraph->n_nodes; ++i) {
         ggml_tensor * rms = cgraph->nodes[i], * mul = cgraph->nodes[i + 1], * mm = cgraph->nodes[i + 2];

@@ -204,3 +204,164 @@ void ggml_cuda_op_nc_softcap_relu_sqr_prep(ggml_backend_cuda_context & ctx, cons
     nc_softcap_relu_sqr_prep_f32<<<(nblocks + 3) / 4, 128, 0, ctx.stream()>>>(x, dst, scale, softcap, (half *) prep,
         (float2 *) (prep + off_ys), (float *) (prep + off_s16), nblocks);
 }
+
+// rms_norm -> scale of one 128-wide row held by the 8 lanes of a column segment (lane l has the elements r*8 + l), with the sum of
+// squares added in the order of nc_gdp_prep_f32 (128 threads, one element each: warp w = elements 32w.., xor 16, 8, 4, 2, 1, then
+// (w0 + w2) + (w1 + w3))
+static __device__ __forceinline__ void nc_gdn_l2_norm(float * x, const int D, const float eps, const float scale) {
+    float p[4];
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const float s0 = __fmul_rn(x[4*w + 0], x[4*w + 0]);
+        const float s1 = __fmul_rn(x[4*w + 1], x[4*w + 1]);
+        const float s2 = __fmul_rn(x[4*w + 2], x[4*w + 2]);
+        const float s3 = __fmul_rn(x[4*w + 3], x[4*w + 3]);
+        p[w] = __fadd_rn(__fadd_rn(s0, s2), __fadd_rn(s1, s3));
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            p[w] = __fadd_rn(p[w], __shfl_xor_sync(0xFFFFFFFF, p[w], o, 8));
+        }
+    }
+    const float sum = __fadd_rn(__fadd_rn(p[0], p[2]), __fadd_rn(p[1], p[3]));
+    const float sc  = rsqrtf(sum / D + eps);
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        x[r] = scale * (sc * x[r]);
+    }
+}
+
+// grid (H, 1, 2), block (32, 16): a warp has 4 state columns of 8 lanes (gated_delta_net_cuda's layout and update), the CTA z = 0 has
+// the columns 0..63, which are the V values of the output, and runs the tail (nc_gdp_tail_f32's expressions) in its first two warps.
+static __global__ void __launch_bounds__(512, 2) nc_gdn_step_f32(const ggml_cuda_nc_gdn_step a) {
+    constexpr int D   = 128;
+    constexpr int LPC = 8;    // lanes per column
+    constexpr int RPL = 16;   // rows per lane
+    __shared__ float s_x[64];
+    __shared__ float s_sum[2];
+
+    const int lane = threadIdx.x;
+    const int ciw  = lane / LPC;
+    const int l    = lane - ciw * LPC;
+    const int col  = (blockIdx.z * blockDim.y + threadIdx.y) * 4 + ciw;
+    const int h    = blockIdx.x;
+
+    const float * st_in = a.state_in + (int64_t) h * D * D + col * D;
+    float s[RPL];
+#pragma unroll
+    for (int r = 0; r < RPL; r++) {
+        s[r] = st_in[r * LPC + l];
+    }
+
+    float attn = 0.0f;
+    for (int t = 0; t < a.p.R; t++) {
+        const float * k_t = a.p.k + h * a.p.sk1 + t * a.p.sk2;
+        float k_reg[RPL];
+#pragma unroll
+        for (int r = 0; r < RPL; r++) {
+            k_reg[r] = k_t[r * LPC + l];
+        }
+        nc_gdn_l2_norm(k_reg, a.p.D, a.p.eps_k, a.p.scale_k);
+
+        const float v_col    = col < a.p.V ? a.p.v[col + h * a.p.sv1 + t * a.p.sv2] : 0.0f;
+        const float g_log    = t == 0 ? ggml_cuda_op_softplus_single(a.alpha[h] + a.dt[h]) * a.a[h] : 0.0f;
+        const float g_val    = expf(g_log);
+        const float beta_val = ggml_cuda_op_sigmoid_single(a.beta[h + t * a.p.H]);
+
+        float kv_shard = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPL; r++) {
+            kv_shard += s[r] * k_reg[r];
+        }
+        const float kv_col    = warp_reduce_sum<LPC>(kv_shard);
+        const float delta_col = (v_col - g_val * kv_col) * beta_val;
+
+        if (t == a.p.R - 1) {
+            // q is zero before the last step, and only the last step's output is read
+            const float * q_t = a.p.q + h * a.p.sq1;
+            float q_reg[RPL];
+#pragma unroll
+            for (int r = 0; r < RPL; r++) {
+                q_reg[r] = q_t[r * LPC + l];
+            }
+            nc_gdn_l2_norm(q_reg, a.p.D, a.p.eps_q, a.p.scale_q);
+
+            float attn_partial = 0.0f;
+#pragma unroll
+            for (int r = 0; r < RPL; r++) {
+                s[r]          = g_val * s[r] + k_reg[r] * delta_col;
+                attn_partial += s[r] * q_reg[r];
+            }
+            attn = warp_reduce_sum<LPC, true>(attn_partial) * a.attn_scale;
+        } else {
+#pragma unroll
+            for (int r = 0; r < RPL; r++) {
+                s[r] = g_val * s[r] + k_reg[r] * delta_col;
+            }
+        }
+    }
+
+    float * st_out = a.state_out + (int64_t) h * D * D + col * D;
+#pragma unroll
+    for (int r = 0; r < RPL; r++) {
+        st_out[r * LPC + l] = s[r];
+    }
+
+    if (blockIdx.z != 0) {
+        return;
+    }
+    if (l == 0) {
+        s_x[col] = attn;
+    }
+    __syncthreads();
+    const bool    tail = threadIdx.y < 2;
+    const int     i    = threadIdx.y * WARP_SIZE + lane;
+    const int64_t o    = (int64_t) h * a.p.V + i;
+    float g = 0.0f;
+    if (tail) {
+        g = ggml_cuda_op_silu_single(a.gate[o]) * s_x[i];
+        const float sq = warp_reduce_sum(g * g);
+        if (lane == 0) {
+            s_sum[threadIdx.y] = sq;
+        }
+    }
+    __syncthreads();
+    if (!tail) {
+        return;
+    }
+    const float sum = s_sum[0] + s_sum[1];
+    const float sc  = rsqrtf(sum / a.p.V + a.eps_tail);
+    const float v   = (sc * g) * a.w[o];
+    a.dst[o] = v;
+    if (a.prep != nullptr) {
+        half *   y   = (half *) a.prep;
+        float2 * ys  = (float2 *) (a.prep + a.off_ys);
+        float *  s16 = (float *) (a.prep + a.off_s16);
+        const int b  = h * (a.p.V / WARP_SIZE) + threadIdx.y;
+        float am = fabsf(v);
+        float sm = v;
+#pragma unroll
+        for (int k = 1; k < 16; k <<= 1) {
+            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFF, am, k));
+            sm += __shfl_xor_sync(0xFFFFFFFF, sm, k);
+        }
+        if (lane % 16 == 0) {
+            s16[2 * b + lane / 16] = sm;
+        }
+        am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFF, am, 16));
+        sm += __shfl_xor_sync(0xFFFFFFFF, sm, 16);
+        int e = 0;
+        if (am > 0.0f) {
+            frexpf(am, &e);
+        }
+        const int k = 15 - e;
+        y[b * 32 + lane] = __float2half_rn(ldexpf(v, k));
+        if (lane == 0) {
+            ys[b] = make_float2(ldexpf(1.0f, 24 - k), sm);
+        }
+    }
+}
+
+void ggml_cuda_op_nc_gdn_step(ggml_backend_cuda_context & ctx, const ggml_cuda_nc_gdn_step & a) {
+    GGML_ASSERT(a.p.D == 128 && a.p.V == 64 && a.p.T == 1);
+    nc_gdn_step_f32<<<dim3(a.p.H, 1, 2), dim3(32, 16, 1), 0, ctx.stream()>>>(a);
+}

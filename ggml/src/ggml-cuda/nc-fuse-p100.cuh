@@ -32,3 +32,21 @@ void ggml_cuda_op_nc_hc_read_norm(ggml_backend_cuda_context & ctx, const float *
 // n / 32 blocks) for the matvec that reads it: one launch instead of two. n % 32 == 0.
 void ggml_cuda_op_nc_softcap_relu_sqr_prep(ggml_backend_cuda_context & ctx, const float * x, float * dst, float scale, float softcap,
                                            int64_t n, char * prep, size_t off_ys, size_t off_s16);
+
+// one token of a recurrent layer in one launch (GGML_CUDA_NC_FUSE bit 2048): the q / k / value prep, the decay gate, sigmoid(beta),
+// the delta net with its state store, the cont of its output and the output tail, with the GP100 activation prep of the result.
+// D = 128, V = 64, T = 1; nothing but dst, the prep and state_out is written.
+struct ggml_cuda_nc_gdn_step {
+    ggml_cuda_nc_gdp_prep p;            // the raw q / k / v views (the *_out fields are not used)
+    const float * alpha, * dt, * a;     // [H]
+    const float * beta;                 // [H*R] logits, step s of head h at h + s*H
+    const float * state_in;             // [D, D, H]
+    float *       state_out;
+    const float * gate, * w;            // [V*H]
+    float *       dst;                  // [V*H]
+    float         eps_tail;
+    float         attn_scale;         // 1 / sqrt(D)
+    char *        prep;                 // nullptr: no activation prep
+    size_t        off_ys, off_s16;
+};
+void ggml_cuda_op_nc_gdn_step(ggml_backend_cuda_context & ctx, const ggml_cuda_nc_gdn_step & a);
