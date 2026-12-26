@@ -161,3 +161,46 @@ void ggml_cuda_op_nc_hc_read_norm(ggml_backend_cuda_context & ctx, const float *
         case 4: nc_hc_read_norm_f32<4><<<T, 1024, 0, ctx.stream()>>>(w, streams, nw, dst, E, eps); break;
     }
 }
+
+// one warp per 32 values
+static __global__ void nc_softcap_relu_sqr_prep_f32(const float * __restrict__ x, float * __restrict__ dst, const float scale,
+                                                    const float softcap, half * __restrict__ y, float2 * __restrict__ ys,
+                                                    float * __restrict__ s16, const int nblocks) {
+    const int b = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
+    const int l = threadIdx.x % WARP_SIZE;
+    if (b >= nblocks) {
+        return;
+    }
+    float v = tanhf(scale * x[(int64_t) b * 32 + l]) * softcap;
+    v = fmaxf(v, 0.0f);
+    v = __fmul_rn(v, v); // never contracted into the sums below: the value the separate prep kernel reads back
+    dst[(int64_t) b * 32 + l] = v;
+    float a = fabsf(v);
+    float s = v;
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) {
+        a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, o));
+        s += __shfl_xor_sync(0xFFFFFFFF, s, o);
+    }
+    if (l % 16 == 0) {
+        s16[2 * b + l / 16] = s;
+    }
+    a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFF, a, 16));
+    s += __shfl_xor_sync(0xFFFFFFFF, s, 16);
+    int e = 0;
+    if (a > 0.0f) {
+        frexpf(a, &e);
+    }
+    const int k = 15 - e;
+    y[(int64_t) b * 32 + l] = __float2half_rn(ldexpf(v, k));
+    if (l == 0) {
+        ys[b] = make_float2(ldexpf(1.0f, 24 - k), s);
+    }
+}
+
+void ggml_cuda_op_nc_softcap_relu_sqr_prep(ggml_backend_cuda_context & ctx, const float * x, float * dst, float scale, float softcap,
+                                           int64_t n, char * prep, size_t off_ys, size_t off_s16) {
+    const int nblocks = (int) (n / 32);
+    nc_softcap_relu_sqr_prep_f32<<<(nblocks + 3) / 4, 128, 0, ctx.stream()>>>(x, dst, scale, softcap, (half *) prep,
+        (float2 *) (prep + off_ys), (float *) (prep + off_s16), nblocks);
+}

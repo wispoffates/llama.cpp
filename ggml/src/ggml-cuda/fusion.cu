@@ -3092,7 +3092,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        if (!ggml_cuda_mmvq_h1_rms_norm_mul_try(*cuda_ctx, cgraph, i)) {
+        if (!ggml_cuda_try_nc_norm_prep(cuda_ctx, cgraph, i) && !ggml_cuda_mmvq_h1_rms_norm_mul_try(*cuda_ctx, cgraph, i)) {
             ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
         }
         return 1;
@@ -3173,7 +3173,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_TANH, GGML_UNARY_OP_RELU })) {
-        ggml_cuda_op_softcap_relu_sqr(*cuda_ctx, cgraph->nodes[i + 4], node, cgraph->nodes[i + 2]);
+        if (!ggml_cuda_try_nc_softcap_prep(cuda_ctx, cgraph, i)) {
+            ggml_cuda_op_softcap_relu_sqr(*cuda_ctx, cgraph->nodes[i + 4], node, cgraph->nodes[i + 2]);
+        }
         return 4;
     }
 
@@ -3565,7 +3567,18 @@ static bool ggml_cuda_fusion_reorder_gp100_mm_group(ggml_backend_cuda_context * 
 
 // the alloc deps of those groups: src1 stays allocated up to the second CONCAT behind a group (q / k / v write its buffer early)
 static void ggml_cuda_gp100_mm_group_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
-    if (ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_PASCAL || (ggml_cuda_nc_fuse_mask() & 128) == 0) {
+    if (ggml_cuda_info().devices[cuda_ctx->device].cc != GGML_CUDA_CC_PASCAL) {
+        return;
+    }
+    // bit 512: RMS_NORM -> MUL -> one-row matvec; the norm's input stays allocated up to the MUL, so neither is computed in place
+    for (int i = 0; (ggml_cuda_nc_fuse_mask() & 512) && i + 2 < cgraph->n_nodes; ++i) {
+        ggml_tensor * rms = cgraph->nodes[i], * mul = cgraph->nodes[i + 1], * mm = cgraph->nodes[i + 2];
+        if (rms->op == GGML_OP_RMS_NORM && mul->op == GGML_OP_MUL && (mul->src[0] == rms || mul->src[1] == rms) &&
+            ggml_cuda_nc_mmg_src1(mul) && ggml_cuda_nc_mmg_candidate(mm, mul)) {
+            params->add_alloc_dep(params->user_data, rms->src[0], mul);
+        }
+    }
+    if ((ggml_cuda_nc_fuse_mask() & 128) == 0) {
         return;
     }
     for (int i = 0; i + 3 < cgraph->n_nodes; ++i) {

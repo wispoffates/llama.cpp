@@ -9,6 +9,8 @@
 //  64  q / k / v matvecs write straight into their concat's buffer (one token): no concat launches
 // 128  (opt-in) the one-token matvecs that read the same activations (q, k, v, alpha, beta, gate of a recurrent layer) are made
 //      adjacent before allocation (ggml_cuda_fusion_reorder_gp100_mm_group) and run in ONE launch (gp100_mmvq_multi)
+// 512  (opt-in) RMS_NORM -> MUL of one row also writes the fp16 prep of the dense matvec that reads it (no prep launch)
+// 256  (opt-in) softcap -> relu -> sqr of one token also writes the fp16 prep of the matvec that reads it (no prep launch)
 // GGML_CUDA_NC_FUSE_MAX_T: the largest ubatch they apply to (default 32)
 static int ggml_cuda_nc_fuse_mask() {
     static const int m = [] { const char * e = getenv("GGML_CUDA_NC_FUSE"); return e ? atoi(e) : 127; }();
@@ -375,6 +377,61 @@ static int ggml_cuda_try_nc_mm_group(ggml_backend_cuda_context * cuda_ctx, const
         ggml_cuda_op_mul_mat(*cuda_ctx, &tmp);
     }
     return n - 1 + extra;
+}
+
+// node i = the first SCALE of an already matched SCALE -> TANH -> SCALE -> RELU -> SQR chain (GGML_CUDA_NC_FUSE bit 256, opt-in):
+// one token whose result the next node reads as the activations of a GP100 matvec (dense, or MUL_MAT_ID with one column per expert)
+// -> the chain's launch also writes that matvec's fp16 prep. false: not taken, the caller runs the plain chain.
+static bool ggml_cuda_try_nc_softcap_prep(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+    if ((ggml_cuda_nc_fuse_mask() & 256) == 0 || i + 5 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor ** nd = cgraph->nodes;
+    const ggml_tensor * scale1 = nd[i], * scale2 = nd[i + 2], * out = nd[i + 4], * mm = nd[i + 5];
+    const ggml_tensor * x = scale1->src[0];
+    if (!ggml_cuda_nc_f32(x) || !ggml_cuda_nc_f32(out) || !ggml_is_contiguous(x) || !ggml_is_contiguous(out) || !ggml_are_same_shape(x, out) ||
+        out->ne[2] != 1 || out->ne[3] != 1 || out->ne[0] % 256 != 0 || mm->src[1] != out || ggml_get_src_scale(mm, 0) ||
+        ggml_get_op_params_f32(scale1, 1) != 0.0f || ggml_get_op_params_f32(scale2, 1) != 0.0f) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    const int64_t K = out->ne[0], ncols = out->ne[1];
+    char * prep = nullptr;
+    size_t off_ys = 0, off_s16 = 0;
+    if (mm->op == GGML_OP_MUL_MAT && ncols == 1 && ggml_cuda_mmvq_dense_takes_gp100(cuda_ctx->device, mm->src[0], out, mm)) {
+        prep = ggml_cuda_gp100_act_cache_claim(*cuda_ctx, out, K, &off_ys, &off_s16);
+    } else if (mm->op == GGML_OP_MUL_MAT_ID && mm->ne[2] == 1 && ncols > 1 && mm->src[2] != nullptr &&
+               ggml_cuda_gp100_mmvq_id_supported(cc, mm->src[0], out, mm->src[2], mm, nullptr)) {
+        prep = ggml_cuda_gp100_act_cache_claim_cols(*cuda_ctx, out, K, ncols, out->nb[1] / sizeof(float), &off_ys, &off_s16);
+    }
+    if (prep == nullptr) {
+        return false;
+    }
+    ggml_cuda_op_nc_softcap_relu_sqr_prep(*cuda_ctx, (const float *) x->data, (float *) out->data, ggml_get_op_params_f32(scale1, 0),
+                                          ggml_get_op_params_f32(scale2, 0), ggml_nelements(out), prep, off_ys, off_s16);
+    return true;
+}
+
+// node i = RMS_NORM of an already matched RMS_NORM -> MUL(w) pair (GGML_CUDA_NC_FUSE bit 512, opt-in): one row whose result the next
+// node reads as the activations of a dense GP100 matvec -> gp100_rms_norm_mul_prep writes the norm and that matvec's fp16 prep.
+static bool ggml_cuda_try_nc_norm_prep(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+    if ((ggml_cuda_nc_fuse_mask() & 512) == 0 || i + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor ** nd = cgraph->nodes;
+    const ggml_tensor * mm = nd[i + 2];
+    if (mm->op != GGML_OP_MUL_MAT || mm->src[1] != nd[i + 1] || nd[i + 1]->ne[1] != 1 || ggml_get_src_scale(mm, 0) ||
+        !ggml_cuda_nc_f32(nd[i + 1]) || mm->src[0]->data == nullptr || !ggml_cuda_nc_f32(nd[i]->src[0]) ||
+        !ggml_cuda_mmvq_dense_takes_gp100(cuda_ctx->device, mm->src[0], nd[i + 1], mm)) {
+        return false;
+    }
+    // every block of that kernel reads the whole input row while the others write: not in place (the alloc dep of
+    // ggml_cuda_gp100_mm_group_alloc_deps keeps the input's buffer apart)
+    const ggml_tensor * w = nd[i + 1]->src[0] == nd[i] ? nd[i + 1]->src[1] : nd[i + 1]->src[0];
+    if (!ggml_cuda_nc_disjoint(nd[i + 1], nd[i]->src[0]) || w->data == nullptr || !ggml_cuda_nc_disjoint(nd[i + 1], w)) {
+        return false;
+    }
+    return ggml_cuda_gp100_rms_norm_mul(*cuda_ctx, nd[i], nd[i + 1]);
 }
 
 static int ggml_cuda_try_nc_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {

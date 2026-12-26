@@ -27,3 +27,8 @@ void ggml_cuda_op_nc_gdp_tail(ggml_backend_cuda_context & ctx, const float * x, 
 // stream read: mul_mat(w [K, 1], streams [K, E*T]) -> rms_norm over E -> * nw
 void ggml_cuda_op_nc_hc_read_norm(ggml_backend_cuda_context & ctx, const float * w, const float * streams, const float * nw, float * dst,
                                   int K, int E, int T, float eps);
+
+// softcap -> relu -> sqr (softcap_f32<true>'s expressions) with the GP100 fp16 activation prep of the result (gp100_prep_act's layout,
+// n / 32 blocks) for the matvec that reads it: one launch instead of two. n % 32 == 0.
+void ggml_cuda_op_nc_softcap_relu_sqr_prep(ggml_backend_cuda_context & ctx, const float * x, float * dst, float scale, float softcap,
+                                           int64_t n, char * prep, size_t off_ys, size_t off_s16);
