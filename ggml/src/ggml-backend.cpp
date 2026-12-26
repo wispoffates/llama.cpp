@@ -2157,8 +2157,13 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     // add leafs from the original graph first so persistent compute-buffer leafs (e.g. borrowed MoE cache banks)
     // stay at offset 0 regardless of n_tokens-dependent pipeline input_cpy sizes
+    // except the user inputs with pipeline copies: the original tensor is the current copy, so it has to take the slot of that
+    // copy below. here it would get the same address for every copy and overwrite the inputs of the graphs in flight
     for (int i = 0; i < graph->n_leafs; i++) {
         struct ggml_tensor * leaf = graph->leafs[i];
+        if (sched->n_copies > 1 && std::find(sched->graph_inputs, sched->graph_inputs + sched->n_graph_inputs, leaf) != sched->graph_inputs + sched->n_graph_inputs) {
+            continue;
+        }
         sched->leaf_backend_ids[graph_copy->n_leafs] = tensor_backend_id(leaf);
         assert(graph_copy->size > graph_copy->n_leafs);
         graph_copy->leafs[graph_copy->n_leafs++] = leaf;
