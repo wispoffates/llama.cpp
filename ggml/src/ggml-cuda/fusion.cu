@@ -3272,6 +3272,7 @@ static void ggml_cuda_gp100_mm_group_alloc_deps(ggml_backend_cuda_context * cuda
 
 void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_cuda_hc_fold_alloc_deps(cgraph, params);
+    ggml_cuda_mmvq_h1s_glu_alloc_deps(cgraph, params);
     ggml_cuda_gp100_mm_group_alloc_deps(cuda_ctx, cgraph, params);
 
     auto add_alloc_deps = [&](size_t start, size_t last_node) {

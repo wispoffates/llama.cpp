@@ -1,4 +1,5 @@
 #include "mmvq-h1.cuh"
+#include "fusion.cuh"
 #include "norm.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
@@ -2064,6 +2065,36 @@ bool ggml_cuda_mmvq_h1s_glu_defer(ggml_backend_cuda_context & ctx, const ggml_cg
         }
     }
     return false;
+}
+
+// keep the operands of a GLU that ggml_cuda_mmvq_h1s_glu_defer() can skip allocated up to the matvec that computes it. Without this
+// the GLU is computed in place (ggml-alloc) and the matvec's dst lands on the other operand -> the overlap guard above keeps the
+// launch (gemma4 decode -1.3 %). Shapes only (no data yet at reserve), and every token count: graphs of one topology share one plan.
+// Under the meta backend (-sm tensor) the shapes here are those of the whole model: mmvq_h1s_ok()'s K <= 512 holds per device
+// (gemma4: 704 = 2 x 352)
+void ggml_cuda_mmvq_h1s_glu_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    static const bool on = [] { const char * s = getenv("GGML_CUDA_MMVQ_H1S_GLU"); return !s || atoi(s) != 0; }();
+    if (!on || !mmvq_h1s_on() || ggml_cuda_info().device_count < 1 || ggml_cuda_info().devices[0].cc >= GGML_CUDA_CC_VOLTA) {
+        return;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * glu = cgraph->nodes[i];
+        if (glu->op != GGML_OP_GLU || glu->src[0] == nullptr || glu->src[1] == nullptr || glu->type != GGML_TYPE_F32 ||
+                (ggml_get_glu_op(glu) != GGML_GLU_OP_GEGLU && ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) ||
+                glu->ne[0] < 64 || glu->ne[0] > (int64_t) 512*ggml_cuda_info().device_count || glu->ne[0] % H1_QK != 0) {
+            continue;
+        }
+        for (int j = i + 1; j < cgraph->n_nodes && j < i + 4; ++j) {
+            ggml_tensor * t = cgraph->nodes[j];
+            if (t->op == GGML_OP_MUL_MAT_ID && t->src[1] == glu) {
+                if (t->src[0]->type == GGML_TYPE_Q4_0) {
+                    params->add_alloc_dep(params->user_data, glu->src[0], t);
+                    params->add_alloc_dep(params->user_data, glu->src[1], t);
+                }
+                break;
+            }
+        }
+    }
 }
 
 bool ggml_cuda_mmvq_h1s_try(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
