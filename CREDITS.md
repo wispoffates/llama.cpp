@@ -22,6 +22,7 @@ Commits written by the maintainer with AI help carry an `Assisted-by:` trailer.
 | wrj97, [ggml-org/llama.cpp#29509](https://github.com/ggml-org/llama.cpp/pull/29509) | draft KV kept out of context checkpoints | MIT |
 | shootingsyh, [ggml-org/llama.cpp#34770](https://github.com/ggml-org/llama.cpp/pull/34770) | the reserve-time KV pool estimate counting streams instead of sequences under a unified KV cache (carried v5.57-v5.59 with their authorship; since v5.60 upstream's #34964 k-pool bound covers it) | MIT |
 | 3219378872, [ggml-org/llama.cpp#33707](https://github.com/ggml-org/llama.cpp/pull/33707) | the SIGMOID -> SCALE -> DSV4_HC_POST fusion for Qwen4 files with merged `hc_*_down_inject` (ported in v5.51; merged upstream since v5.52's base, the series keeps its `GGML_CUDA_HC_FUSE` bit-1 switch) | MIT |
+| Glittering [#35817](https://github.com/ggml-org/llama.cpp/pull/35817), h0rban [#35838](https://github.com/ggml-org/llama.cpp/pull/35838), router0mail [#35873](https://github.com/ggml-org/llama.cpp/pull/35873), ServeurpersoCom [#35898](https://github.com/ggml-org/llama.cpp/pull/35898) | flash attention through K/V row lists on Pascal, image batching by shape, two server prompt-cache fixes (since v5.68, with their authorship) | MIT |
 | other open upstream PRs | carried until merged, each with its original author and PR number in the message | MIT |
 
 ## Ideas and measurements we learned from (no code copied)

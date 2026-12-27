@@ -1,28 +1,32 @@
 > [!NOTE]
 > **This is `p100-series`: llama.cpp tuned for NVIDIA Tesla P100 (Pascal, sm_60) GPUs.**
-> It is upstream llama.cpp plus a linear stack of Pascal patches: faster decode matvecs, two-GPU tensor split with an in-kernel
-> P2P AllReduce, an MoE expert cache for models larger than VRAM, and Qwen 3.8 Flash-Next support. The stack is replayed onto new
+> It is upstream llama.cpp plus a stack of Pascal patches: faster decode matvecs, two-GPU tensor split with an in-kernel
+> P2P AllReduce, an MoE expert cache for models larger than VRAM, and Qwen 3.8 Flash-Next support. The stack is replayed onto or merged with new
 > upstream commits and gated on real P100s (correctness, KL divergence, speed, serving) before each `p100-series-vX.Y` tag.
 > Other GPUs keep upstream's code paths.
 >
-> **Current release: [`p100-series-v5.67`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.67)** (on upstream [`d5805a3105`](https://github.com/ggml-org/llama.cpp/commit/d5805a3105), 2026-12-26; NemoChonk Nano `Q3_K_M` decode `43 → 55.5 t/s` on 2× P100 by fusing its one-token chains (`GGML_CUDA_NC_FUSE`): stream read + norm, delta-net gates, output tail and MQA q/k norms write the fp16 activation prep of the matvec behind them, and with mask `2303` the six projections of a recurrent layer run in one launch and the rest of the layer (prep, gate, delta net, output tail) in a second; launches per token and card `2,045 → 1,129`. Mask `2303` gives bit-identical text and KLD against the default mask `127`. **Gated for NemoChonk Nano only** (gate GSC); the other models stay on `p100-series-v5.65`. Previous: [`p100-series-v5.66`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.66), Nano on `-sm tensor` with expert pools + sparse expert assembly.)
+> **Current release: [`p100-series-v5.68`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.68)** (merged with upstream [`525dba5653`](https://github.com/ggml-org/llama.cpp/commit/525dba5653) / `b13719`, 2026-12-27; **fixes Nemotron prompt accuracy**: v5.65 to v5.67 read prompts longer than one ubatch wrongly under a layer split (KLD `0.113 → 0.003`). Qwen4 reads long prompts faster through K/V row lists on Pascal ([#35817](https://github.com/ggml-org/llama.cpp/pull/35817)): `690 → 966 t/s` at `32K`, `489 → 904 t/s` at `64K`; prompts of a few thousand tokens or less read 1-2 % slower. Gated on every production model (gate GMA), so all of them can move here from v5.65 / v5.67.)
 >
 > - What's in it and how to build: [P100-SERIES.md](P100-SERIES.md)
 > - Measured gains, step by step vs stock llama.cpp (decode up to 1.7x, plus better accuracy): [docs/p100/PERFORMANCE.md](docs/p100/PERFORMANCE.md)
 > - Much of this builds on other people's work: [CREDITS.md](CREDITS.md)
 > - Contributing (AI-written PRs welcome here): [CONTRIBUTING.md](CONTRIBUTING.md)
 >
-> Who wrote the code patches in `p100-series-v5.67` (git authorship; carried commits link their originals):
+> Who wrote the code patches in `p100-series-v5.68` (git authorship; carried commits link their originals):
 >
 > | Author | Patches | What |
 > |---|---|---|
-> | [wispoffates](https://github.com/wispoffates) (maintainer, with AI assistants) | 250 | Pascal kernels, two-GPU tensor-split engine, expert cache, Flash-Next, checkpoint staging, Qwen4 hyper-connection fusions, multi-token kernels, MTP drafting, `GGML_OP_OFFLOAD_MIN_BATCH`, and standalone file extractions; 23 of them also credit [qr0n](https://github.com/qr0n/p100-llama-cpp), [buun](https://github.com/spiritbuun/buun-llama-cpp), [Keoian](https://github.com/Keoian), [Tom1tk](https://github.com/Tom1tk/llama.cpp-Pascal), [AlexSkellington](https://github.com/AlexSkellington/llama.cpp-pascal), [sbendhiba](https://github.com/sbendhiba/llama-cpp-pascal-patches), [stew675](https://github.com/stew675/llama-cpp-rdna-boosts), [Megla123](https://github.com/Megla123/Scream-P100), [Kmic-68](https://github.com/Kmic-68/llama.cpp) or upstream PR [#33707](https://github.com/ggml-org/llama.cpp/pull/33707) as co-author / source |
-> | Kaden ([Kmic-68](https://github.com/Kmic-68/llama.cpp)) | 26 | the original sm_60 matvec rebuild, fp16 Q6_K verify matvecs, cuBLAS ALGO6, sampler prefilter, fp32 fold of the tile-FA accumulator (since v5.57 the fold and one rms_norm commit, since v5.60 five more matvec commits, live inside rebase commits that link them) |
+> | [wispoffates](https://github.com/wispoffates) (maintainer, with AI assistants) | 274 | Pascal kernels, two-GPU tensor-split engine, expert cache, Flash-Next, checkpoint staging, Qwen4 hyper-connection fusions, multi-token kernels, MTP drafting, `GGML_OP_OFFLOAD_MIN_BATCH`, and standalone file extractions; 23 of them also credit [qr0n](https://github.com/qr0n/p100-llama-cpp), [buun](https://github.com/spiritbuun/buun-llama-cpp), [Keoian](https://github.com/Keoian), [Tom1tk](https://github.com/Tom1tk/llama.cpp-Pascal), [AlexSkellington](https://github.com/AlexSkellington/llama.cpp-pascal), [sbendhiba](https://github.com/sbendhiba/llama-cpp-pascal-patches), [stew675](https://github.com/stew675/llama-cpp-rdna-boosts), [Megla123](https://github.com/Megla123/Scream-P100), [Kmic-68](https://github.com/Kmic-68/llama.cpp) or upstream PR [#33707](https://github.com/ggml-org/llama.cpp/pull/33707) as co-author / source |
+> | Kaden ([Kmic-68](https://github.com/Kmic-68/llama.cpp)) | 24 | the original sm_60 matvec rebuild, fp16 Q6_K verify matvecs, cuBLAS ALGO6, sampler prefilter, fp32 fold of the tile-FA accumulator (since v5.57 the fold and one rms_norm commit, since v5.60 five more matvec commits, live inside rebase commits that link them) |
 > | [drrros](https://github.com/ggml-org/llama.cpp/pull/29963) | 5 | pipeline parallelism with MoE experts in host memory (upstream PR #29963) |
 > | [Keoian](https://github.com/Keoian) (via Kmic-68) | 4 | faster repetition penalties, LoRA under tensor split, cheaper chat-turn checkpoints |
 > | [Kane](https://github.com/KaneQuah/p100-optimization-q8) | 2 | gated-delta-net decode chain fused into 4 kernels, IQ matvec tuning for sm_60 (their per-expert MoE MMQ tile, v5.37-v5.40, is upstream since #31047) |
 > | [lich-77](https://github.com/lich-77/llama.cpp) | 2 | the GPU-resident MoE expert LRU cache our expert cache builds on |
 > | [wrj97](https://github.com/ggml-org/llama.cpp/pull/29509) | 1 | draft KV kept out of context checkpoints (upstream PR #29509) |
+> | [Glittering](https://github.com/ggml-org/llama.cpp/pull/35817) | 1 | flash attention through K/V row lists on Pascal (upstream PR #35817) |
+> | [h0rban](https://github.com/ggml-org/llama.cpp/pull/35838) | 1 | images of different shapes are not batched together (upstream PR #35838) |
+> | [router0mail](https://github.com/ggml-org/llama.cpp/pull/35873) | 1 | a taken-over slot is freed before a prompt restore is retried (upstream PR #35873) |
+> | [ServeurpersoCom](https://github.com/ggml-org/llama.cpp/pull/35898) | 1 | the outgoing conversation is saved to the prompt cache (upstream PR #35898) |
 >
 > Everything below this note is upstream's README.
 

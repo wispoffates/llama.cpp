@@ -428,6 +428,19 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Gate GSC:** KLD against the v5.65 bases `0.00059-0.00090` over 12 rows (prefill `ub 256/1024/2048`, decode `ub 1/2/4/8/16/64`, `8K`
     context; yardstick v5.65 against itself `0.00076-0.00109`), needles exact at `76K` / `119K`, vision ×2, 36/36 prompts, no server errors.
     Not run: `par2` (Nano serves one slot) and the other models.
+- Since v5.68 (merge with upstream `525dba5653` / `b13719`; gate GMA, **all production models**):
+  - **Nemotron prompt accuracy fixed:** since v5.65 the pipeline copies of a user input shared one address, so with a layer split a prompt of
+    more than one ubatch overwrote inputs of graphs still in flight. KLD `0.113 → 0.0033`, top token `88.9 % → 97.8 %`. v5.65, v5.66 and
+    v5.67 are affected; `-sm tensor` entries are not. Regression test: `test_user_input_pipeline_slots` in `test-backend-sched`.
+  - **Qwen4 K/V row lists on Pascal (#35817):** switches and limits under v5.54. Read speed `32K` `690 → 966 t/s`, `64K` `489 → 904 t/s`; decode
+    `32K` `68.1 → 69.9`, `64K` `61.5 → 65.4 t/s`. Prompts below the 6144-cell limit read 1-2 % slower (`LLAMA_KV_ROWS_DISABLE=1` avoids it).
+  - **Fusion negative cache (since v5.67):** no longer hides the flash-attention activation merge (Gemma 4), and its signature now includes weight types
+    and addresses (Glimmer's gate/up/GLU fusion). The expert GLU deferral works again with upstream's in-place GLU (#34944).
+  - **Also carried:** #35838 (no batching of images with different shapes), #35873 and #35898 (server prompt cache).
+  - **Gate GMA:** op tests pass; KLD identical to v5.65 except Nemotron prompts (fixed), Nemotron 8-token prefill (`0.0091 → 0.0090`) and Qwen4 `8K`
+    prefill (`0.0037 → 0.0039`, row lists); long contexts, two streams, repeatability and kernel census pass; soaks 0 failed of 1,325 requests.
+    Served decode: Gemma 4 `-0.1..+0.2 %`, Qwen4 `-0.8..+0.4 %`, Glimmer `-0.4..-0.5 %`. NemoChonk Nano: KLD as v5.67, needles at `64K` / `100K`,
+    vision and 36/36 prompts pass, 36-prompt decode median `47.9 t/s` (v5.67: `48.7`, cause of the difference not known).
 - Every step of the ladder, stock llama.cpp and Kmic-68's fork used the same flags below. Flags a build doesn't know would be dropped and
   listed; none were.
 
