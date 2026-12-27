@@ -783,9 +783,12 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     const ggml_tensor * unary_src = unary_node->src[0];  // input to the unary op
     const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
 
-    GGML_ASSERT(ggml_is_contiguous_1(unary_src));
+    // without contiguous rows the slices [ne0, ne1] are contiguous (see ggml_cuda_can_fuse_unary_mul_slices)
+    const bool rows = ggml_is_contiguous_1(unary_src) && ggml_is_contiguous_1(other_src);
+
+    GGML_ASSERT(rows || (ggml_is_contiguous_to_2(unary_src) && ggml_is_contiguous_2(unary_src) &&
+                         ggml_is_contiguous_to_2(other_src) && ggml_is_contiguous_2(other_src)));
     GGML_ASSERT(unary_src->nb[0] == ggml_element_size(unary_src));
-    GGML_ASSERT(ggml_is_contiguous_1(other_src));
     GGML_ASSERT(other_src->nb[0] == ggml_element_size(other_src));
     GGML_ASSERT(ggml_are_same_shape(unary_src, other_src));
 
@@ -796,9 +799,9 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     cudaStream_t stream = ctx.stream();
 
     const int64_t k  = ggml_nelements(mul_node);
-    const int64_t nc = unary_src->ne[0];
-    const int64_t unary_stride = unary_src->nb[1];
-    const int64_t other_stride = other_src->nb[1];
+    const int64_t nc = rows ? unary_src->ne[0] : unary_src->ne[0]*unary_src->ne[1];
+    const int64_t unary_stride = unary_src->nb[rows ? 1 : 2];
+    const int64_t other_stride = other_src->nb[rows ? 1 : 2];
 
     if (unary_src->type == GGML_TYPE_F16) {
         unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,

@@ -3133,6 +3133,37 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    // p100-series (shinbunbun #18 patch 68, opt-in GGML_CUDA_FUSE_UNARY_MUL_SLICES=1):
+    // UNARY -> MUL where the slices [ne0, ne1] of the operands are contiguous but not the tensors
+    // (output gate of a recurrent layer sliced from a merged matmul at >= 2 tokens).
+    if (node->op == GGML_OP_UNARY) {
+        static const bool unary_mul_slices = [] {
+            const char * e = getenv("GGML_CUDA_FUSE_UNARY_MUL_SLICES");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        if (unary_mul_slices && ggml_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL })) {
+            const ggml_tensor * mul   = cgraph->nodes[i + 1];
+            const ggml_tensor * x     = node->src[0];
+            const ggml_tensor * other = mul->src[0] == node ? mul->src[1] : mul->src[0];
+            const ggml_unary_op op    = ggml_get_unary_op(node);
+            bool ok = (op == GGML_UNARY_OP_SILU || op == GGML_UNARY_OP_SIGMOID) &&
+                      other != node && ggml_are_same_shape(x, other) && ggml_is_contiguous(mul) &&
+                      mul->type == GGML_TYPE_F32 &&
+                      !ggml_cuda_tensors_overlap(mul, x) &&
+                      (!ggml_cuda_tensors_overlap(mul, other) || (mul->data == other->data && ggml_is_contiguous(other)));
+            for (const ggml_tensor * t : { x, other }) {
+                if (!ok || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) ||
+                    !ggml_is_contiguous_to_2(t) || !ggml_is_contiguous_2(t)) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+                return 1;
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
         ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
