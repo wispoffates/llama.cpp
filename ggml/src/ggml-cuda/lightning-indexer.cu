@@ -667,8 +667,10 @@ static __global__ void lightning_indexer_kernel_shared(
     } else
 
 static bool ggml_cuda_lightning_indexer_share_keys() {
-    static const bool enabled = getenv("GGML_CUDA_INDEXER_SHARE_KEYS") != nullptr &&
-                                std::atoi(getenv("GGML_CUDA_INDEXER_SHARE_KEYS"));
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_INDEXER_SHARE_KEYS");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
     return enabled;
 }
 

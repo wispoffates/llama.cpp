@@ -3133,13 +3133,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
-    // p100-series (shinbunbun #18 patch 68, opt-in GGML_CUDA_FUSE_UNARY_MUL_SLICES=1):
+    // p100-series (shinbunbun #18 patch 68, default ON; GGML_CUDA_FUSE_UNARY_MUL_SLICES=0 disables):
     // UNARY -> MUL where the slices [ne0, ne1] of the operands are contiguous but not the tensors
     // (output gate of a recurrent layer sliced from a merged matmul at >= 2 tokens).
     if (node->op == GGML_OP_UNARY) {
         static const bool unary_mul_slices = [] {
             const char * e = getenv("GGML_CUDA_FUSE_UNARY_MUL_SLICES");
-            return e != nullptr && atoi(e) != 0;
+            return e == nullptr || atoi(e) != 0;
         }();
         if (unary_mul_slices && ggml_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL })) {
             const ggml_tensor * mul   = cgraph->nodes[i + 1];
