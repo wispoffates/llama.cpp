@@ -1165,6 +1165,9 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // p100-series: synchronize and lend/return MoE LRU expert-pool VRAM (returns previous lent state)
+    LLAMA_API bool llama_moe_lru_set_lent(struct llama_context * ctx, bool lent);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

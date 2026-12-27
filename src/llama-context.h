@@ -63,6 +63,8 @@ struct llama_context {
 
     void synchronize();
 
+    bool set_moe_lru_lent(bool lent);
+
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 

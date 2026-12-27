@@ -1380,6 +1380,12 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
 }
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    bool lent = false;
+    const void * src = ggml_cuda_lend_redirect((const char *) tensor->data + offset, &lent);
+    if (lent) {
+        memcpy(data, src, size);
+        return;
+    }
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -4873,6 +4879,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_lend") == 0) {
         return (void *) ggml_backend_cuda_lend;
+    }
+    if (strcmp(name, "ggml_backend_cuda_lend_group") == 0) {
+        return (void *) ggml_backend_cuda_lend_group;
     }
     if (strcmp(name, "ggml_backend_cuda_lend_alloc") == 0) {
         return (void *) ggml_backend_cuda_lend_alloc;

@@ -1064,8 +1064,50 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     // TODO @ngxson : move this log line to debug when it become more stable
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
+    // p100-series: park multimodal GPU buffers (VMM group 2) when idle and borrow MoE LRU slots during encode.
+    struct mmproj_lend_api {
+        using alloc_fn_t = bool (*)(int);
+        using group_fn_t = bool (*)(int, int);
+        static alloc_fn_t & alloc_fn() { static alloc_fn_t fn = nullptr; return fn; }
+        static group_fn_t & group_fn() { static group_fn_t fn = nullptr; return fn; }
+        static bool enabled() {
+            static const bool on = [] {
+                const char * e = getenv("LLAMA_MMPROJ_LEND");
+                if (e == nullptr || atoi(e) == 0) {
+                    return false;
+                }
+                ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+                if (!reg) {
+                    return false;
+                }
+                alloc_fn() = (alloc_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_lend_alloc");
+                group_fn() = (group_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_lend_group");
+                return alloc_fn() != nullptr && group_fn() != nullptr && alloc_fn()(0);
+            }();
+            return on;
+        }
+        static bool alloc(int group) { return alloc_fn() ? alloc_fn()(group) : false; }
+        static bool lend(int group, int on) { return group_fn() ? group_fn()(group, on) : false; }
+    };
+
     cache = {};
+    const bool mmproj_lend = mmproj_lend_api::enabled();
+    bool prev_lru_lent = false;
+    if (mmproj_lend) {
+        prev_lru_lent = llama_moe_lru_set_lent(slot.ctx_tgt, true);
+        if (!mmproj_lend_api::lend(2, 0)) {
+            SLT_ERR(slot, "LLAMA_MMPROJ_LEND: failed to unpark multimodal GPU buffers for chunk idx = %zu\n", idx);
+            llama_moe_lru_set_lent(slot.ctx_tgt, prev_lru_lent);
+            return -1;
+        }
+        mmproj_lend_api::alloc(2);
+    }
     res = mtmd_batch_encode(mbatch.get());
+    if (mmproj_lend) {
+        mmproj_lend_api::alloc(0);
+        mmproj_lend_api::lend(2, 1);
+        llama_moe_lru_set_lent(slot.ctx_tgt, prev_lru_lent);
+    }
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
         return -1;
@@ -1534,7 +1576,35 @@ private:
                 }
             }
 
+            const bool mmproj_lend = [] {
+                const char * e = getenv("LLAMA_MMPROJ_LEND");
+                return e != nullptr && atoi(e) != 0;
+            }();
+            bool (*lend_alloc_fn)(int) = nullptr;
+            bool (*lend_group_fn)(int, int) = nullptr;
+            bool mmproj_lend_ok = false;
+            bool prev_lru_lent = false;
+            if (mmproj_lend) {
+                ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+                if (reg) {
+                    lend_alloc_fn = (bool (*)(int))      ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_lend_alloc");
+                    lend_group_fn = (bool (*)(int, int)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_lend_group");
+                    mmproj_lend_ok = lend_alloc_fn != nullptr && lend_group_fn != nullptr && lend_alloc_fn(0);
+                }
+                if (mmproj_lend_ok) {
+                    prev_lru_lent = llama_moe_lru_set_lent(ctx_tgt, true);
+                    lend_alloc_fn(2);
+                }
+            }
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
+            if (mmproj_lend_ok) {
+                lend_alloc_fn(0);
+                if (mctx != nullptr) {
+                    lend_group_fn(2, 1);
+                    SRV_INF("%s\n", "LLAMA_MMPROJ_LEND=1: parked multimodal GPU buffers (VMM group 2) until an image arrives");
+                }
+                llama_moe_lru_set_lent(ctx_tgt, prev_lru_lent);
+            }
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                 return false;

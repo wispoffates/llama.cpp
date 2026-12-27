@@ -5499,6 +5499,22 @@ void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
 }
 
+bool llama_context::set_moe_lru_lent(bool want) {
+    if (!lru || !lru->lend_enabled()) {
+        return false;
+    }
+    const bool prev = lru->lent();
+    if (want != prev) {
+        ggml_backend_sched_synchronize(sched.get());
+        lru->set_lent(want);
+    }
+    return prev;
+}
+
+bool llama_moe_lru_set_lent(llama_context * ctx, bool lent) {
+    return ctx ? ctx->set_moe_lru_lent(lent) : false;
+}
+
 float * llama_get_logits(llama_context * ctx) {
     ctx->synchronize();
 

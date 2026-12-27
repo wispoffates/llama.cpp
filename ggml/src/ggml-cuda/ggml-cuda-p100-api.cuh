@@ -91,10 +91,10 @@ static void ggml_cuda_lend_sync_all() {
     }
 }
 
-// lend = 1: park the lendable pools and release their VRAM; 0: trim every context, take the VRAM back, restore. All devices
+// lend = 1: park the lendable pools of `group` and release their VRAM; 0: trim every context, take the VRAM back, restore. All devices
 // must be idle apart from work this call waits for (llama_context synchronizes its scheduler first). Returns false when the
 // loan cannot be returned (VRAM taken by something else) -- the pools then stay lent and the caller must not decide.
-static bool ggml_backend_cuda_lend(int lend) {
+static bool ggml_backend_cuda_lend_group(int group, int lend) {
 #if defined(GGML_USE_VMM)
     static const bool lend_log = [] { const char * e = getenv("GGML_CUDA_LEND_LOG"); return e != nullptr && atoi(e) != 0; }();
     using lclock = std::chrono::steady_clock;
@@ -113,7 +113,7 @@ static bool ggml_backend_cuda_lend(int lend) {
     };
     if (lend) {
         for (ggml_cuda_lend_entry & e : ggml_cuda_lend_entries) {   // devices copy in parallel, one stream each
-            if (!e.lent) {
+            if (e.group == group && !e.lent) {
                 ggml_cuda_set_device(e.device);
                 CUDA_CHECK(cudaMemcpyAsync(e.park, (const void *) e.ptr, e.size, cudaMemcpyDeviceToHost, stream_of(e.device)));
             }
@@ -122,7 +122,7 @@ static bool ggml_backend_cuda_lend(int lend) {
         const auto lt2 = lclock::now();
         size_t bytes = 0;
         for (ggml_cuda_lend_entry & e : ggml_cuda_lend_entries) {
-            if (!e.lent) {
+            if (e.group == group && !e.lent) {
                 ggml_cuda_set_device(e.device);
                 CU_CHECK(cuMemUnmap(e.ptr, e.map_size));
                 e.lent = true;
@@ -166,7 +166,7 @@ static bool ggml_backend_cuda_lend(int lend) {
     }
     bool ok = true;
     for (ggml_cuda_lend_entry & e : ggml_cuda_lend_entries) {
-        if (!e.lent) {
+        if (e.group != group || !e.lent) {
             continue;
         }
         ggml_cuda_set_device(e.device);
@@ -191,9 +191,14 @@ static bool ggml_backend_cuda_lend(int lend) {
     }
     return ok;
 #else
+    GGML_UNUSED(group);
     GGML_UNUSED(lend);
     return false;
 #endif // defined(GGML_USE_VMM)
+}
+
+static bool ggml_backend_cuda_lend(int lend) {
+    return ggml_backend_cuda_lend_group(1, lend);
 }
 
 // set around the allocation of the lendable pools (same thread); returns false if this build cannot lend (no VMM)

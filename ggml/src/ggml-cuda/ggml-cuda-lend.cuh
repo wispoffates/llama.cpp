@@ -9,6 +9,7 @@
 struct ggml_cuda_lend_entry {
     int         device   = -1;
     int         physical = -1;
+    int         group    = 1;   // 1 = llama_moe_lru, 2 = mmproj/mtmd
     CUdeviceptr ptr      = 0;
     size_t      size     = 0;   // buffer bytes
     size_t      map_size = 0;   // rounded to the VMM granularity
@@ -99,6 +100,7 @@ static cudaError_t ggml_cuda_lend_malloc(void ** ptr, size_t size, int device) {
     ggml_cuda_lend_entry e;
     e.device   = device;
     e.physical = ggml_cuda_get_physical_device(device);
+    e.group    = std::max(1, ggml_cuda_lend_alloc_on.load());
     e.size     = size;
     e.map_size = g * ((size + g - 1) / g);
     if (cuMemAddressReserve(&e.ptr, e.map_size, 0, 0, 0) != CUDA_SUCCESS) {
