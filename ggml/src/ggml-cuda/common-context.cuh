@@ -243,6 +243,9 @@ struct ggml_backend_cuda_context {
     cudaStream_t lru_ovl_stream = nullptr;
     cudaEvent_t  lru_ovl_dec_event = nullptr;
     cudaEvent_t  lru_ovl_fill_event = nullptr;
+    cudaEvent_t  lru_ovl_pool_event[3] = {};
+    bool         lru_ovl_pool_joined[3] = {};
+    bool         lru_ovl_per_pool = false;
     bool         lru_ovl_active = false;
     const int32_t * lru_ovl_fill = nullptr;
     int          lru_ovl_nslot = 0;

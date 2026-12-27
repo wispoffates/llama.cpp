@@ -1246,6 +1246,43 @@ void ggml_cuda_lru_ovl_join(ggml_backend_cuda_context & ctx) {
     if (ctx.lru_ovl_active) {
         CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), ctx.lru_ovl_fill_event, 0));
         ctx.lru_ovl_active = false;
+        ctx.lru_ovl_per_pool = false;
+    }
+}
+
+void ggml_cuda_lru_ovl_join_pool(ggml_backend_cuda_context & ctx, const ggml_tensor * t) {
+    if (!ctx.lru_ovl_active || t == nullptr || t->data == nullptr) {
+        return;
+    }
+    if (!ctx.lru_ovl_per_pool) {
+        ggml_cuda_lru_ovl_join(ctx);
+        return;
+    }
+    const char * d = (const char *) t->data;
+    int hit = -1;
+    for (int k = 0; k < ctx.lru_ovl_npools; ++k) {
+        if (d >= ctx.lru_ovl_pool[k] && d < ctx.lru_ovl_pool[k] + ctx.lru_ovl_pool_bytes[k]) {
+            hit = k;
+            break;
+        }
+    }
+    if (hit < 0 || ctx.lru_ovl_pool_joined[hit]) {
+        return;
+    }
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), ctx.lru_ovl_pool_event[hit], 0));
+    for (int m = 0; m <= hit; ++m) {
+        ctx.lru_ovl_pool_joined[m] = true;
+    }
+    bool all_joined = true;
+    for (int k = 0; k < ctx.lru_ovl_npools; ++k) {
+        if (!ctx.lru_ovl_pool_joined[k]) {
+            all_joined = false;
+            break;
+        }
+    }
+    if (all_joined) {
+        ctx.lru_ovl_active = false;
+        ctx.lru_ovl_per_pool = false;
     }
 }
 
@@ -1275,7 +1312,7 @@ static void ggml_cuda_lru_ovl_guard(ggml_backend_cuda_context & ctx, const ggml_
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (ggml_cuda_lru_ovl_reads_pool(ctx, node->src[j]) &&
                     !(node->op == GGML_OP_MUL_MAT_ID && node->ne[2] <= MMVQ_MAX_BATCH_SIZE)) {
-                ggml_cuda_lru_ovl_join(ctx);
+                ggml_cuda_lru_ovl_join_pool(ctx, node->src[j]);
                 return;
             }
         }
@@ -1356,6 +1393,9 @@ void ggml_cuda_lru_fill_n(ggml_backend_cuda_context & ctx, ggml_tensor * const *
             CUDA_CHECK(cudaStreamCreateWithFlags(&ctx.lru_ovl_stream, cudaStreamNonBlocking));
             CUDA_CHECK(cudaEventCreateWithFlags(&ctx.lru_ovl_dec_event, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreateWithFlags(&ctx.lru_ovl_fill_event, cudaEventDisableTiming));
+            for (int k = 0; k < 3; ++k) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&ctx.lru_ovl_pool_event[k], cudaEventDisableTiming));
+            }
         }
         static thread_local std::vector<int32_t> hfl;
         hfl.resize(3 * (size_t) n_slot + 1);
@@ -1437,11 +1477,13 @@ void ggml_cuda_lru_fill_n(ggml_backend_cuda_context & ctx, ggml_tensor * const *
         if (n_fill <= 0) {
             return;
         }
-        for (int j = 0; j < n_fill; j++) {
-            const int32_t sl = hfl[3 * j + 1];
-            const int32_t h  = hfl[3 * j + 2] & 0x3fffffff;
-            for (int k = 0; k < n; k++) {
-                const lru_fill_desc & d = descs.d[k];
+        // Issue pool-by-pool (up first, then down) with per-pool events so MUL_MAT_ID(up_exps)
+        // waits only for up DMA while down DMA overlaps with up_exps + activation + prep_act.
+        for (int k = 0; k < n; k++) {
+            const lru_fill_desc & d = descs.d[k];
+            for (int j = 0; j < n_fill; j++) {
+                const int32_t sl = hfl[3 * j + 1];
+                const int32_t h  = hfl[3 * j + 2] & 0x3fffffff;
                 const char * src_e = d.src + (size_t) h * d.src_estride + d.src_off;
                 char * dst_e = d.pool + (size_t) sl * d.estride;
                 if (d.n_rows == 1) {
@@ -1451,8 +1493,11 @@ void ggml_cuda_lru_fill_n(ggml_backend_cuda_context & ctx, ggml_tensor * const *
                                                  cudaMemcpyHostToDevice, ctx.lru_ovl_stream));
                 }
             }
+            CUDA_CHECK(cudaEventRecord(ctx.lru_ovl_pool_event[k], ctx.lru_ovl_stream));
+            ctx.lru_ovl_pool_joined[k] = false;
         }
         CUDA_CHECK(cudaEventRecord(ctx.lru_ovl_fill_event, ctx.lru_ovl_stream));
+        ctx.lru_ovl_per_pool = true;
         ctx.lru_ovl_active = true;
         ctx.lru_ovl_fill   = fl;
         ctx.lru_ovl_nslot  = n_slot;
@@ -1479,6 +1524,7 @@ void ggml_cuda_lru_fill_n(ggml_backend_cuda_context & ctx, ggml_tensor * const *
             ggml_cuda_lru_wb_wait(ctx, ctx.lru_ovl_stream);
             k_lru_fill<<<grid, block, 0, ctx.lru_ovl_stream>>>(fl, n_slot, descs, ctrl, layer, dev, ctx.lru_counter, st);
             CUDA_CHECK(cudaEventRecord(ctx.lru_ovl_fill_event, ctx.lru_ovl_stream));
+            ctx.lru_ovl_per_pool = false;
             ctx.lru_ovl_active = true;
             ctx.lru_ovl_fill   = fl;
             ctx.lru_ovl_nslot  = n_slot;

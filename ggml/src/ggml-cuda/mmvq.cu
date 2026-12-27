@@ -2429,7 +2429,10 @@ void ggml_cuda_mul_mat_vec_q(
               !(ggml_cuda_hybrid_mmvq_id_enabled() &&
                 ggml_cuda_gp100_mmvq_id_supported(ggml_cuda_info().devices[ctx.device].cc, src0, src1, ids, dst, fusion));
         if (!ovl) {
-            ggml_cuda_lru_ovl_join(ctx);
+            ggml_cuda_lru_ovl_join_pool(ctx, src0);
+            if (fusion && fusion->gate) {
+                ggml_cuda_lru_ovl_join_pool(ctx, fusion->gate);
+            }
         }
     }
 

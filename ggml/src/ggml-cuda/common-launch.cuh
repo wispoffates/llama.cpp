@@ -78,4 +78,5 @@ static __inline__ void ggml_cuda_kernel_launch(Kernel kernel, const ggml_cuda_ke
 
 // p100-series LRU fill overlap helpers (ggml-cuda.cu)
 void ggml_cuda_lru_ovl_join(ggml_backend_cuda_context & ctx);
+void ggml_cuda_lru_ovl_join_pool(ggml_backend_cuda_context & ctx, const ggml_tensor * t);
 bool ggml_cuda_lru_ovl_reads_pool(const ggml_backend_cuda_context & ctx, const ggml_tensor * t);
