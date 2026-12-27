@@ -876,6 +876,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_Q5_0, 1)
                 LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_Q5_1, 1)
                 LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_Q8_0, 1)
+                LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_F8_E4M3, 1)
                 LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_BF16, 1)
                 LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_F32, 1)
                 GGML_ABORT("fatal error");
@@ -891,6 +892,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_Q5_0, 2)
                 LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_Q5_1, 2)
                 LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_Q8_0, 2)
+                LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_F8_E4M3, 2)
                 LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_BF16, 2)
                 LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_F32, 2)
                 GGML_ABORT("fatal error");
