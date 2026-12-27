@@ -1070,7 +1070,7 @@ static lru_fl_post_tls & ggml_cuda_lru_fl_post_tls() {
 }
 
 static int ggml_cuda_lru_fl_mode() {
-    static const int mode = [] { const char * e = getenv("GGML_CUDA_LRU_FL_PINNED"); return e == nullptr ? 0 : atoi(e); }();
+    static const int mode = [] { const char * e = getenv("GGML_CUDA_LRU_FL_PINNED"); return e == nullptr ? 3 : atoi(e); }();
     return mode;
 }
 
