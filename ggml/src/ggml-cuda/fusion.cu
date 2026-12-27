@@ -2377,12 +2377,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
-    // p100-series: the gate/up/down LRU fills of a layer (same fill list, consecutive) in one launch
-    if (node->op == GGML_OP_LRU_FILL && i + 2 < cgraph->n_nodes &&
-            cgraph->nodes[i + 1]->op == GGML_OP_LRU_FILL && cgraph->nodes[i + 1]->src[0] == node->src[0] &&
-            cgraph->nodes[i + 2]->op == GGML_OP_LRU_FILL && cgraph->nodes[i + 2]->src[0] == node->src[0]) {
-        ggml_cuda_lru_fill_n(*cuda_ctx, &cgraph->nodes[i], 3);
-        return 2;
+    // p100-series: the gate/up/down (3) or up/down (2, gate-less relu^2 MoE) LRU fills of a layer in one launch
+    if (node->op == GGML_OP_LRU_FILL && i + 1 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_LRU_FILL && cgraph->nodes[i + 1]->src[0] == node->src[0]) {
+        if (i + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i + 2]->op == GGML_OP_LRU_FILL && cgraph->nodes[i + 2]->src[0] == node->src[0]) {
+            ggml_cuda_lru_fill_n(*cuda_ctx, &cgraph->nodes[i], 3);
+            return 2;
+        }
+        ggml_cuda_lru_fill_n(*cuda_ctx, &cgraph->nodes[i], 2);
+        return 1;
     }
 
     // p100-series: NemoChonk stream write, MUL_MAT(w, u) -> MUL_MAT(mix, streams) -> ADD in one launch (GGML_CUDA_NC_HC_FUSE=0: off).

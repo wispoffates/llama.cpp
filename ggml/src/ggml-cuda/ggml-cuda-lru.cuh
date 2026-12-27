@@ -16,7 +16,8 @@ static __global__ void k_lru_decide(
         int n_used, int n_tokens, int n_expert, int n_slot, int ids_stride, int exclusive,
         ggml_lru_ctrl * ctrl, int layer, int log_dev, int log_dev_index, int remap,
         int tail, int32_t * keep, int tail_stats, unsigned long long * pass_fills,
-        lru_stash_ctl * stash, int stash_alloc) {
+        lru_stash_ctl * stash, int stash_alloc,
+        int32_t * hpost, int32_t post_seq) {
     const int lane = threadIdx.x;
     int32_t * owner    = state;                     // expert -> slot
     int32_t * slot_of  = state + n_expert;          // slot -> expert
@@ -171,6 +172,11 @@ static __global__ void k_lru_decide(
             fill_list[3 * n_fill + 0] = e;
             fill_list[3 * n_fill + 1] = best;
             fill_list[3 * n_fill + 2] = h;
+            if (hpost != nullptr && n_fill < 16) {
+                hpost[2 + 3 * n_fill + 0] = e;
+                hpost[2 + 3 * n_fill + 1] = best;
+                hpost[2 + 3 * n_fill + 2] = h;
+            }
         }
         n_fill++;
         __syncwarp();
@@ -180,6 +186,12 @@ static __global__ void k_lru_decide(
         state[n_expert + 2 * n_slot + 1] += n_total;
         state[n_expert + 2 * n_slot + 2] += n_fill;
         fill_list[3 * n_slot] = n_fill;
+        if (hpost != nullptr) {
+            ((volatile int32_t *) hpost)[1] = n_fill;
+            __threadfence_system();
+            ((volatile int32_t *) hpost)[0] = post_seq;
+            __threadfence_system();
+        }
         if (pass_fills != nullptr) {   // GGML_CUDA_PASS_TIMER: fills per pass
             atomicAdd(pass_fills, (unsigned long long) n_fill);
         }
@@ -1043,6 +1055,25 @@ static void ggml_cuda_lru_assemble_dma(ggml_backend_cuda_context & ctx, ggml_ten
 
 
 
+// p100-series: zero-copy direct fill-list handoff from k_lru_decide -> ggml_cuda_lru_fill_n
+// (GGML_CUDA_LRU_FL_PINNED=3): avoids both DtoH memcpy and cudaStreamSynchronize on decode.
+struct lru_fl_post_tls {
+    int32_t *       hpost    = nullptr; // [0]=seq, [1]=n_fill, [2..49]=up to 16 (e, sl, h) triples
+    int32_t *       dpost    = nullptr;
+    const int32_t * last_fl  = nullptr;
+    int32_t         seq      = 0;
+};
+
+static lru_fl_post_tls & ggml_cuda_lru_fl_post_tls() {
+    static thread_local lru_fl_post_tls tls;
+    return tls;
+}
+
+static int ggml_cuda_lru_fl_mode() {
+    static const int mode = [] { const char * e = getenv("GGML_CUDA_LRU_FL_PINNED"); return e == nullptr ? 0 : atoi(e); }();
+    return mode;
+}
+
 static void ggml_cuda_lru_decide(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * ids  = dst->src[0];
     ggml_tensor * state      = dst->src[1];
@@ -1076,11 +1107,32 @@ static void ggml_cuda_lru_decide(ggml_backend_cuda_context & ctx, ggml_tensor * 
         ctx.lru_stash_dirty = true;
     }
 
+    int32_t * dpost = nullptr;
+    int32_t   pseq  = 0;
+    lru_fl_post_tls & ptls = ggml_cuda_lru_fl_post_tls();
+    ptls.last_fl = nullptr;
+    if (ggml_cuda_lru_fl_mode() == 3 && !remap && !exclusive && ctrl == nullptr && n_used * n_tokens <= 16) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+            if (ptls.hpost == nullptr) {
+                CUDA_CHECK(cudaHostAlloc((void **) &ptls.hpost, 256, cudaHostAllocMapped));
+                memset(ptls.hpost, 0, 256);
+                CUDA_CHECK(cudaHostGetDevicePointer((void **) &ptls.dpost, ptls.hpost, 0));
+            }
+            pseq = ++ptls.seq;
+            if (pseq == 0) {
+                pseq = ++ptls.seq;
+            }
+            dpost = ptls.dpost;
+            ptls.last_fl = fill_list;
+        }
+    }
+
     k_lru_decide<<<1, WARP_SIZE, 0, ctx.stream()>>>(
         (const int32_t *) ids->data, (int32_t *) dst->data,
         (int32_t *) state->data, fill_list,
         n_used, n_tokens, n_expert, n_slot, ids_stride, exclusive, remap ? nullptr : ctrl, layer, dev == 0, dev, remap,
-        tail, keep, tail > 0 && tail_stats, nullptr, stash, stash_alloc);
+        tail, keep, tail > 0 && tail_stats, nullptr, stash, stash_alloc, dpost, pseq);
 }
 
 static lru_fill_desc ggml_cuda_lru_fill_desc(const ggml_tensor * dst) {
@@ -1316,9 +1368,27 @@ void ggml_cuda_lru_fill_n(ggml_backend_cuda_context & ctx, ggml_tensor * const *
         // LH2: the pinned copy (mode 1) was SLOWER than the pageable one (47.9 vs 50.1 t/s: a copy-engine job per layer). Mode 2: a
         // one-thread kernel posts the count into pinned host memory (zero copy) and the host spins on its sequence word: no driver
         // call waits. Default 0 (pageable copy) until mode 2 is measured.
-        static const int fl_mode = [] { const char * e = getenv("GGML_CUDA_LRU_FL_PINNED"); return e == nullptr ? 0 : atoi(e); }();
-        static const bool fl_pinned = fl_mode == 1;
-        if (fl_mode == 2) {
+        const int fl_mode = ggml_cuda_lru_fl_mode();
+        const bool fl_pinned = fl_mode == 1;
+        lru_fl_post_tls & ptls = ggml_cuda_lru_fl_post_tls();
+        if (fl_mode == 3 && ptls.last_fl == fl && ptls.hpost != nullptr) {
+            ptls.last_fl = nullptr;
+            const volatile int32_t * hv = ptls.hpost;
+            const int32_t want = ptls.seq;
+            while (hv[0] != want) {
+                __builtin_ia32_pause();
+            }
+            const int nf = hv[1];
+            if (nf <= 0) {
+                return;
+            }
+            for (int j = 0; j < nf; j++) {
+                hfl[3 * j + 0] = hv[2 + 3 * j + 0];
+                hfl[3 * j + 1] = hv[2 + 3 * j + 1];
+                hfl[3 * j + 2] = hv[2 + 3 * j + 2];
+            }
+            hfl[3 * (size_t) n_slot] = nf;
+        } else if (fl_mode == 2) {
             static thread_local int32_t * hpost = nullptr;
             static thread_local int32_t   seq   = 0;
             if (hpost == nullptr) {
