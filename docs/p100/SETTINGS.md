@@ -437,6 +437,11 @@ upstream base and gave identical outputs in its gate. Paths are shortened; ports
   - **Fusion negative cache (since v5.67):** no longer hides the flash-attention activation merge (Gemma 4), and its signature now includes weight types
     and addresses (Glimmer's gate/up/GLU fusion). The expert GLU deferral works again with upstream's in-place GLU (#34944).
   - **Also carried:** #35838 (no batching of images with different shapes), #35873 and #35898 (server prompt cache).
+- Since v5.69 (on upstream `525dba5653` / `b13719`; full gate V569G/V569H, **all production models**):
+  - **Shared-key `LIGHTNING_INDEXER` for 1–7 token batches (`GGML_CUDA_INDEXER_SHARE_KEYS=0` disables):** ported from `shinbunbun/llama-cpp-p100-patches` PR #18 patch 67 (plus `GGML_TYPE_F8_E4M3` coverage). Replaces `lightning_indexer_kernel_vec` 1-for-1 on Qwen4 (`3,298` launches) and NemoChonk Nano (`1,024` launches) with bit-identical results.
+  - **Strided `[ne0, ne1]` `UNARY -> MUL` fusion (`GGML_CUDA_FUSE_UNARY_MUL_SLICES=0` disables):** ported from `shinbunbun/llama-cpp-p100-patches` PR #18 patch 68 into `fusion.cu`/`unary.cu`, fusing contiguous-slice unary+mul chains (e.g. recurrent output gates at `>= 2` tokens).
+  - **Strided batched GEMM for `MUL_MAT` dim-3 broadcast:** carried upstream PR #35989 (`ServeurpersoCom`).
+  - **Measured gains (bit-identical KLD/MD5 across all 6 production entries):** Qwen4-35B-A3B `tg@32K +1.3–1.4 %` (`79.4` MTP / `70.8` 1-tok), `tg@64K +1.1–2.3 %` (`65.7` MTP / `66.1` 1-tok); NemoChonk Nano prod config switched to `--load-mode dio --cache-ram 4096 --moe-lru-slots 124` (load time `298 s → 93 s` standalone / `~125 s` swap, decode `+5–7 %` from expanded MoE LRU slots).
   - **Gate GMA:** op tests pass; KLD identical to v5.65 except Nemotron prompts (fixed), Nemotron 8-token prefill (`0.0091 → 0.0090`) and Qwen4 `8K`
     prefill (`0.0037 → 0.0039`, row lists); long contexts, two streams, repeatability and kernel census pass; soaks 0 failed of 1,325 requests.
     Served decode: Gemma 4 `-0.1..+0.2 %`, Qwen4 `-0.8..+0.4 %`, Glimmer `-0.4..-0.5 %`. NemoChonk Nano: KLD as v5.67, needles at `64K` / `100K`,

@@ -5,28 +5,28 @@
 > upstream commits and gated on real P100s (correctness, KL divergence, speed, serving) before each `p100-series-vX.Y` tag.
 > Other GPUs keep upstream's code paths.
 >
-> **Current release: [`p100-series-v5.68`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.68)** (merged with upstream [`525dba5653`](https://github.com/ggml-org/llama.cpp/commit/525dba5653) / `b13719`, 2026-12-27; **fixes Nemotron prompt accuracy**: v5.65 to v5.67 read prompts longer than one ubatch wrongly under a layer split (KLD `0.113 → 0.003`). Qwen4 reads long prompts faster through K/V row lists on Pascal ([#35817](https://github.com/ggml-org/llama.cpp/pull/35817)): `690 → 966 t/s` at `32K`, `489 → 904 t/s` at `64K`; prompts of a few thousand tokens or less read 1-2 % slower. Gated on every production model (gate GMA), so all of them can move here from v5.65 / v5.67.)
+> **Current release: [`p100-series-v5.69`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.69)** (on upstream [`525dba5653`](https://github.com/ggml-org/llama.cpp/commit/525dba5653) / `b13719`, 2026-12-27; adds shared-key `LIGHTNING_INDEXER` for 1–7 token batches (`GGML_CUDA_INDEXER_SHARE_KEYS`, from [shinbunbun#18](https://github.com/shinbunbun/llama-cpp-p100-patches/pull/18) patch 67 + `F8_E4M3`), strided `[ne0, ne1]` `UNARY -> MUL` fusion (`GGML_CUDA_FUSE_UNARY_MUL_SLICES`, patch 68), and CUDA strided batched GEMM for dim-3 broadcast ([#35989](https://github.com/ggml-org/llama.cpp/pull/35989)). Qwen4-35B-A3B decode `32K` `+1.3–1.4%` (`79.4` MTP / `70.8` 1-tok), `64K` `+1.1–2.3%` (`65.7` MTP / `66.1` 1-tok), bit-identical across all production models. Full gate (`V569G`/`V569H`) passed across all 6 production entries. Previous: [`p100-series-v5.68`](https://github.com/wispoffates/llama.cpp/releases/tag/p100-series-v5.68).)
 >
 > - What's in it and how to build: [P100-SERIES.md](P100-SERIES.md)
 > - Measured gains, step by step vs stock llama.cpp (decode up to 1.7x, plus better accuracy): [docs/p100/PERFORMANCE.md](docs/p100/PERFORMANCE.md)
 > - Much of this builds on other people's work: [CREDITS.md](CREDITS.md)
 > - Contributing (AI-written PRs welcome here): [CONTRIBUTING.md](CONTRIBUTING.md)
 >
-> Who wrote the code patches in `p100-series-v5.68` (git authorship; carried commits link their originals):
+> Who wrote the code patches in `p100-series-v5.69` (git authorship; carried commits link their originals):
 >
 > | Author | Patches | What |
 > |---|---|---|
-> | [wispoffates](https://github.com/wispoffates) (maintainer, with AI assistants) | 274 | Pascal kernels, two-GPU tensor-split engine, expert cache, Flash-Next, checkpoint staging, Qwen4 hyper-connection fusions, multi-token kernels, MTP drafting, `GGML_OP_OFFLOAD_MIN_BATCH`, and standalone file extractions; 23 of them also credit [qr0n](https://github.com/qr0n/p100-llama-cpp), [buun](https://github.com/spiritbuun/buun-llama-cpp), [Keoian](https://github.com/Keoian), [Tom1tk](https://github.com/Tom1tk/llama.cpp-Pascal), [AlexSkellington](https://github.com/AlexSkellington/llama.cpp-pascal), [sbendhiba](https://github.com/sbendhiba/llama-cpp-pascal-patches), [stew675](https://github.com/stew675/llama-cpp-rdna-boosts), [Megla123](https://github.com/Megla123/Scream-P100), [Kmic-68](https://github.com/Kmic-68/llama.cpp) or upstream PR [#33707](https://github.com/ggml-org/llama.cpp/pull/33707) as co-author / source |
+> | [wispoffates](https://github.com/wispoffates) (maintainer, with AI assistants) | 279 | Pascal kernels, two-GPU tensor-split engine, expert cache, Flash-Next, checkpoint staging, Qwen4 hyper-connection fusions, multi-token kernels, MTP drafting, `GGML_OP_OFFLOAD_MIN_BATCH`, and standalone file extractions; 25 of them also credit [qr0n](https://github.com/qr0n/p100-llama-cpp), [buun](https://github.com/spiritbuun/buun-llama-cpp), [Keoian](https://github.com/Keoian), [Tom1tk](https://github.com/Tom1tk/llama.cpp-Pascal), [AlexSkellington](https://github.com/AlexSkellington/llama.cpp-pascal), [sbendhiba](https://github.com/sbendhiba/llama-cpp-pascal-patches), [stew675](https://github.com/stew675/llama-cpp-rdna-boosts), [Megla123](https://github.com/Megla123/Scream-P100), [shinbunbun](https://github.com/shinbunbun/llama-cpp-p100-patches), [Kmic-68](https://github.com/Kmic-68/llama.cpp) or upstream PR [#33707](https://github.com/ggml-org/llama.cpp/pull/33707) as co-author / source |
 > | Kaden ([Kmic-68](https://github.com/Kmic-68/llama.cpp)) | 24 | the original sm_60 matvec rebuild, fp16 Q6_K verify matvecs, cuBLAS ALGO6, sampler prefilter, fp32 fold of the tile-FA accumulator (since v5.57 the fold and one rms_norm commit, since v5.60 five more matvec commits, live inside rebase commits that link them) |
 > | [drrros](https://github.com/ggml-org/llama.cpp/pull/29963) | 5 | pipeline parallelism with MoE experts in host memory (upstream PR #29963) |
 > | [Keoian](https://github.com/Keoian) (via Kmic-68) | 4 | faster repetition penalties, LoRA under tensor split, cheaper chat-turn checkpoints |
 > | [Kane](https://github.com/KaneQuah/p100-optimization-q8) | 2 | gated-delta-net decode chain fused into 4 kernels, IQ matvec tuning for sm_60 (their per-expert MoE MMQ tile, v5.37-v5.40, is upstream since #31047) |
 > | [lich-77](https://github.com/lich-77/llama.cpp) | 2 | the GPU-resident MoE expert LRU cache our expert cache builds on |
+> | [ServeurpersoCom](https://github.com/ggml-org/llama.cpp/pull/35898) | 2 | outgoing conversation saved to prompt cache (#35898), strided batched GEMM for MUL_MAT dim-3 broadcast (#35989) |
 > | [wrj97](https://github.com/ggml-org/llama.cpp/pull/29509) | 1 | draft KV kept out of context checkpoints (upstream PR #29509) |
 > | [Glittering](https://github.com/ggml-org/llama.cpp/pull/35817) | 1 | flash attention through K/V row lists on Pascal (upstream PR #35817) |
 > | [h0rban](https://github.com/ggml-org/llama.cpp/pull/35838) | 1 | images of different shapes are not batched together (upstream PR #35838) |
 > | [router0mail](https://github.com/ggml-org/llama.cpp/pull/35873) | 1 | a taken-over slot is freed before a prompt restore is retried (upstream PR #35873) |
-> | [ServeurpersoCom](https://github.com/ggml-org/llama.cpp/pull/35898) | 1 | the outgoing conversation is saved to the prompt cache (upstream PR #35898) |
 >
 > Everything below this note is upstream's README.
 
