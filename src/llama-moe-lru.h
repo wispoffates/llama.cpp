@@ -88,6 +88,7 @@ struct llama_moe_lru {
     ggml_tensor * state_get(int il) const { GGML_ASSERT(pooled(il)); return layers[layer_to_pool[il]].state; }
     ggml_tensor * pool_get(int il, int kind) const { GGML_ASSERT(pooled(il)); return layers[layer_to_pool[il]].pool[kind]; }
     ggml_tensor * exps_get(int il, int kind) const { GGML_ASSERT(pooled(il)); return layers[layer_to_pool[il]].exps[kind]; }
+    ggml_backend_buffer_type_t buft_get(int il) const { GGML_ASSERT(pooled(il)); return layers[layer_to_pool[il]].buft; }
 
 private:
     struct per_layer {

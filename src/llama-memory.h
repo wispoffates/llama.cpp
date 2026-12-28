@@ -95,6 +95,10 @@ struct llama_memory_context_i {
 
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
+
+    // p100-series: layer-by-layer multi-chunk prefill cursor helpers
+    virtual size_t n_ubatches() const { return 1; }
+    virtual void   seek_ubatch(size_t /* i */) {}
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;

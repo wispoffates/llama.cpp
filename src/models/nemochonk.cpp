@@ -221,6 +221,9 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     auto * inp = build_inp_mem_hybrid();
     auto * ids = build_inp_out_ids();
     auto * x = draft ? build_mtp(inp) : build_trunk(inp);
+    if (x == nullptr) {
+        return; // intermediate slice of LLAMA_NC_LAYER_PREFILL (streams saved to streams_out)
+    }
     if (crop_before_nextn(ids)) {
         x = ggml_get_rows(ctx0, x, ids);
     }
@@ -235,10 +238,20 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybrid * inp) {
-    auto * x = build_inp_embd(model.tok_embd);
-
     const int64_t n_stream = hparams.dsv4_hc_mult;
-    auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+    const bool sliced   = nc_lp.il_end >= 0;
+    const int  il_start = sliced ? nc_lp.il_start : 0;
+    const int  il_end   = sliced ? nc_lp.il_end   : (int) n_layer;
+
+    ggml_tensor * streams = nullptr;
+    if (!sliced || il_start == 0) {
+        auto * x = build_inp_embd(model.tok_embd);
+        streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+    } else {
+        GGML_ASSERT(nc_lp.streams_in != nullptr);
+        ggml_tensor * sin = ggml_view_2d(ctx0, nc_lp.streams_in, n_stream, n_embd*n_tokens, nc_lp.streams_in->nb[1], 0);
+        streams = nc_lp.streams_fp16 ? ggml_cast(ctx0, sin, GGML_TYPE_F32) : sin;
+    }
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
         auto * sum = build_lora_mm(weights, streams);
         return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
@@ -252,7 +265,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         streams = ggml_add(ctx0, wu, build_lora_mm(mix, streams));
     };
 
-    for (int il = 0; il < n_layer; ++il) {
+    for (int il = il_start; il < il_end; ++il) {
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
@@ -287,6 +300,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
         cb(streams, "l_out", il);
+    }
+    if (sliced && il_end < (int) n_layer) {
+        GGML_ASSERT(nc_lp.streams_out != nullptr);
+        ggml_tensor * sout = ggml_view_2d(ctx0, nc_lp.streams_out, n_stream, n_embd*n_tokens, nc_lp.streams_out->nb[1], 0);
+        ggml_tensor * src  = nc_lp.streams_fp16 ? ggml_cast(ctx0, streams, GGML_TYPE_F16) : streams;
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, src, sout));
+        return nullptr;
     }
     return read(model.hc_head_read, model.output_norm, -1);
 }

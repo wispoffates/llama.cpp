@@ -208,6 +208,13 @@ public:
     bool apply() override;
 
     llama_memory_status get_status() const override;
+    void seek_ubatch(size_t i) override {
+        if (ctx_idx) {
+            ctx_idx->seek_ubatch(i);
+        }
+        i_cur = i;
+        llama_memory_hybrid_context::seek_ubatch(i);
+    }
 
     //
     // llama_memory_hybrid_idx_context specific API

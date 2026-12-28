@@ -589,7 +589,7 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_n_rs();
 
-    if (s_copy) {
+    if (s_copy && s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
         int32_t * data = (int32_t *) s_copy->data;
 
@@ -603,7 +603,7 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
-    if (!has_rep) {
+    if (!has_rep || !rep_n || !rep_n->buffer || !rep_cols || !rep_cols->buffer) {
         return;
     }
 
@@ -1331,15 +1331,21 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
-    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
-    mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+    }
+    if (inp_attn->self_v_idxs && inp_attn->self_v_idxs->buffer) {
+        mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    }
 
-    // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
-    mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA) or layer slice has no attn
+    if (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer) {
+        mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
+    }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1829,6 +1835,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     samplers         (params.samplers),
     cb_func          (params.cb),
     lru              (params.lru),
+    nc_lp            (params.nc_lp),
     res              (params.res),
     ctx0             (res->get_ctx()),
     gf               (res->get_gf()) {
@@ -2734,7 +2741,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     ggml_tensor * lru_host_out = nullptr; // LLAMA_MOE_LRU_HOST: the skipped experts' part of the output, computed on the host
-    if (lru != nullptr && lru->pooled(il) &&
+    const bool nc_lp_use_asmb = nc_lp.il_end >= 0 && il == nc_lp.pooled_il && nc_lp.asmb_buf[llama_moe_lru::KIND_UP] != nullptr;
+    if (lru != nullptr && lru->pooled(il) && !nc_lp_use_asmb &&
         n_tokens > 0 && (int64_t) n_tokens * n_expert_used <= lru->n_slots_min()) {
         GGML_ASSERT(gate_up_exps == nullptr && up_exps_b == nullptr && gate_exps_b == nullptr &&
                     down_exps_b == nullptr && gate_up_exps_b == nullptr &&
@@ -2796,20 +2804,34 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // large batch: the pools hold the recently used experts, so build the full expert tensors on the GPU from the
         // pools plus the missing experts from pinned host memory, instead of the scheduler uploading every expert
         ggml_tensor * asmb[llama_moe_lru::N_KIND] = {};
-        auto ahead = lru_asm_ahead.find(il);
-        if (ahead != lru_asm_ahead.end()) {
-            for (int fk = 0; fk < 3; fk++) {
-                asmb[fk] = ahead->second[fk];
-            }
-            lru_asm_ahead.erase(ahead);
-        } else {
+        if (nc_lp.il_end >= 0 && il == nc_lp.pooled_il && nc_lp.asmb_buf[llama_moe_lru::KIND_UP] != nullptr) {
             for (int fk = 0; fk < 3; fk++) {
                 if (lru->pool_get(il, fk) == nullptr) continue;
-                asmb[fk] = ggml_lru_assemble_ext(ctx0, lru->state_get(il), lru->exps_get(il, fk), lru->pool_get(il, fk), hparams.n_expert, lru->ctrl(), lru->pool_index(il));
-                // LLAMA_MOE_LRU_SPARSE=1: bring only the experts this batch selected (inclusive pools, no prefetch)
-                static const bool sparse = [] { const char * e = getenv("LLAMA_MOE_LRU_SPARSE"); return e && atoi(e) != 0; }();
-                if (sparse && !lru->is_exclusive()) {
-                    ggml_lru_assemble_set_ids(asmb[fk], selected_experts);
+                if (nc_lp.assemble_write) {
+                    // chunk 0 of layer slice: assemble all experts once (no sparse skip) and copy raw bytes into persistent asmb_buf
+                    asmb[fk] = ggml_lru_assemble_ext(ctx0, lru->state_get(il), lru->exps_get(il, fk), lru->pool_get(il, fk), hparams.n_expert, lru->ctrl(), lru->pool_index(il));
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx0, asmb[fk], nc_lp.asmb_buf[fk]));
+                } else {
+                    // chunks 1..K-1 of layer slice: reuse already-assembled experts in VRAM (0 PCIe traffic!)
+                    asmb[fk] = nc_lp.asmb_buf[fk];
+                }
+            }
+        } else {
+            auto ahead = lru_asm_ahead.find(il);
+            if (ahead != lru_asm_ahead.end()) {
+                for (int fk = 0; fk < 3; fk++) {
+                    asmb[fk] = ahead->second[fk];
+                }
+                lru_asm_ahead.erase(ahead);
+            } else {
+                for (int fk = 0; fk < 3; fk++) {
+                    if (lru->pool_get(il, fk) == nullptr) continue;
+                    asmb[fk] = ggml_lru_assemble_ext(ctx0, lru->state_get(il), lru->exps_get(il, fk), lru->pool_get(il, fk), hparams.n_expert, lru->ctrl(), lru->pool_index(il));
+                    // LLAMA_MOE_LRU_SPARSE=1: bring only the experts this batch selected (inclusive pools, no prefetch)
+                    static const bool sparse = [] { const char * e = getenv("LLAMA_MOE_LRU_SPARSE"); return e && atoi(e) != 0; }();
+                    if (sparse && !lru->is_exclusive()) {
+                        ggml_lru_assemble_set_ids(asmb[fk], selected_experts);
+                    }
                 }
             }
         }

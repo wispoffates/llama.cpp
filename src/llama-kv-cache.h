@@ -447,6 +447,14 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    size_t               n_ubatches() const override { return ubatches.size(); }
+    void                 seek_ubatch(size_t i) override {
+        i_cur = i;
+        if (i < n_kv_hist.size() && n_kv_hist[i] > 0) {
+            n_kv      = n_kv_hist[i];
+            n_kv_rows = n_kv_rows_hist[i];
+        }
+    }
 
     //
     // llama_kv_cache_context specific API
@@ -531,4 +539,9 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    // p100-series: per-ubatch n_kv / n_kv_rows snapshots recorded in apply() so seek_ubatch()
+    // restores the exact KV window for each chunk during layer-by-layer prefill
+    std::vector<int32_t>  n_kv_hist;
+    std::vector<uint32_t> n_kv_rows_hist;
 };

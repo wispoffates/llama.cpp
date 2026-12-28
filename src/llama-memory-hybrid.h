@@ -125,6 +125,12 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    size_t               n_ubatches() const override { return ubatches.size(); }
+    void                 seek_ubatch(size_t i) override {
+        i_next = i;
+        ctx_attn->seek_ubatch(i);
+        ctx_recr->seek_ubatch(i);
+    }
 
     //
     // llama_memory_hybrid_context

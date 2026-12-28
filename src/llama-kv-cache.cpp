@@ -3332,6 +3332,12 @@ bool llama_kv_cache_context::apply() {
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    if (n_kv_hist.size() <= i_cur) {
+        n_kv_hist.resize(i_cur + 1, 0);
+        n_kv_rows_hist.resize(i_cur + 1, 0);
+    }
+    n_kv_hist[i_cur]      = n_kv;
+    n_kv_rows_hist[i_cur] = n_kv_rows;
 
     return true;
 }

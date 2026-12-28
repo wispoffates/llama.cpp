@@ -937,6 +937,25 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // p100-series: layer-by-layer multi-chunk prefill (LLAMA_NC_LAYER_PREFILL=1, M5N_LM style)
+    struct nc_layer_prefill_params {
+        int           il_start       = 0;
+        int           il_end         = -1;      // -1 = full model (disabled)
+        ggml_tensor * streams_in     = nullptr; // external GPU buffer [n_stream, n_embd * n_tokens]
+        ggml_tensor * streams_out    = nullptr; // external GPU buffer [n_stream, n_embd * n_tokens]
+        bool          streams_fp16   = false;
+        int           pooled_il      = -1;      // pooled MoE layer inside [il_start, il_end)
+        bool          assemble_write = false;   // chunk 0: assemble -> asmb_buf; chunks 1..K-1: read asmb_buf
+        ggml_tensor * asmb_buf[3]    = {};      // external persistent GPU buffers [gate, up, down]
+        bool operator==(const nc_layer_prefill_params & o) const {
+            return il_start == o.il_start && il_end == o.il_end &&
+                   streams_in == o.streams_in && streams_out == o.streams_out &&
+                   streams_fp16 == o.streams_fp16 && pooled_il == o.pooled_il &&
+                   assemble_write == o.assemble_write &&
+                   asmb_buf[0] == o.asmb_buf[0] && asmb_buf[1] == o.asmb_buf[1] && asmb_buf[2] == o.asmb_buf[2];
+        }
+    } nc_lp = {};
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -1014,7 +1033,8 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
-            cross == other.cross;
+            cross == other.cross &&
+            nc_lp == other.nc_lp;
     }
 };
 
@@ -1198,6 +1218,7 @@ struct llm_graph_context {
     const llm_graph_cb & cb_func;
 
     llama_moe_lru * lru = nullptr;
+    const llm_graph_params::nc_layer_prefill_params nc_lp;
 
     // LRU_ASSEMBLE nodes created one pooled layer ahead (build_moe_ffn of the previous layer), so the backend can assemble
     // them on a side stream while that layer and the next attention compute: layer -> {gate, up, down}

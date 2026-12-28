@@ -2226,7 +2226,13 @@ bool llama_context::set_adapter_cvec(
 
 
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+llm_graph_result * llama_context::process_ubatch(
+        const llama_ubatch & ubatch,
+        llm_graph_type gtype,
+        llama_memory_context_i * mctx,
+        ggml_status & ret,
+        const llm_graph_params::nc_layer_prefill_params * nc_lp,
+        bool apply_mctx) {
     // [TAG_PIPELINE_RESERVE] with pipeline parallelism, reserve the worst-case graph of sched_reserve again after a different graph
     // (e.g. a small batch with host weights), otherwise every ubatch of the prompt reallocates the compute buffers
     if (cparams.pipeline_parallel && gtype == ctx_type_to_graph_type(cparams.ctx_type)) {
@@ -2270,7 +2276,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
-    if (mctx && !mctx->apply()) {
+    if (apply_mctx && mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
@@ -2281,7 +2287,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    auto gparams = graph_params(res, ubatch, mctx, gtype);
+    if (nc_lp != nullptr) {
+        gparams.nc_lp = *nc_lp;
+    }
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
@@ -2877,7 +2886,199 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
-    do {
+    // p100-series: layer-by-layer multi-chunk prefill for NemoChonk (LLAMA_NC_LAYER_PREFILL=1, M5N_LM style).
+    // When a single llama_decode() carries K >= 2 prompt ubatches (e.g. -b 8192 -ub 2048 -> K = 4), run all K
+    // chunks through each pooled MoE layer slice before advancing to the next layer, assembling each pooled
+    // layer's missing host experts ONCE per group instead of K times.
+    static const bool nc_lp_on   = [] { const char * e = getenv("LLAMA_NC_LAYER_PREFILL"); return e != nullptr && atoi(e) != 0; }();
+    static const bool nc_lp_fp16 = [] { const char * e = getenv("LLAMA_NC_LP_FP16");       return e != nullptr && atoi(e) != 0; }();
+    const size_t n_ub = mctx ? mctx->n_ubatches() : 1;
+    const auto nc_gtype = ctx_type_to_graph_type(cparams.ctx_type);
+    bool nc_lp_done = false;
+    if (nc_lp_on && model.arch == LLM_ARCH_NEMOCHONK && lru != nullptr && lru->n_pooled() > 0 &&
+            n_ub >= 2 && (nc_gtype == LLM_GRAPH_TYPE_DEFAULT || nc_gtype == LLM_GRAPH_TYPE_DECODER) &&
+            !cparams.embeddings && !has_embd_row && !has_state_row && !cparams.embeddings_nextn) {
+        bool lp_ok = true;
+        uint32_t max_ntok = 0;
+        int32_t n_outputs_last = 0;
+        for (size_t c = 0; c < n_ub; ++c) {
+            mctx->seek_ubatch(c);
+            const auto & ub = mctx->get_ubatch();
+            if (ub.n_seqs != 1 || (c == 0 && ub.n_tokens < 512)) {
+                lp_ok = false;
+                break;
+            }
+            max_ntok = std::max(max_ntok, ub.n_tokens);
+            int32_t n_out_c = 0;
+            if (n_outputs_all == n_tokens_all) {
+                n_out_c = (int32_t) ub.n_tokens;
+            } else {
+                for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                    n_out_c += (int32_t) (ub.output[i] != 0);
+                }
+            }
+            if (c + 1 < n_ub && n_out_c > 0) {
+                lp_ok = false;
+                break;
+            }
+            if (c + 1 == n_ub) {
+                n_outputs_last = n_out_c;
+            }
+        }
+        mctx->seek_ubatch(0);
+
+        if (lp_ok) {
+            const int n_layer_total = (int) model.hparams.n_layer();
+            struct lp_slice { int il_start; int il_end; int pooled_il; };
+            std::vector<lp_slice> slices;
+            int cur_start = 0;
+            int first_pooled = -1;
+            for (int il = 0; il < n_layer_total; ++il) {
+                if (lru->pooled(il)) {
+                    if (first_pooled < 0) first_pooled = il;
+                    slices.push_back({ cur_start, il + 1, il });
+                    cur_start = il + 1;
+                }
+            }
+            if (!slices.empty() && cur_start < n_layer_total) {
+                slices.back().il_end = n_layer_total;
+            }
+
+            if (first_pooled >= 0 && !slices.empty()) {
+                // Lend MoE LRU VRAM before allocating temporary prefill buffers
+                if (lru->lend_enabled() && !lru->lent()) {
+                    ggml_backend_sched_synchronize(sched.get());
+                    lru->set_lent(true);
+                }
+
+                ggml_backend_buffer_type_t lp_buft = lru->buft_get(first_pooled);
+                const int64_t n_stream = model.hparams.dsv4_hc_mult;
+                const int64_t n_embd_l = model.hparams.n_embd;
+                const ggml_type st_type = nc_lp_fp16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+                ggml_context_ptr st_ctx(ggml_init({ (n_ub + 2) * ggml_tensor_overhead(), nullptr, true }));
+                std::vector<ggml_tensor *> streams_buf(n_ub, nullptr);
+                for (size_t c = 0; c < n_ub; ++c) {
+                    streams_buf[c] = ggml_new_tensor_2d(st_ctx.get(), st_type, n_stream, n_embd_l * max_ntok);
+                    ggml_format_name(streams_buf[c], "nc_lp_streams.%zu", c);
+                }
+                ggml_backend_buffer_ptr st_buf(ggml_backend_alloc_ctx_tensors_from_buft(st_ctx.get(), lp_buft));
+                if (!st_buf) {
+                    LLAMA_LOG_WARN("%s: LLAMA_NC_LAYER_PREFILL failed to alloc streams_buf (%zu chunks), falling back\n", __func__, n_ub);
+                } else {
+                    static bool lp_logged = false;
+                    if (!lp_logged) {
+                        LLAMA_LOG_WARN("%s: LLAMA_NC_LAYER_PREFILL active: K=%zu chunks, max_ntok=%u, slices=%zu, streams=%s\n",
+                                       __func__, n_ub, max_ntok, slices.size(), nc_lp_fp16 ? "F16" : "F32");
+                        lp_logged = true;
+                    }
+                    static const char * kind_name[3] = { "gate", "up", "down" };
+                    ggml_context_ptr asmb_ctx;
+                    ggml_backend_buffer_ptr asmb_buf_ptr;
+                    ggml_tensor * asmb_t[3] = {};
+                    ggml_type asmb_type[3] = { GGML_TYPE_COUNT, GGML_TYPE_COUNT, GGML_TYPE_COUNT };
+                    int64_t asmb_ne0[3] = {}, asmb_ne1[3] = {};
+
+                    llm_graph_result * last_res = nullptr;
+                    ggml_status lp_status = GGML_STATUS_SUCCESS;
+
+                    for (size_t s = 0; s < slices.size() && lp_status == GGML_STATUS_SUCCESS; ++s) {
+                        const auto & sl = slices[s];
+                        const int pil = sl.pooled_il;
+                        bool need_realloc = !asmb_buf_ptr;
+                        for (int fk = 0; fk < 3 && !need_realloc; ++fk) {
+                            ggml_tensor * ex = lru->pool_get(pil, fk) ? lru->exps_get(pil, fk) : nullptr;
+                            if ((ex == nullptr) != (asmb_t[fk] == nullptr)) { need_realloc = true; break; }
+                            if (ex && (ex->type != asmb_type[fk] || ex->ne[0] != asmb_ne0[fk] || ex->ne[1] != asmb_ne1[fk])) {
+                                need_realloc = true; break;
+                            }
+                        }
+                        if (need_realloc) {
+                            ggml_backend_sched_synchronize(sched.get());
+                            asmb_buf_ptr.reset();
+                            asmb_ctx.reset(ggml_init({ 6 * ggml_tensor_overhead(), nullptr, true }));
+                            for (int fk = 0; fk < 3; ++fk) {
+                                asmb_t[fk] = nullptr;
+                                if (!lru->pool_get(pil, fk)) continue;
+                                ggml_tensor * ex = lru->exps_get(pil, fk);
+                                asmb_t[fk] = ggml_new_tensor_3d(asmb_ctx.get(), ex->type, ex->ne[0], ex->ne[1], model.hparams.n_expert);
+                                ggml_format_name(asmb_t[fk], "blk.%d.moe_lru_pool.%s", pil, kind_name[fk]);
+                                asmb_type[fk] = ex->type; asmb_ne0[fk] = ex->ne[0]; asmb_ne1[fk] = ex->ne[1];
+                            }
+                            asmb_buf_ptr.reset(ggml_backend_alloc_ctx_tensors_from_buft(asmb_ctx.get(), lru->buft_get(pil)));
+                            if (!asmb_buf_ptr) {
+                                LLAMA_LOG_ERROR("%s: LLAMA_NC_LAYER_PREFILL failed to alloc asmb_buf for layer %d\n", __func__, pil);
+                                lp_status = GGML_STATUS_ALLOC_FAILED;
+                                break;
+                            }
+                        }
+
+                        for (size_t c = 0; c < n_ub; ++c) {
+                            mctx->seek_ubatch(c);
+                            const auto & ub = mctx->get_ubatch();
+                            const bool is_last_slice = (s + 1 == slices.size());
+                            const bool is_last_chunk = (c + 1 == n_ub);
+                            n_outputs = (is_last_slice && is_last_chunk) ? n_outputs_last : 0;
+
+                            llm_graph_params::nc_layer_prefill_params lp{};
+                            lp.il_start       = sl.il_start;
+                            lp.il_end         = sl.il_end;
+                            lp.streams_in     = (s > 0) ? streams_buf[c] : nullptr;
+                            lp.streams_out    = !is_last_slice ? streams_buf[c] : nullptr;
+                            lp.streams_fp16   = nc_lp_fp16;
+                            lp.pooled_il      = pil;
+                            lp.assemble_write = (c == 0);
+                            for (int fk = 0; fk < 3; ++fk) lp.asmb_buf[fk] = asmb_t[fk];
+
+                            auto * res_sc = process_ubatch(ub, nc_gtype, mctx.get(), lp_status, &lp, /*apply_mctx=*/ (s == 0));
+                            if (!res_sc) {
+                                break;
+                            }
+                            if (is_last_slice && is_last_chunk) {
+                                last_res = res_sc;
+                            }
+                        }
+                    }
+
+                    // Extract logits / sampling results from final slice + final chunk before freeing temporary buffers
+                    if (lp_status == GGML_STATUS_SUCCESS && last_res != nullptr && n_outputs_last > 0) {
+                        mctx->seek_ubatch(n_ub - 1);
+                        const auto & ub_last = mctx->get_ubatch();
+                        auto * t_logits = last_res->get_logits();
+                        if (logits.data && t_logits && needs_raw_logits(ub_last, sampling.samplers)) {
+                            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+                            GGML_ASSERT(backend_res != nullptr);
+                            ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs_last * n_vocab * sizeof(float));
+                        }
+                        if (has_samplers) {
+                            const auto stride = n_vocab;
+                            copy_tensor_async_rows(last_res->t_sampled,        sampling.sampled,    1,      0, sched.get());
+                            copy_tensor_async_rows(last_res->t_sampled_logits, sampling.logits,     stride, 0, sched.get(), &sampling.logits_count);
+                            copy_tensor_async_rows(last_res->t_sampled_probs,  sampling.probs,      stride, 0, sched.get(), &sampling.probs_count);
+                            copy_tensor_async_rows(last_res->t_candidates,     sampling.candidates, stride, 0, sched.get(), &sampling.candidates_count);
+                        }
+                    }
+
+                    ggml_backend_sched_synchronize(sched.get());
+                    asmb_buf_ptr.reset();
+                    st_buf.reset();
+                    gf_res_prev_active = nullptr;
+
+                    if (lp_status != GGML_STATUS_SUCCESS) {
+                        switch (lp_status) {
+                            case GGML_STATUS_ABORTED:      return  2;
+                            case GGML_STATUS_ALLOC_FAILED: return -2;
+                            case GGML_STATUS_FAILED:       return -3;
+                            case GGML_STATUS_SUCCESS:      break;
+                        }
+                    }
+                    nc_lp_done = true;
+                }
+            }
+        }
+    }
+
+    if (!nc_lp_done) do {
         const auto & ubatch = mctx->get_ubatch();
 
         // count the outputs in this ubatch
