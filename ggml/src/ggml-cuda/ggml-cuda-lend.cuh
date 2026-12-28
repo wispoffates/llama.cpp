@@ -14,6 +14,7 @@ struct ggml_cuda_lend_entry {
     size_t      size     = 0;   // buffer bytes
     size_t      map_size = 0;   // rounded to the VMM granularity
     void *      park     = nullptr;
+    bool        no_park  = false;
     bool        lent     = false;
 };
 static std::mutex                        ggml_cuda_lend_mtx;
@@ -39,7 +40,7 @@ static const void * ggml_cuda_lend_redirect(const void * p, bool * lent = nullpt
             if (lent) {
                 *lent = true;
             }
-            return (const char *) e.park + ((const char *) p - b);
+            return e.park ? (const char *) e.park + ((const char *) p - b) : nullptr;
         }
     }
     return p;
@@ -110,7 +111,13 @@ static cudaError_t ggml_cuda_lend_malloc(void ** ptr, size_t size, int device) {
         CU_CHECK(cuMemAddressFree(e.ptr, e.map_size));
         return cudaErrorMemoryAllocation;
     }
-    if (cudaMallocHost(&e.park, e.size) != cudaSuccess) {
+    static const bool lend_discard = [] {
+        const char * ed = getenv("LLAMA_MOE_LRU_LEND_DISCARD");
+        const char * ex = getenv("LLAMA_MOE_LRU_EXCLUSIVE");
+        return ed != nullptr && atoi(ed) != 0 && !(ex != nullptr && atoi(ex) != 0);
+    }();
+    e.no_park = (e.group == 1 && lend_discard);
+    if (!e.no_park && cudaMallocHost(&e.park, e.size) != cudaSuccess) {
         (void) cudaGetLastError();
         CU_CHECK(cuMemUnmap(e.ptr, e.map_size));
         CU_CHECK(cuMemAddressFree(e.ptr, e.map_size));
@@ -140,7 +147,9 @@ static bool ggml_cuda_lend_free(void * ptr) {
                 ggml_cuda_lend_n_lent--;
             }
             CU_CHECK(cuMemAddressFree(e.ptr, e.map_size));
-            CUDA_CHECK(cudaFreeHost(e.park));
+            if (e.park) {
+                CUDA_CHECK(cudaFreeHost(e.park));
+            }
             ggml_cuda_lend_entries.erase(ggml_cuda_lend_entries.begin() + i);
             return true;
         }

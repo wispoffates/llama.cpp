@@ -113,7 +113,7 @@ static bool ggml_backend_cuda_lend_group(int group, int lend) {
     };
     if (lend) {
         for (ggml_cuda_lend_entry & e : ggml_cuda_lend_entries) {   // devices copy in parallel, one stream each
-            if (e.group == group && !e.lent) {
+            if (e.group == group && !e.lent && !e.no_park && e.park != nullptr) {
                 ggml_cuda_set_device(e.device);
                 CUDA_CHECK(cudaMemcpyAsync(e.park, (const void *) e.ptr, e.size, cudaMemcpyDeviceToHost, stream_of(e.device)));
             }
@@ -178,7 +178,9 @@ static bool ggml_backend_cuda_lend_group(int group, int lend) {
             ok = false;
             continue;
         }
-        CUDA_CHECK(cudaMemcpyAsync((void *) e.ptr, e.park, e.size, cudaMemcpyHostToDevice, stream_of(e.device)));
+        if (!e.no_park && e.park != nullptr) {
+            CUDA_CHECK(cudaMemcpyAsync((void *) e.ptr, e.park, e.size, cudaMemcpyHostToDevice, stream_of(e.device)));
+        }
         e.lent = false;
         ggml_cuda_lend_n_lent--;
     }

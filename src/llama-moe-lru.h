@@ -133,6 +133,8 @@ private:
     int     n_lend_layers   = 0;
     int     lend_min_tokens = 512;
     bool    is_lent         = false;
+    bool    lend_discard    = false;
+    std::vector<bool> lendable_layer;
     double  lend_mib        = 0.0;
     int64_t n_lend          = 0;
     double  lend_ms = 0.0, unlend_ms = 0.0;

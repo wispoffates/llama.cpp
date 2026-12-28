@@ -536,6 +536,10 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
             bufs.emplace_back(sb);
             pool_ctxs.emplace_back(std::move(sctx));
         }
+        if ((int) lendable_layer.size() <= li) {
+            lendable_layer.resize(li + 1, false);
+        }
+        lendable_layer[li] = lendable[li];
 
         // owner = -1, slot owner = -1, last_use = 0, tick = 1, counters = 0
         const int64_t n_state = n_expert + 2 * (int64_t) n_slot + 3 + (this->exclusive ? 2 * n_expert + 1 : 0);
@@ -716,6 +720,10 @@ llama_moe_lru::llama_moe_lru(const llama_model & model, const std::vector<ggml_b
     for (int ns : layer_slots) {
         slots_total += ns;
     }
+    {
+        const char * ed = getenv("LLAMA_MOE_LRU_LEND_DISCARD");
+        this->lend_discard = !this->exclusive && ed != nullptr && atoi(ed) != 0;
+    }
     LLAMA_LOG_INFO("llama_moe_lru: %d pooled layers x %d slots (per layer %d..%d, total %lld), %d experts, topk %lld, "
                    "max verification batch %d, %.2f GiB%s\n",
                    this->n_layers, n_slot, slots_min, slots_max, (long long) slots_total, (int) n_expert, (long long) n_used_h,
@@ -729,6 +737,17 @@ void llama_moe_lru::set_lent(bool on) {
         return;
     }
     const int64_t t0 = ggml_time_us();
+    if (on && lend_discard) {
+        // discard-on-lend: invalidate lent layers' LRU tables so k_lru_assemble reads straight from pinned host exps
+        // and return remaps VRAM in ~15 ms without parking/restoring GiBs of stale experts
+        for (int li = 0; li < n_layers; ++li) {
+            if (li >= (int) lendable_layer.size() || !lendable_layer[li]) continue;
+            const int64_t ns = layers[li].n_slot;
+            std::vector<int32_t> h(n_expert + 2 * ns, -1);
+            for (int64_t i = n_expert + ns; i < n_expert + 2 * ns; ++i) h[i] = 0;
+            ggml_backend_tensor_set(layers[li].state, h.data(), 0, h.size() * sizeof(int32_t));
+        }
+    }
     const bool ok = lend_fn(on ? 1 : 0);
     const double ms = (ggml_time_us() - t0) / 1000.0;
     if (!ok) {
