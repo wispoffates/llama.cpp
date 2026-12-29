@@ -25,6 +25,7 @@ Commits written by the maintainer with AI help carry an `Assisted-by:` trailer.
 | Glittering [#35817](https://github.com/ggml-org/llama.cpp/pull/35817), h0rban [#35838](https://github.com/ggml-org/llama.cpp/pull/35838), router0mail [#35873](https://github.com/ggml-org/llama.cpp/pull/35873), ServeurpersoCom [#35898](https://github.com/ggml-org/llama.cpp/pull/35898) / [#35989](https://github.com/ggml-org/llama.cpp/pull/35989) | flash attention through K/V row lists on Pascal, image batching by shape, two server prompt-cache fixes, strided batched GEMM for MUL_MAT dim-3 broadcast (carried since v5.68–v5.69 with their authorship; `#35898` and `#35989` are upstream since v5.73) | MIT |
 | [shinbunbun](https://github.com/shinbunbun/llama-cpp-p100-patches/pull/18) | shared-key `LIGHTNING_INDEXER` for 1–7 token batches (patch 67) and strided `[ne0, ne1]` `UNARY -> MUL` fusion (patch 68), ported in v5.69 | MIT |
 | am17an [#36036](https://github.com/ggml-org/llama.cpp/pull/36036), huadeng408 [#36024](https://github.com/ggml-org/llama.cpp/pull/36024) | 16-byte vectorized `DSV4_HC_PRE`/`POST` prompt kernels and speculative draft batch bounding + `--parallel` slot rotation (carried in v5.71, with their authorship) | MIT |
+| thelittlefireman [#35995](https://github.com/ggml-org/llama.cpp/pull/35995) | skip unused `J` columns in MoE MMQ (carried in v5.74, with their authorship) | MIT |
 | other open upstream PRs | carried until merged, each with its original author and PR number in the message | MIT |
 
 ## Ideas and measurements we learned from (no code copied)
