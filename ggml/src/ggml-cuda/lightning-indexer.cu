@@ -370,7 +370,13 @@ static __global__ void lightning_indexer_kernel_tile(
 
     // the row padding keeps the keys of consecutive threads in distinct banks
     __shared__ half2 k_shared[K_VECS_PER_BLOCK][N_EMBD_H2 + 1];
+#if defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
+    // p100-series: stage Q as half2 (prescaled 0.25f) so total SMEM drops from 32.25 KB -> 24.25 KB
+    // (2 blocks/SM on Pascal 64 KB SMEM) and inner dot runs at 18.7 TFLOPS HFMA2 instead of widened FP32.
+    __shared__ half2 q_shared[HEADS_PER_PASS][TOKENS_PER_BLOCK][N_EMBD_H2];
+#else
     __shared__ float2 q_shared[HEADS_PER_PASS][TOKENS_PER_BLOCK][N_EMBD_H2];
+#endif
     __shared__ float w_shared[N_HEAD][TOKENS_PER_BLOCK];
 
     // phase 1 - stage the key tile four elements at a time, rows past n_kv are zero
@@ -438,14 +444,53 @@ static __global__ void lightning_indexer_kernel_tile(
                 v = *(const float4 *) ((const char *) Q + (h0 + h)*nbq1 + (start_batch + r)*nbq2 + i_stream*nbq3 + c4*sizeof(float4));
             }
 
+#if defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
+            q_shared[h][r][2*c4 + 0] = make_half2(v.x * 0.25f, v.y * 0.25f);
+            q_shared[h][r][2*c4 + 1] = make_half2(v.z * 0.25f, v.w * 0.25f);
+#else
             q_shared[h][r][2*c4 + 0] = make_float2(v.x, v.y);
             q_shared[h][r][2*c4 + 1] = make_float2(v.z, v.w);
+#endif
         }
 
         __syncthreads();
 
-        // phase 4 - float products of the widened keys for the heads of this pass
+        // phase 4 - products of the keys for the heads of this pass
 
+#if defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
+        half2 qk_h2[HEADS_PER_PASS][KEYS_PER_THREAD];
+#pragma unroll
+        for (int h = 0; h < HEADS_PER_PASS; ++h) {
+#pragma unroll
+            for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                qk_h2[h][j] = make_half2(0.0f, 0.0f);
+            }
+        }
+#pragma unroll 8
+        for (int c = 0; c < N_EMBD_H2; ++c) {
+            half2 k_val[KEYS_PER_THREAD];
+#pragma unroll
+            for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                k_val[j] = k_shared[kl + j*KEY_LANES][c];
+            }
+#pragma unroll
+            for (int h = 0; h < HEADS_PER_PASS; ++h) {
+                const half2 q_val = q_shared[h][tl][c];
+#pragma unroll
+                for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                    qk_h2[h][j] = __hfma2(k_val[j], q_val, qk_h2[h][j]);
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < HEADS_PER_PASS; ++h) {
+#pragma unroll
+            for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+                const float2 tmp = __half22float2(qk_h2[h][j]);
+                qk[h0 + h][j] = 4.0f * (tmp.x + tmp.y);
+            }
+        }
+#else
 #pragma unroll 8
         for (int c = 0; c < N_EMBD_H2; ++c) {
             float2 k_val[KEYS_PER_THREAD];
@@ -463,6 +508,7 @@ static __global__ void lightning_indexer_kernel_tile(
                 }
             }
         }
+#endif
     }
 
     // phase 5 - ReLU, weight, add the mask and write, consecutive threads write consecutive keys

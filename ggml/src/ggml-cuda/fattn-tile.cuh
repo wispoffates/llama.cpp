@@ -479,6 +479,16 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
 
 #ifdef FAST_FP16_AVAILABLE
     static_assert((nbatch_K/2) % cpy_ne == 0, "bad nbatch_K");
+#if !defined(V_DOT2_F32_F16_AVAILABLE)
+    // p100-series: accumulate K*Q in half2 via single-instruction HFMA2 over each nbatch_K slice
+    // (Q is already prescaled by 0.25f) and fold to FP32 KQ_acc once per nbatch_K iteration,
+    // replacing 5-inst HMUL2+2xF2F+2xFADD per pair with 1-inst HFMA2.
+    half2 KQ_h2[nbatch_fa/(np*warp_size) * cpw];
+#pragma unroll
+    for (int idx = 0; idx < nbatch_fa/(np*warp_size) * cpw; ++idx) {
+        KQ_h2[idx] = make_half2(0.0f, 0.0f);
+    }
+#endif // !defined(V_DOT2_F32_F16_AVAILABLE)
 #pragma unroll
     for (int k_KQ_1 = 0; k_KQ_1 < nbatch_K/2; k_KQ_1 += cpy_ne) {
         __align__(16) half2 K_k[nbatch_fa/(np*warp_size)][cpy_ne];
@@ -518,11 +528,22 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
             for (int jc0 = 0; jc0 < cpw; ++jc0) {
 #pragma unroll
                 for (int k = 0; k < cpy_ne; ++k) {
+#if defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
+                    KQ_h2[i_KQ_0/(np*warp_size)*cpw + jc0] = __hfma2(K_k[i_KQ_0/(np*warp_size)][k], Q_k[jc0][k], KQ_h2[i_KQ_0/(np*warp_size)*cpw + jc0]);
+#else
                     ggml_cuda_mad(KQ_acc[i_KQ_0/(np*warp_size)*cpw + jc0], K_k[i_KQ_0/(np*warp_size)][k], Q_k[jc0][k]);
+#endif // defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
                 }
             }
         }
     }
+#if defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
+#pragma unroll
+    for (int idx = 0; idx < nbatch_fa/(np*warp_size) * cpw; ++idx) {
+        const float2 tmp = __half22float2(KQ_h2[idx]);
+        KQ_acc[idx] += tmp.x + tmp.y;
+    }
+#endif // defined(FAST_FP16_AVAILABLE) && !defined(V_DOT2_F32_F16_AVAILABLE)
 
     if (k_KQ_0 + nbatch_K < DKQ) {
         __syncthreads(); // Sync not needed on last iteration.
