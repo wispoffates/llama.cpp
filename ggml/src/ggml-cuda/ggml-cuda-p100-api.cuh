@@ -36,6 +36,74 @@ static void ggml_backend_cuda_lru_pass(ggml_backend_t backend, int k) {
     ggml_cuda_lru_stash_pass(*ctx, k);
 }
 
+// p100-series (LP_PREFETCH): double-buffered async HtoD DMA helpers for LLAMA_NC_LAYER_PREFILL=1
+static void ggml_cuda_lp_dma_init(ggml_backend_cuda_context * ctx) {
+    if (ctx->lp_copy_stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&ctx->lp_copy_stream, cudaStreamNonBlocking));
+        for (int s = 0; s < 2; ++s) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ctx->lp_free_ev[s], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&ctx->lp_ready_ev[s], cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventRecord(ctx->lp_free_ev[s], ctx->lp_copy_stream));
+        }
+    }
+}
+
+static void ggml_backend_cuda_lp_dma_begin(ggml_backend_t backend, int slot) {
+    if (!ggml_backend_is_cuda(backend) || slot < 0 || slot > 1) return;
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    ggml_cuda_lp_dma_init(ctx);
+    CUDA_CHECK(cudaStreamWaitEvent(ctx->lp_copy_stream, ctx->lp_free_ev[slot], 0));
+}
+
+static void ggml_backend_cuda_lp_dma_copy2d(ggml_backend_t backend, void * dst_dev, const void * host_src,
+                                            size_t dst_pitch, size_t src_pitch, size_t width, size_t height) {
+    if (!ggml_backend_is_cuda(backend) || dst_dev == nullptr || host_src == nullptr || width == 0 || height == 0) return;
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    ggml_cuda_lp_dma_init(ctx);
+    if (dst_pitch == src_pitch && dst_pitch == width) {
+        CUDA_CHECK(cudaMemcpyAsync(dst_dev, host_src, width * height, cudaMemcpyHostToDevice, ctx->lp_copy_stream));
+    } else {
+        CUDA_CHECK(cudaMemcpy2DAsync(dst_dev, dst_pitch, host_src, src_pitch, width, height, cudaMemcpyHostToDevice, ctx->lp_copy_stream));
+    }
+}
+
+static void ggml_backend_cuda_lp_dma_end(ggml_backend_t backend, int slot) {
+    if (!ggml_backend_is_cuda(backend) || slot < 0 || slot > 1) return;
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    ggml_cuda_lp_dma_init(ctx);
+    CUDA_CHECK(cudaEventRecord(ctx->lp_ready_ev[slot], ctx->lp_copy_stream));
+}
+
+static void ggml_backend_cuda_lp_dma_wait(ggml_backend_t backend, int slot) {
+    if (!ggml_backend_is_cuda(backend) || slot < 0 || slot > 1) return;
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    if (ctx->lp_copy_stream != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(ctx->stream(), ctx->lp_ready_ev[slot], 0));
+    }
+}
+
+static void ggml_backend_cuda_lp_dma_done(ggml_backend_t backend, int slot) {
+    if (!ggml_backend_is_cuda(backend) || slot < 0 || slot > 1) return;
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx->device);
+    if (ctx->lp_copy_stream != nullptr) {
+        CUDA_CHECK(cudaEventRecord(ctx->lp_free_ev[slot], ctx->stream()));
+    }
+}
+
+static void ggml_backend_cuda_lp_dma_sync(ggml_backend_t backend) {
+    if (!ggml_backend_is_cuda(backend)) return;
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (ctx->lp_copy_stream != nullptr) {
+        ggml_cuda_set_device(ctx->device);
+        CUDA_CHECK(cudaStreamSynchronize(ctx->lp_copy_stream));
+    }
+}
+
 static bool ggml_backend_cuda_ar_rank_can_norm(void * c, const ggml_tensor * t) {
     return ggml_cuda_ar_rank_norm_eligible((const ggml_cuda_ar_rank_ctx *) c, t);
 }

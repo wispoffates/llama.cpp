@@ -3046,6 +3046,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // layer's missing host experts ONCE per group instead of K times.
     static const bool nc_lp_on   = [] { const char * e = getenv("LLAMA_NC_LAYER_PREFILL"); return e != nullptr && atoi(e) != 0; }();
     static const bool nc_lp_fp16 = [] { const char * e = getenv("LLAMA_NC_LP_FP16");       return e != nullptr && atoi(e) != 0; }();
+    static const bool nc_lp_pref = [] { const char * e = getenv("LLAMA_NC_LP_PREFETCH");   return e != nullptr && atoi(e) != 0; }();
+    static const bool nc_lp_ddev = [] { const char * e = getenv("LLAMA_MOE_LRU_DOWN_DEVLAYOUT"); return e != nullptr && atoi(e) != 0; }();
     const size_t n_ub = mctx ? mctx->n_ubatches() : 1;
     const auto nc_gtype = ctx_type_to_graph_type(cparams.ctx_type);
     bool nc_lp_done = false;
@@ -3120,18 +3122,167 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 if (!st_buf) {
                     LLAMA_LOG_WARN("%s: LLAMA_NC_LAYER_PREFILL failed to alloc streams_buf (%zu chunks), falling back\n", __func__, n_ub);
                 } else {
-                    static bool lp_logged = false;
-                    if (!lp_logged) {
-                        LLAMA_LOG_WARN("%s: LLAMA_NC_LAYER_PREFILL active: K=%zu chunks, max_ntok=%u, slices=%zu, streams=%s\n",
-                                       __func__, n_ub, max_ntok, slices.size(), nc_lp_fp16 ? "F16" : "F32");
-                        lp_logged = true;
-                    }
                     static const char * kind_name[3] = { "gate", "up", "down" };
-                    ggml_context_ptr asmb_ctx;
-                    ggml_backend_buffer_ptr asmb_buf_ptr;
-                    ggml_tensor * asmb_t[3] = {};
+                    constexpr size_t MAX_LP_DEVS = 16;
+                    ggml_context_ptr asmb_ctx[2];
+                    ggml_backend_buffer_ptr asmb_buf_ptr[2];
+                    ggml_tensor * asmb_t[2][3] = {};
                     ggml_type asmb_type[3] = { GGML_TYPE_COUNT, GGML_TYPE_COUNT, GGML_TYPE_COUNT };
                     int64_t asmb_ne0[3] = {}, asmb_ne1[3] = {};
+
+                    // p100-series (LP_PREFETCH): double-buffered async HtoD DMA layer prefetch.
+                    // Overlaps slice s+1's pinned-host -> VRAM transfer on lp_copy_stream behind slice s's K-chunk GPU compute,
+                    // eliminating k_lru_assemble + ggml_cpy entirely.
+                    using lp_dma_begin_t  = void (*)(ggml_backend_t, int);
+                    using lp_dma_copy2d_t = void (*)(ggml_backend_t, void *, const void *, size_t, size_t, size_t, size_t);
+                    using lp_dma_end_t    = void (*)(ggml_backend_t, int);
+                    using lp_dma_wait_t   = void (*)(ggml_backend_t, int);
+                    using lp_dma_done_t   = void (*)(ggml_backend_t, int);
+                    using lp_dma_sync_t   = void (*)(ggml_backend_t);
+                    lp_dma_begin_t  fn_lp_dma_begin  = nullptr;
+                    lp_dma_copy2d_t fn_lp_dma_copy2d = nullptr;
+                    lp_dma_end_t    fn_lp_dma_end    = nullptr;
+                    lp_dma_wait_t   fn_lp_dma_wait   = nullptr;
+                    lp_dma_done_t   fn_lp_dma_done   = nullptr;
+                    lp_dma_sync_t   fn_lp_dma_sync   = nullptr;
+
+                    bool use_lp_prefetch = false;
+                    int  n_asmb_slots    = 1;
+                    size_t n_lp_devs     = 0;
+                    ggml_backend_t lp_dev_backends[MAX_LP_DEVS] = {};
+                    void * asmb_dev_ptrs[2][3][MAX_LP_DEVS] = {};
+
+                    auto alloc_asmb_slot = [&](int slot, int pil_ref) -> bool {
+                        asmb_buf_ptr[slot].reset();
+                        asmb_ctx[slot].reset(ggml_init({ 6 * ggml_tensor_overhead(), nullptr, true }));
+                        for (int fk = 0; fk < 3; ++fk) {
+                            asmb_t[slot][fk] = nullptr;
+                            if (!lru->pool_get(pil_ref, fk)) continue;
+                            ggml_tensor * ex = lru->exps_get(pil_ref, fk);
+                            asmb_t[slot][fk] = ggml_new_tensor_3d(asmb_ctx[slot].get(), ex->type, ex->ne[0], ex->ne[1], model.hparams.n_expert);
+                            ggml_format_name(asmb_t[slot][fk], "blk.%d.moe_lru_pool.%s", pil_ref, kind_name[fk]);
+                            if (slot == 0) {
+                                asmb_type[fk] = ex->type; asmb_ne0[fk] = ex->ne[0]; asmb_ne1[fk] = ex->ne[1];
+                            }
+                        }
+                        asmb_buf_ptr[slot].reset(ggml_backend_alloc_ctx_tensors_from_buft(asmb_ctx[slot].get(), lru->buft_get(pil_ref)));
+                        return asmb_buf_ptr[slot] != nullptr;
+                    };
+
+                    if (nc_lp_pref && !lru->is_exclusive()) {
+                        // Verify all slices share uniform shapes, pinned host buffers, and lp_buft
+                        const int pil0 = slices[0].pooled_il;
+                        bool uniform_ok = true;
+                        for (size_t s = 0; s < slices.size() && uniform_ok; ++s) {
+                            const int pil_s = slices[s].pooled_il;
+                            if (lru->buft_get(pil_s) != lp_buft) { uniform_ok = false; break; }
+                            for (int fk = 0; fk < 3; ++fk) {
+                                const bool has0 = lru->pool_get(pil0, fk) != nullptr;
+                                const bool hass = lru->pool_get(pil_s, fk) != nullptr;
+                                if (has0 != hass) { uniform_ok = false; break; }
+                                if (!hass) continue;
+                                const ggml_tensor * ex0 = lru->exps_get(pil0, fk);
+                                const ggml_tensor * exs = lru->exps_get(pil_s, fk);
+                                if (!exs || !exs->data || !exs->buffer ||
+                                    strstr(ggml_backend_buffer_name(exs->buffer), "Host") == nullptr ||
+                                    exs->ne[2] != model.hparams.n_expert ||
+                                    exs->type != ex0->type || exs->ne[0] != ex0->ne[0] || exs->ne[1] != ex0->ne[1] ||
+                                    exs->nb[2] != ex0->nb[2]) {
+                                    uniform_ok = false; break;
+                                }
+                            }
+                        }
+
+                        ggml_backend_t lp_backend = backend_from_dev(ggml_backend_buft_get_device(lp_buft));
+                        if (uniform_ok && lp_backend != nullptr && alloc_asmb_slot(0, pil0)) {
+                            const bool is_meta = (ggml_backend_dev_type(ggml_backend_get_device(lp_backend)) == GGML_BACKEND_DEVICE_TYPE_META);
+                            bool ptrs_ok = true;
+                            for (int fk = 0; fk < 3 && ptrs_ok; ++fk) {
+                                if (!asmb_t[0][fk]) continue;
+                                const ggml_tensor * ex0 = lru->exps_get(pil0, fk);
+                                size_t nb2s[MAX_LP_DEVS] = {};
+                                size_t nd = 0;
+                                if (is_meta) {
+                                    nd = ggml_backend_meta_get_simple_tensors(lp_backend, asmb_t[0][fk], lp_dev_backends, asmb_dev_ptrs[0][fk], nb2s, MAX_LP_DEVS);
+                                } else {
+                                    nd = 1;
+                                    lp_dev_backends[0] = lp_backend;
+                                    asmb_dev_ptrs[0][fk][0] = asmb_t[0][fk]->data;
+                                    nb2s[0] = asmb_t[0][fk]->nb[2];
+                                }
+                                if (nd == 0 || (n_lp_devs != 0 && nd != n_lp_devs)) { ptrs_ok = false; break; }
+                                n_lp_devs = nd;
+                                if (ex0->nb[2] % n_lp_devs != 0) { ptrs_ok = false; break; }
+                                if (n_lp_devs > 1 && fk == llama_moe_lru::KIND_DOWN && !nc_lp_ddev) { ptrs_ok = false; break; }
+                                const size_t half = ex0->nb[2] / n_lp_devs;
+                                for (size_t d = 0; d < n_lp_devs; ++d) {
+                                    if (!lp_dev_backends[d] || !asmb_dev_ptrs[0][fk][d] || nb2s[d] != half) {
+                                        ptrs_ok = false; break;
+                                    }
+                                }
+                            }
+                            if (ptrs_ok && n_lp_devs > 0) {
+                                ggml_backend_reg_t reg0 = ggml_backend_dev_backend_reg(ggml_backend_get_device(lp_dev_backends[0]));
+                                fn_lp_dma_begin  = (lp_dma_begin_t)  ggml_backend_reg_get_proc_address(reg0, "ggml_backend_lp_dma_begin");
+                                fn_lp_dma_copy2d = (lp_dma_copy2d_t) ggml_backend_reg_get_proc_address(reg0, "ggml_backend_lp_dma_copy2d");
+                                fn_lp_dma_end    = (lp_dma_end_t)    ggml_backend_reg_get_proc_address(reg0, "ggml_backend_lp_dma_end");
+                                fn_lp_dma_wait   = (lp_dma_wait_t)   ggml_backend_reg_get_proc_address(reg0, "ggml_backend_lp_dma_wait");
+                                fn_lp_dma_done   = (lp_dma_done_t)   ggml_backend_reg_get_proc_address(reg0, "ggml_backend_lp_dma_done");
+                                fn_lp_dma_sync   = (lp_dma_sync_t)   ggml_backend_reg_get_proc_address(reg0, "ggml_backend_lp_dma_sync");
+                                if (fn_lp_dma_begin && fn_lp_dma_copy2d && fn_lp_dma_end && fn_lp_dma_wait && fn_lp_dma_done && fn_lp_dma_sync) {
+                                    use_lp_prefetch = true;
+                                    // Try to allocate ping-pong slot 1 for full compute/DMA overlap
+                                    if (slices.size() >= 2 && alloc_asmb_slot(1, pil0)) {
+                                        bool slot1_ok = true;
+                                        for (int fk = 0; fk < 3 && slot1_ok; ++fk) {
+                                            if (!asmb_t[1][fk]) continue;
+                                            if (is_meta) {
+                                                size_t nd = ggml_backend_meta_get_simple_tensors(lp_backend, asmb_t[1][fk], nullptr, asmb_dev_ptrs[1][fk], nullptr, MAX_LP_DEVS);
+                                                if (nd != n_lp_devs) slot1_ok = false;
+                                            } else {
+                                                asmb_dev_ptrs[1][fk][0] = asmb_t[1][fk]->data;
+                                            }
+                                        }
+                                        if (slot1_ok) {
+                                            n_asmb_slots = 2;
+                                        } else {
+                                            asmb_buf_ptr[1].reset();
+                                            asmb_ctx[1].reset();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    static bool lp_logged = false;
+                    if (!lp_logged) {
+                        LLAMA_LOG_WARN("%s: LLAMA_NC_LAYER_PREFILL active: K=%zu chunks, max_ntok=%u, slices=%zu, streams=%s, prefetch=%s\n",
+                                       __func__, n_ub, max_ntok, slices.size(), nc_lp_fp16 ? "F16" : "F32",
+                                       use_lp_prefetch ? (n_asmb_slots == 2 ? "DMA2" : "DMA1") : "off");
+                        lp_logged = true;
+                    }
+
+                    auto enqueue_slice_dma = [&](size_t slice_idx, int slot) {
+                        const int pil_x = slices[slice_idx].pooled_il;
+                        for (size_t d = 0; d < n_lp_devs; ++d) {
+                            fn_lp_dma_begin(lp_dev_backends[d], slot);
+                            for (int fk = 0; fk < 3; ++fk) {
+                                if (!asmb_t[slot][fk]) continue;
+                                const ggml_tensor * ex = lru->exps_get(pil_x, fk);
+                                const size_t es   = ex->nb[2];
+                                const size_t half = es / n_lp_devs;
+                                const char * hsrc = (const char *) ex->data + d * half;
+                                fn_lp_dma_copy2d(lp_dev_backends[d], asmb_dev_ptrs[slot][fk][d], hsrc,
+                                                 half, es, half, (size_t) model.hparams.n_expert);
+                            }
+                            fn_lp_dma_end(lp_dev_backends[d], slot);
+                        }
+                    };
+
+                    if (use_lp_prefetch) {
+                        enqueue_slice_dma(0, 0);
+                    }
 
                     llm_graph_result * last_res = nullptr;
                     ggml_status lp_status = GGML_STATUS_SUCCESS;
@@ -3139,31 +3290,33 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     for (size_t s = 0; s < slices.size() && lp_status == GGML_STATUS_SUCCESS; ++s) {
                         const auto & sl = slices[s];
                         const int pil = sl.pooled_il;
-                        bool need_realloc = !asmb_buf_ptr;
-                        for (int fk = 0; fk < 3 && !need_realloc; ++fk) {
-                            ggml_tensor * ex = lru->pool_get(pil, fk) ? lru->exps_get(pil, fk) : nullptr;
-                            if ((ex == nullptr) != (asmb_t[fk] == nullptr)) { need_realloc = true; break; }
-                            if (ex && (ex->type != asmb_type[fk] || ex->ne[0] != asmb_ne0[fk] || ex->ne[1] != asmb_ne1[fk])) {
-                                need_realloc = true; break;
+                        int cur_slot = 0;
+
+                        if (use_lp_prefetch) {
+                            cur_slot = (n_asmb_slots == 2) ? (int)(s & 1) : 0;
+                            const int nxt_slot = (n_asmb_slots == 2) ? (int)((s + 1) & 1) : 0;
+                            for (size_t d = 0; d < n_lp_devs; ++d) {
+                                fn_lp_dma_wait(lp_dev_backends[d], cur_slot);
                             }
-                        }
-                        if (need_realloc) {
-                            ggml_backend_sched_synchronize(sched.get());
-                            asmb_buf_ptr.reset();
-                            asmb_ctx.reset(ggml_init({ 6 * ggml_tensor_overhead(), nullptr, true }));
-                            for (int fk = 0; fk < 3; ++fk) {
-                                asmb_t[fk] = nullptr;
-                                if (!lru->pool_get(pil, fk)) continue;
-                                ggml_tensor * ex = lru->exps_get(pil, fk);
-                                asmb_t[fk] = ggml_new_tensor_3d(asmb_ctx.get(), ex->type, ex->ne[0], ex->ne[1], model.hparams.n_expert);
-                                ggml_format_name(asmb_t[fk], "blk.%d.moe_lru_pool.%s", pil, kind_name[fk]);
-                                asmb_type[fk] = ex->type; asmb_ne0[fk] = ex->ne[0]; asmb_ne1[fk] = ex->ne[1];
+                            if (n_asmb_slots == 2 && s + 1 < slices.size()) {
+                                enqueue_slice_dma(s + 1, nxt_slot);
                             }
-                            asmb_buf_ptr.reset(ggml_backend_alloc_ctx_tensors_from_buft(asmb_ctx.get(), lru->buft_get(pil)));
-                            if (!asmb_buf_ptr) {
-                                LLAMA_LOG_ERROR("%s: LLAMA_NC_LAYER_PREFILL failed to alloc asmb_buf for layer %d\n", __func__, pil);
-                                lp_status = GGML_STATUS_ALLOC_FAILED;
-                                break;
+                        } else {
+                            bool need_realloc = !asmb_buf_ptr[0];
+                            for (int fk = 0; fk < 3 && !need_realloc; ++fk) {
+                                ggml_tensor * ex = lru->pool_get(pil, fk) ? lru->exps_get(pil, fk) : nullptr;
+                                if ((ex == nullptr) != (asmb_t[0][fk] == nullptr)) { need_realloc = true; break; }
+                                if (ex && (ex->type != asmb_type[fk] || ex->ne[0] != asmb_ne0[fk] || ex->ne[1] != asmb_ne1[fk])) {
+                                    need_realloc = true; break;
+                                }
+                            }
+                            if (need_realloc) {
+                                ggml_backend_sched_synchronize(sched.get());
+                                if (!alloc_asmb_slot(0, pil)) {
+                                    LLAMA_LOG_ERROR("%s: LLAMA_NC_LAYER_PREFILL failed to alloc asmb_buf for layer %d\n", __func__, pil);
+                                    lp_status = GGML_STATUS_ALLOC_FAILED;
+                                    break;
+                                }
                             }
                         }
 
@@ -3181,8 +3334,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                             lp.streams_out    = !is_last_slice ? streams_buf[c] : nullptr;
                             lp.streams_fp16   = nc_lp_fp16;
                             lp.pooled_il      = pil;
-                            lp.assemble_write = (c == 0);
-                            for (int fk = 0; fk < 3; ++fk) lp.asmb_buf[fk] = asmb_t[fk];
+                            lp.assemble_write = !use_lp_prefetch && (c == 0);
+                            for (int fk = 0; fk < 3; ++fk) lp.asmb_buf[fk] = asmb_t[cur_slot][fk];
 
                             auto * res_sc = process_ubatch(ub, nc_gtype, mctx.get(), lp_status, &lp, /*apply_mctx=*/ (s == 0));
                             if (!res_sc) {
@@ -3190,6 +3343,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                             }
                             if (is_last_slice && is_last_chunk) {
                                 last_res = res_sc;
+                            }
+                        }
+
+                        if (use_lp_prefetch && lp_status == GGML_STATUS_SUCCESS) {
+                            for (size_t d = 0; d < n_lp_devs; ++d) {
+                                fn_lp_dma_done(lp_dev_backends[d], cur_slot);
+                            }
+                            if (n_asmb_slots == 1 && s + 1 < slices.size()) {
+                                enqueue_slice_dma(s + 1, 0);
                             }
                         }
                     }
@@ -3213,8 +3375,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         }
                     }
 
+                    if (use_lp_prefetch) {
+                        for (size_t d = 0; d < n_lp_devs; ++d) {
+                            fn_lp_dma_sync(lp_dev_backends[d]);
+                        }
+                    }
                     ggml_backend_sched_synchronize(sched.get());
-                    asmb_buf_ptr.reset();
+                    asmb_buf_ptr[1].reset();
+                    asmb_buf_ptr[0].reset();
                     st_buf.reset();
                     gf_res_prev_active = nullptr;
 

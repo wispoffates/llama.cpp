@@ -467,6 +467,12 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
+    // p100-series: unwrap a meta-backed tensor into its per-device simple backends, data pointers, and expert strides (nb[2]).
+    // Returns number of simple devices (0 if not meta-backed or simple tensors unavailable).
+    GGML_API size_t ggml_backend_meta_get_simple_tensors(
+        ggml_backend_t meta_backend, const struct ggml_tensor * tensor,
+        ggml_backend_t * out_backends, void ** out_ptrs, size_t * out_nb2, size_t max_devs);
+
     //
     // Utils
     //

@@ -1127,6 +1127,15 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (hw_copy_stream != nullptr) {
         CUDA_CHECK(cudaStreamDestroy(hw_copy_stream));
     }
+    if (lp_copy_stream != nullptr) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaStreamSynchronize(lp_copy_stream));
+        for (int s = 0; s < 2; ++s) {
+            if (lp_free_ev[s]  != nullptr) CUDA_CHECK(cudaEventDestroy(lp_free_ev[s]));
+            if (lp_ready_ev[s] != nullptr) CUDA_CHECK(cudaEventDestroy(lp_ready_ev[s]));
+        }
+        CUDA_CHECK(cudaStreamDestroy(lp_copy_stream));
+    }
     if (lru_stream != nullptr) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaStreamSynchronize(lru_stream));
@@ -4876,6 +4885,24 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_hw_prefetch_wait") == 0) {
         return (void *) ggml_backend_cuda_hw_prefetch_wait;
+    }
+    if (strcmp(name, "ggml_backend_lp_dma_begin") == 0) {
+        return (void *) ggml_backend_cuda_lp_dma_begin;
+    }
+    if (strcmp(name, "ggml_backend_lp_dma_copy2d") == 0) {
+        return (void *) ggml_backend_cuda_lp_dma_copy2d;
+    }
+    if (strcmp(name, "ggml_backend_lp_dma_end") == 0) {
+        return (void *) ggml_backend_cuda_lp_dma_end;
+    }
+    if (strcmp(name, "ggml_backend_lp_dma_wait") == 0) {
+        return (void *) ggml_backend_cuda_lp_dma_wait;
+    }
+    if (strcmp(name, "ggml_backend_lp_dma_done") == 0) {
+        return (void *) ggml_backend_cuda_lp_dma_done;
+    }
+    if (strcmp(name, "ggml_backend_lp_dma_sync") == 0) {
+        return (void *) ggml_backend_cuda_lp_dma_sync;
     }
     if (strcmp(name, "ggml_backend_cuda_lend") == 0) {
         return (void *) ggml_backend_cuda_lend;

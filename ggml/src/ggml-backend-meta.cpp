@@ -3414,3 +3414,25 @@ ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, siz
     const ggml_backend_meta_context * backend_ctx = (const ggml_backend_meta_context *) meta_backend->context;
     return backend_ctx->backend_configs[index].backend;
 }
+
+size_t ggml_backend_meta_get_simple_tensors(
+        ggml_backend_t meta_backend, const struct ggml_tensor * tensor,
+        ggml_backend_t * out_backends, void ** out_ptrs, size_t * out_nb2, size_t max_devs) {
+    if (!ggml_backend_is_meta(meta_backend) || tensor == nullptr || tensor->buffer == nullptr || !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return 0;
+    }
+    const size_t n = ggml_backend_meta_n_backends(meta_backend);
+    if (n == 0 || n > max_devs || n != ggml_backend_meta_buffer_n_bufs(tensor->buffer)) {
+        return 0;
+    }
+    for (size_t j = 0; j < n; ++j) {
+        const ggml_tensor * st = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        if (st == nullptr || st->data == nullptr) {
+            return 0;
+        }
+        if (out_backends) out_backends[j] = ggml_backend_meta_simple_backend(meta_backend, j);
+        if (out_ptrs)     out_ptrs[j]     = st->data;
+        if (out_nb2)      out_nb2[j]      = st->nb[2];
+    }
+    return n;
+}

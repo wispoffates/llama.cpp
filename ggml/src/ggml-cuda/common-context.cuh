@@ -238,6 +238,11 @@ struct ggml_backend_cuda_context {
     cudaEvent_t  hw_ready_event = nullptr;
     bool         hw_prefetch_pending = false;
 
+    // p100-series (LP_PREFETCH): double-buffered async HtoD DMA stream for LLAMA_NC_LAYER_PREFILL
+    cudaStream_t lp_copy_stream   = nullptr;
+    cudaEvent_t  lp_free_ev[2]    = {};
+    cudaEvent_t  lp_ready_ev[2]   = {};
+
     // p100-series LRU fill overlap (GGML_CUDA_LRU_OVERLAP=1): the decode fill runs on a high-priority side stream; the expert
     // matvec computes the resident entries first, waits for lru_ovl_fill_event, then the filled ones
     cudaStream_t lru_ovl_stream = nullptr;
