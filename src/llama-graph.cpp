@@ -25,6 +25,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -2500,13 +2501,19 @@ ggml_tensor * llm_graph_context::build_ffn(
 //          dst = act(up_e x) [n_ff, n_used*n_tok], only the columns of skipped experts are written
 //   down : src = { h (the op above), ids, keep, weights [1, n_used, n_tok] F32, down_exps [n_ff, n_out, n_expert] }
 //          dst = sum over the skipped experts of weight * down_e h, [n_out, n_tok]
-// userdata = relu clamp (float *), activation = sqr(relu(clamp*tanh(x/clamp)))
+// activation = sqr(relu(clamp*tanh(x/clamp)))
+struct llama_moe_lru_host_params {
+    decltype(ggml_get_type_traits_cpu) * get_traits;
+    float relu_clamp;
+};
+
 static void llama_moe_lru_host_up(ggml_tensor * dst, int ith, int nth, void * userdata) {
     const ggml_tensor * x = dst->src[0], * ids = dst->src[1], * keep = dst->src[2], * up = dst->src[3];
-    const float   clamp  = *(const float *) userdata;
+    const auto * params = static_cast<const llama_moe_lru_host_params *>(userdata);
+    const float   clamp  = params->relu_clamp;
     const int64_t n_in   = x->ne[0], n_tok = x->ne[1], n_used = ids->ne[0], n_ff = dst->ne[0];
-    const auto *  traits = ggml_get_type_traits_cpu(up->type);
-    const auto    from_float = ggml_get_type_traits_cpu(traits->vec_dot_type)->from_float;
+    const auto *  traits = params->get_traits(up->type);
+    const auto    from_float = params->get_traits(traits->vec_dot_type)->from_float;
     const size_t  row_size = ggml_row_size(up->type, n_in);
     const int64_t r0 = n_ff*ith/nth, r1 = n_ff*(ith + 1)/nth;
     static thread_local std::vector<uint8_t> xq;
@@ -2537,11 +2544,12 @@ static void llama_moe_lru_host_up(ggml_tensor * dst, int ith, int nth, void * us
     }
 }
 
-static void llama_moe_lru_host_down(ggml_tensor * dst, int ith, int nth, void * /*userdata*/) {
+static void llama_moe_lru_host_down(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const auto * params = static_cast<const llama_moe_lru_host_params *>(userdata);
     const ggml_tensor * h = dst->src[0], * ids = dst->src[1], * keep = dst->src[2], * wts = dst->src[3], * down = dst->src[4];
     const int64_t n_ff = h->ne[0], n_used = ids->ne[0], n_out = dst->ne[0], n_tok = dst->ne[1];
-    const auto *  traits = ggml_get_type_traits_cpu(down->type);
-    const auto    from_float = ggml_get_type_traits_cpu(traits->vec_dot_type)->from_float;
+    const auto *  traits = params->get_traits(down->type);
+    const auto    from_float = params->get_traits(traits->vec_dot_type)->from_float;
     const size_t  row_size = ggml_row_size(down->type, n_ff);
     const int64_t r0 = n_out*ith/nth, r1 = n_out*(ith + 1)/nth;
     static thread_local std::vector<uint8_t> hq;
@@ -2847,8 +2855,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             static const bool host_on = [] { const char * e = getenv("LLAMA_MOE_LRU_HOST"); return e && atoi(e) != 0; }();
             static const bool devlayout = [] { const char * e = getenv("LLAMA_MOE_LRU_DOWN_DEVLAYOUT"); return e && atoi(e) != 0; }();
             if (host_on && !devlayout && !lru->is_exclusive() && type_op == LLM_FFN_RELU_SQR && !weight_before_ffn && gate_exps == nullptr) {
-                static float relu_clamp;
-                relu_clamp = hparams.relu_clamp;
+                // The CPU backend can be a loadable module. Resolve its entry point once for both graph nodes.
+                auto * dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                GGML_ASSERT(dev && "LLAMA_MOE_LRU_HOST requires the CPU backend");
+                auto * reg = ggml_backend_dev_backend_reg(dev);
+                auto * get_traits = (decltype(ggml_get_type_traits_cpu) *) ggml_backend_reg_get_proc_address(reg, "ggml_get_type_traits_cpu");
+                GGML_ASSERT(get_traits && "LLAMA_MOE_LRU_HOST requires CPU type traits");
+                auto * host_params = new (ggml_new_buffer(ctx0, sizeof(llama_moe_lru_host_params)))
+                    llama_moe_lru_host_params{get_traits, hparams.relu_clamp};
                 ggml_tensor * h_up   = lru->exps_get(il, llama_moe_lru::KIND_UP);
                 ggml_tensor * h_down = lru->exps_get(il, llama_moe_lru::KIND_DOWN);
                 ggml_tensor * h_ids  = ggml_cont(ctx0, selected_experts);
@@ -2857,10 +2871,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 ggml_tensor * h_w    = ggml_cont(ctx0, weights);
                 ggml_tensor * a_up[4] = { h_x, h_ids, h_keep, h_up };
                 ggml_tensor * hh = ggml_custom_4d(ctx0, GGML_TYPE_F32, h_up->ne[1], (int64_t) n_expert_used * n_tokens, 1, 1,
-                                                  a_up, 4, llama_moe_lru_host_up, GGML_N_TASKS_MAX, &relu_clamp);
+                                                  a_up, 4, llama_moe_lru_host_up, GGML_N_TASKS_MAX, host_params);
                 ggml_tensor * a_dn[5] = { hh, h_ids, h_keep, h_w, h_down };
                 lru_host_out = ggml_custom_4d(ctx0, GGML_TYPE_F32, h_down->ne[1], n_tokens, 1, 1,
-                                              a_dn, 5, llama_moe_lru_host_down, GGML_N_TASKS_MAX, nullptr);
+                                              a_dn, 5, llama_moe_lru_host_down, GGML_N_TASKS_MAX, host_params);
                 cb(lru_host_out, "ffn_moe_lru_host", il);
             }
             keep = ggml_reshape_3d(ctx0, ggml_cast(ctx0, keep, GGML_TYPE_F32), 1, n_expert_used, n_tokens);
