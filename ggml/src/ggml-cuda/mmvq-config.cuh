@@ -170,7 +170,7 @@ struct ggml_cuda_mmvq_config {
     if (type == (type_) && J == (J_) && k_mode == (k_mode_)) {                                                                  \
         static_assert((nthreads_)      % 32 == 0 && (nthreads_)      >= 32 && (nthreads_) <= 512, "bad nthreads");              \
         static_assert((occupancy_)     >= 1      && (occupancy_)     <=  8, "bad occupancy");                                   \
-        static_assert((I_)             >= 1      && (I_)             <=  8, "bad I");                                           \
+        static_assert((I_)             >= 1      && (I_)             <= 16, "bad I");                                           \
         static_assert((J_)             >= 1      && (J_)             <= MMVQ_MAX_BATCH_SIZE, "bad J");                          \
         static_assert((vdr_)           >= 1      && ((vdr_) & ((vdr_) - 1)) == 0 &&                                             \
             ggml_cuda_type_traits<(type_)>::qi % (vdr_) == 0 &&                                                                 \
