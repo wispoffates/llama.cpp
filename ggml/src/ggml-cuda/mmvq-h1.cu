@@ -297,7 +297,7 @@ static bool mmvq_h1_mt_tokens_ok(const ggml_type type, const int64_t ntok) {
         return true;
     }
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    return mmvq_h1_mt_on() && ntok <= MMVQ_MAX_BATCH_SIZE && ntok <= get_mmvq_mmid_max_batch(type, cc);
+    return mmvq_h1_mt_on() && ntok <= MMVQ_MAX_BATCH_SIZE && ntok <= ggml_cuda_mmvq_get_mmid_max_batch(type, cc);
 }
 
 // p100-series 10-06: gate + up + GLU for one column in one launch (gemma4's dense q4_0 FFN: Pascal fuses gate/up only through the

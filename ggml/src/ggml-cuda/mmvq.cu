@@ -17,9 +17,40 @@
 #include <cstdint>
 #include <type_traits>
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+#if defined(__CUDA_ARCH_LIST__) && __CUDA_ARCH_LIST__ == 600
 #define GGML_CUDA_MMVQ_PASCAL 1
 #endif
+
+static constexpr __host__ __device__ int get_block_byte_size(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q1_0:    return sizeof(block_q1_0);
+        case GGML_TYPE_Q2_0:    return sizeof(block_q2_0);
+        case GGML_TYPE_Q4_0:    return sizeof(block_q4_0);
+        case GGML_TYPE_Q4_1:    return sizeof(block_q4_1);
+        case GGML_TYPE_Q5_0:    return sizeof(block_q5_0);
+        case GGML_TYPE_Q5_1:    return sizeof(block_q5_1);
+        case GGML_TYPE_Q8_0:    return sizeof(block_q8_0);
+        case GGML_TYPE_MXFP4:   return sizeof(block_mxfp4);
+        case GGML_TYPE_NVFP4:   return sizeof(block_nvfp4);
+        case GGML_TYPE_Q2_K:    return sizeof(block_q2_K);
+        case GGML_TYPE_Q3_K:    return sizeof(block_q3_K);
+        case GGML_TYPE_Q4_K:    return sizeof(block_q4_K);
+        case GGML_TYPE_Q5_K:    return sizeof(block_q5_K);
+        case GGML_TYPE_Q6_K:    return sizeof(block_q6_K);
+        case GGML_TYPE_IQ2_XXS: return sizeof(block_iq2_xxs);
+        case GGML_TYPE_IQ2_XS:  return sizeof(block_iq2_xs);
+        case GGML_TYPE_IQ2_S:   return sizeof(block_iq2_s);
+        case GGML_TYPE_IQ3_XXS: return sizeof(block_iq3_xxs);
+        case GGML_TYPE_IQ1_S:   return sizeof(block_iq1_s);
+        case GGML_TYPE_IQ1_M:   return sizeof(block_iq1_m);
+        case GGML_TYPE_IQ4_NL:  return sizeof(block_iq4_nl);
+        case GGML_TYPE_IQ4_XS:  return sizeof(block_iq4_xs);
+        case GGML_TYPE_IQ3_S:   return sizeof(block_iq3_s);
+        case GGML_TYPE_TQ1_0:   return sizeof(block_tq1_0);
+        case GGML_TYPE_TQ2_0:   return sizeof(block_tq2_0);
+        default:                return 0;
+    }
+}
 // Per-architecture maximum batch size for which MMVQ should be used for MUL_MAT_ID.
 // Check https://github.com/ggml-org/llama.cpp/pull/20905#issuecomment-4145835627 for details
 int ggml_cuda_mmvq_get_mmid_max_batch(ggml_type type, int cc) {
@@ -822,7 +853,7 @@ static bool ggml_cuda_mmvq_has_fusion(const ggml_cuda_mm_fusion_args_device & fu
 // only, and a block covers RPB rows -> 4-8x the rows per warp, fewer blocks, more loads in flight. No fusion / fill-overlap support:
 // the dispatcher only routes plain MUL_MAT_ID here (the down projection). Opt-in: GGML_CUDA_MOE_SK=TPR:RPB[:1] (:1 = also 1 token).
 template <ggml_type type, int TPR, int RPB>
-__launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
+__launch_bounds__(ggml_cuda_mmvq_get_mmid_max_batch(type)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q_moe_sk(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
@@ -834,9 +865,10 @@ static __global__ void mul_mat_vec_q_moe_sk(
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     float         * GGML_CUDA_RESTRICT dst = dst_ptr;
 
+    constexpr ggml_cuda_mmvq_config sk_cfg = ggml_cuda_mmvq_get_config_moe(type, 1, GGML_CUDA_MMVQ_K_DEFAULT);
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
-    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int vdr = sk_cfg.vdr;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int G   = warp_size / TPR;              // row groups per warp
     constexpr int RPG = RPB / G;                      // rows per group
@@ -844,7 +876,7 @@ static __global__ void mul_mat_vec_q_moe_sk(
     constexpr int blocks_per_iter = TPR / lanes_per_blk;
     static_assert(TPR <= warp_size && warp_size % TPR == 0 && RPB % G == 0 && RPG >= 1, "bad short-K MoE geometry");
     static_assert(TPR % lanes_per_blk == 0, "TPR must hold whole blocks");
-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    constexpr ggml_cuda_mmvq_vec_dot_t vec_dot_q_cuda = sk_cfg.get_vec_dot();
 
     const uint32_t token_idx = threadIdx.y;
     if (token_idx >= ncols_dst) {
@@ -1315,7 +1347,7 @@ static void ggml_cuda_mmvq_group_launch(
         // x, dst and their strides come from args, a group has no ids, fusion, channels or samples
         const uint3 one = init_fastdiv_values(1);
         ggml_cuda_kernel_launch(ggml_cuda_mmvq_kernel<type, c_ncols_dst, false, k_mode, ggml_cuda_mmvq_group_args>, launch_params,
-            nullptr, vy, nullptr, ggml_cuda_mm_fusion_args_device{}, nullptr, GGML_TYPE_F32, (uint32_t) ncols_x, 0u, one, 0u, (uint32_t) stride_col_y, 0u,
+            nullptr, vy, nullptr, ggml_cuda_mm_fusion_args_device{}, nullptr, GGML_TYPE_F32, (uint32_t) ncols_x, one, 0u, 0u, (uint32_t) stride_col_y, 0u,
             one, 0u, 0u, 0u, one, 0u, 0u, 0u, 0u, args);
     } else {
         GGML_UNUSED_VARS(args, vy, ncols_x, stride_col_y, cc, warp_size, stream);
