@@ -90,7 +90,7 @@ static __device__ __forceinline__ float ar_ll_get(const uint2 * p, const int tok
 // KLD gemma4 16-chunk +6 % on average over -ub 512 / 1024 / 1536 (inside the batching noise), ornith even, qwen36 better, Swift / glimmer
 // bit-identical (their q6_K prefill matmuls already produce fp16 values, which the scaled wire carries exactly).
 static int ar_wire() {
-    static const int w = [] { const char * e = getenv("GGML_CUDA_AR_WIRE"); return e ? std::max(0, std::min(2, atoi(e))) : 2; }();
+    static const int w = [] { const char * e = getenv("GGML_CUDA_AR_WIRE"); return e ? std::max(0, std::min(3, atoi(e))) : 2; }();
     return w;
 }
 // p100-series 12-02 (ARW1): reductions above this many bytes take the 16-bit wire; GGML_CUDA_AR_WIRE_MIN lowers it (bytes, 0 .. 1 MiB;
@@ -127,6 +127,10 @@ static __device__ __forceinline__ void ar_f16_scale(const float m, float & inv, 
 // 16-bit values at the start of the slot, the fp32 scales (WIRE 2) after them
 static __host__ __device__ __forceinline__ size_t ar_wire_scales_off(const int64_t n) {
     return ((size_t) n*2 + 255) & ~(size_t) 255;
+}
+// 8-bit values at the start of the slot, the fp32 signed scales (WIRE 3: 1 per 16 elems) after them
+static __host__ __device__ __forceinline__ size_t ar_wire_i8_scales_off(const int64_t n) {
+    return ((size_t) n + 255) & ~(size_t) 255;
 }
 
 struct ar_prof_meta { uint32_t token; uint8_t kind; int32_t n; int32_t nrows; };
@@ -502,6 +506,122 @@ static __global__ void __launch_bounds__(256) ggml_cuda_ar_rank_wire_kernel(floa
     }
 }
 
+// WIRE 3: adaptive linear/sqrt INT8 wire (10 bits/elem: 16x int8 + 1 fp32 signed scale per 16 elems).
+// Sign bit of the scale selects mode (0 = linear scale = max/127; 1 = sqrt companding with -max) at 0 extra wire bytes.
+// Keeps ranks=identical symmetry by storing the quantized local partial back to d4[i] before adding the decoded peer partial.
+static __device__ __forceinline__ int8_t ar_i8_quant_lin(const float x, const float inv) {
+    const float q = rintf(x * inv);
+    return (int8_t) max(-127, min(127, (int) q));
+}
+static __device__ __forceinline__ int8_t ar_i8_quant_sqrt(const float x, const float inv_m) {
+    const float y = copysignf(sqrtf(fabsf(x) * inv_m), x);
+    const float q = rintf(y * 127.0f);
+    return (int8_t) max(-127, min(127, (int) q));
+}
+static __device__ __forceinline__ float ar_i8_dequant_sqrt(const int8_t q, const float m) {
+    const float t = (float) q * (1.0f / 127.0f);
+    return copysignf(t * t * m, t);
+}
+
+static __global__ void __launch_bounds__(256) ggml_cuda_ar_rank_wire_i8_kernel(float * data, const int n, char * __restrict__ wire_out,
+        const char * __restrict__ wire_in, int * signal_out, const int * signal_in, const int token) {
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int n4  = n / 4;
+    const int gnt = gridDim.x * blockDim.x;
+    float4   * d4    = (float4 *) data;
+    uint32_t * w_out = (uint32_t *) wire_out;
+    const uint32_t * w_in = (const uint32_t *) wire_in;
+    float * s_out = (float *) (wire_out + ar_wire_i8_scales_off(n));
+    const float * s_in = (const float *) (wire_in + ar_wire_i8_scales_off(n));
+
+    // phase 1: 4 threads x float4 = 16 elements per adaptive block (no SMEM, no __syncthreads)
+    for (int base = bid*blockDim.x; base < n4; base += gnt) {
+        const int i = base + tid;
+        const float4 v = i < n4 ? d4[i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float ax = fabsf(v.x), ay = fabsf(v.y), az = fabsf(v.z), aw = fabsf(v.w);
+        float m = fmaxf(fmaxf(ax, ay), fmaxf(az, aw));
+        float s = (ax + ay) + (az + aw);
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+        s += __shfl_xor_sync(0xffffffffu, s, 1);
+        s += __shfl_xor_sync(0xffffffffu, s, 2);
+
+        const bool use_sqrt = (m > 0.0f) && (m * 4.0f > s);
+        int8_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+        float4 vh = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float sc_wire = 0.0f;
+        if (m > 0.0f) {
+            if (use_sqrt) {
+                const float inv_m = 1.0f / m;
+                q0 = ar_i8_quant_sqrt(v.x, inv_m);
+                q1 = ar_i8_quant_sqrt(v.y, inv_m);
+                q2 = ar_i8_quant_sqrt(v.z, inv_m);
+                q3 = ar_i8_quant_sqrt(v.w, inv_m);
+                vh = make_float4(ar_i8_dequant_sqrt(q0, m), ar_i8_dequant_sqrt(q1, m),
+                                 ar_i8_dequant_sqrt(q2, m), ar_i8_dequant_sqrt(q3, m));
+                sc_wire = -m;
+            } else {
+                const float inv = 127.0f / m;
+                const float sc  = m * (1.0f / 127.0f);
+                q0 = ar_i8_quant_lin(v.x, inv);
+                q1 = ar_i8_quant_lin(v.y, inv);
+                q2 = ar_i8_quant_lin(v.z, inv);
+                q3 = ar_i8_quant_lin(v.w, inv);
+                vh = make_float4((float) q0 * sc, (float) q1 * sc, (float) q2 * sc, (float) q3 * sc);
+                sc_wire = sc;
+            }
+        }
+        if (i < n4) {
+            const uint32_t w = ((uint32_t) (uint8_t) q0)       |
+                               ((uint32_t) (uint8_t) q1 << 8)  |
+                               ((uint32_t) (uint8_t) q2 << 16) |
+                               ((uint32_t) (uint8_t) q3 << 24);
+            w_out[i] = w;
+            d4[i]    = vh;
+            if ((tid & 3) == 0) {
+                s_out[i >> 2] = sc_wire;
+            }
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    // phase 2: per-block handshake
+    if (tid == 0) {
+        *(volatile int *) (signal_out + bid * (AR_RANK_STRIDE / sizeof(int))) = token;
+        __threadfence_system();
+        const volatile int * in = (const volatile int *) (signal_in + bid * (AR_RANK_STRIDE / sizeof(int)));
+        while (*in != token) {
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    // phase 3: rounded mine (in place) + decoded peer
+    for (int base = bid*blockDim.x; base < n4; base += gnt) {
+        const int i = base + tid;
+        if (i >= n4) {
+            continue;
+        }
+        const uint32_t w  = __ldcg(w_in + i);
+        const float    sc = __ldcg(s_in + (i >> 2));
+        const int8_t q0 = (int8_t) (w & 0xFFu);
+        const int8_t q1 = (int8_t) ((w >> 8) & 0xFFu);
+        const int8_t q2 = (int8_t) ((w >> 16) & 0xFFu);
+        const int8_t q3 = (int8_t) ((w >> 24) & 0xFFu);
+        float4 o;
+        if (sc < 0.0f) {
+            const float m = -sc;
+            o = make_float4(ar_i8_dequant_sqrt(q0, m), ar_i8_dequant_sqrt(q1, m),
+                            ar_i8_dequant_sqrt(q2, m), ar_i8_dequant_sqrt(q3, m));
+        } else {
+            o = make_float4((float) q0 * sc, (float) q1 * sc, (float) q2 * sc, (float) q3 * sc);
+        }
+        float4 v = d4[i];
+        v.x += o.x; v.y += o.y; v.z += o.z; v.w += o.w;
+        d4[i] = v;
+    }
+}
+
 static bool ar_ll_enabled() {
     static const bool on = [] {
         const char * e = getenv("GGML_CUDA_AR_LL");
@@ -677,6 +797,9 @@ void ggml_cuda_ar_rank_reduce(ggml_cuda_ar_rank_ctx * c, int rank, cudaStream_t 
             ar_wire_scales_off(n) + (size_t) ((n4 + AR_RANK_THREADS - 1) / AR_RANK_THREADS) * sizeof(float) <= c->slot_bytes) {
         if (ar_wire() == 1) {
             ggml_cuda_ar_rank_wire_kernel<1><<<nb, AR_RANK_THREADS, 0, stream>>>((float *) t->data, n, (char *) wire_out, (const char *) wire_in,
+                                                                                 signal_out, signal_in, (int) token);
+        } else if (ar_wire() == 3) {
+            ggml_cuda_ar_rank_wire_i8_kernel<<<nb, AR_RANK_THREADS, 0, stream>>>((float *) t->data, n, (char *) wire_out, (const char *) wire_in,
                                                                                  signal_out, signal_in, (int) token);
         } else {
             ggml_cuda_ar_rank_wire_kernel<2><<<nb, AR_RANK_THREADS, 0, stream>>>((float *) t->data, n, (char *) wire_out, (const char *) wire_in,
