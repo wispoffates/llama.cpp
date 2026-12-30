@@ -3060,7 +3060,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         for (size_t c = 0; c < n_ub; ++c) {
             mctx->seek_ubatch(c);
             const auto & ub = mctx->get_ubatch();
-            if (ub.n_seqs != 1 || (c == 0 && ub.n_tokens < 512)) {
+            if (ub.n_seqs != 1 || (c == 0 && ub.n_tokens < 256)) {
                 lp_ok = false;
                 break;
             }
