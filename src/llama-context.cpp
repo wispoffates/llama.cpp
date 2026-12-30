@@ -2416,7 +2416,7 @@ llm_graph_result * llama_context::process_ubatch(
         n_prev = ubatch.n_tokens;
     }
     if (lru && lru->lend_enabled() && gtype == ctx_type_to_graph_type(cparams.ctx_type)) {
-        const bool want = (int) ubatch.n_tokens > lru->lend_min();
+        const bool want = (nc_lp != nullptr) || (int) ubatch.n_tokens > lru->lend_min();
         if (want != lru->lent()) {
             static const bool lend_log = [] { const char * e = getenv("GGML_CUDA_LEND_LOG"); return e != nullptr && atoi(e) != 0; }();
             const int64_t t0 = ggml_time_us();
