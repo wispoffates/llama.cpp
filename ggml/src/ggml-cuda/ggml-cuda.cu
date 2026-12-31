@@ -213,11 +213,6 @@ static bool ggml_cuda_register_host_enabled() {
     return enabled;
 }
 
-static bool ggml_cuda_fusion_disabled() {
-    static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSION");
-    return disabled;
-}
-
 static bool ggml_cuda_p2p_enabled() {
     static const bool enabled = ggml_cuda_env_set("GGML_CUDA_P2P");
     return enabled;
@@ -2873,12 +2868,15 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
-    bool res = false;
-
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
-    if (cgraph->uid != 0 &&
+    const bool disable_fusion = ggml_cuda_fusion_disabled(cuda_ctx->device);
+    const bool fusion_changed = graph->disable_fusion != disable_fusion;
+    graph->disable_fusion = disable_fusion;
+    bool res = fusion_changed;
+
+    if (!fusion_changed && cgraph->uid != 0 &&
         cgraph->uid == graph->uid) {
         if (ggml_cuda_graph_debug_enabled()) {
             GGML_LOG_DEBUG("CUDA Graph id %zu reused\n", cgraph->uid);
@@ -3215,7 +3213,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // graph keeps its signature (GGML_CUDA_FUSE_NEGCACHE=0 disables; re-learnt every 256 evaluations). Skipping a
                 // fusion is always valid, so a stale entry can only cost speed.
                 int nodes_to_skip = 0;
-                if (!ggml_cuda_fusion_disabled()) {
+                if (!ggml_cuda_fusion_disabled(cuda_ctx->device)) {
                     uint8_t * neg = ggml_cuda_fuse_negcache(cuda_ctx, cgraph, i);
                     if (neg == nullptr || *neg == 0) {
                         nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
@@ -3404,7 +3402,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    if (graph->is_enabled() && !ggml_cuda_fusion_stats_enabled(cuda_ctx->device)) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
@@ -3502,7 +3500,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
     ggml_cuda_internal_async_reorder(cgraph);
 
-    if (!ggml_cuda_fusion_disabled()) {
+    if (!ggml_cuda_fusion_disabled(cuda_ctx->device)) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
@@ -3515,7 +3513,8 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
 #ifdef USE_CUDA_GRAPH
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
-    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key) &&
+                                !ggml_cuda_fusion_stats_enabled(cuda_ctx->device);
 #else
     const bool use_cuda_graph = false;
     GGML_UNUSED(cuda_ctx);
@@ -3755,12 +3754,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 static void ggml_backend_cuda_graph_optimize_mmvq_groups(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     // without the interleave the reorder runs first, so the deps pass and the convert scratch lifetimes see the final order
-    if (!ggml_cuda_fusion_disabled() && !ggml_cuda_graph_opt_enabled()) {
+    if (!ggml_cuda_fusion_disabled(cuda_ctx->device) && !ggml_cuda_graph_opt_enabled()) {
         ggml_cuda_fusion_reorder_mul_mat_vec_q(cuda_ctx, cgraph);
     }
     ggml_backend_cuda_graph_optimize(backend, cgraph, params);
     // with GGML_CUDA_GRAPH_OPT=1 (no convert scratch) the reorder runs after the interleave, and only if it added no concurrent events
-    if (!ggml_cuda_fusion_disabled() && ggml_cuda_graph_opt_enabled() && cuda_ctx->stream_context().concurrent_events.empty() &&
+    if (!ggml_cuda_fusion_disabled(cuda_ctx->device) && ggml_cuda_graph_opt_enabled() && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_fusion_reorder_mul_mat_vec_q(cuda_ctx, cgraph)) {
         // the reorder can make other fusions adjacent, add their alloc deps for the new order (deps may repeat a tensor)
         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
@@ -4158,7 +4157,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 const bool fp8_id_mmvf = op->op == GGML_OP_MUL_MAT_ID &&
                     a->type == GGML_TYPE_F8_E4M3 && (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_BF16) &&
                     (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16) &&
-                    ggml_cuda_should_use_mmvf(a, b->type, op->type, cc_dev, ggml_cuda_info().devices[dev_ctx->device].warp_size, b->ne[2],
+                    ggml_cuda_should_use_mmvf(a, b, op->type, cc_dev, ggml_cuda_info().devices[dev_ctx->device].warp_size, b->ne[2],
                         /*mul_mat_id =*/ true);
                 if (prec_src1 == GGML_PREC_F32 && !fp8_id_mmvf && (op->op == GGML_OP_MUL_MAT_ID || !f32_src1_ok || a->type != GGML_TYPE_F32)) {
                     return false;
@@ -4780,7 +4779,6 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
-
 // p100-series (P3): mark end of previous split on compute stream BEFORE launching current split
 static void ggml_backend_cuda_hw_prefetch_mark(ggml_backend_t backend) {
     if (!ggml_backend_is_cuda(backend)) {
@@ -4836,10 +4834,45 @@ static void ggml_backend_cuda_hw_prefetch_wait(ggml_backend_t backend) {
 
 #include "ggml-cuda-p100-api.cuh"
 
+static void * ggml_backend_cuda_fusion_get(ggml_backend_dev_t dev) {
+    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+    return ggml_cuda_fusion_info_get(dev_ctx->device);
+}
+
+static void ggml_backend_cuda_fusion_stats_init(void * finfo) {
+    ggml_cuda_fusion_info_stats_init((struct ggml_cuda_fusion_info *) finfo);
+}
+
+static void ggml_backend_cuda_fusion_stats_reset(void * finfo) {
+    ggml_cuda_fusion_info_stats_reset((struct ggml_cuda_fusion_info *) finfo);
+}
+
+static int ggml_backend_cuda_fusion_stats_get(void * finfo, const char ** labels, uint64_t * counts, int n) {
+    return ggml_cuda_fusion_info_stats_get((struct ggml_cuda_fusion_info *) finfo, labels, counts, n);
+}
+
+static void ggml_backend_cuda_fusion_set_enabled(void * finfo, bool enabled) {
+    ggml_cuda_fusion_info_set_enabled((struct ggml_cuda_fusion_info *) finfo, enabled);
+}
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_graph_alloc_deps") == 0) {   // p100-series: called by the meta backend's graph_optimize
         return (void *)ggml_backend_cuda_graph_alloc_deps;
+    }
+    if (strcmp(name, "ggml_backend_fusion_get") == 0) {
+        return (void *) ggml_backend_cuda_fusion_get;
+    }
+    if (strcmp(name, "ggml_backend_fusion_stats_init") == 0) {
+        return (void *) ggml_backend_cuda_fusion_stats_init;
+    }
+    if (strcmp(name, "ggml_backend_fusion_stats_reset") == 0) {
+        return (void *) ggml_backend_cuda_fusion_stats_reset;
+    }
+    if (strcmp(name, "ggml_backend_fusion_stats_get") == 0) {
+        return (void *) ggml_backend_cuda_fusion_stats_get;
+    }
+    if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
+        return (void *) ggml_backend_cuda_fusion_set_enabled;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
