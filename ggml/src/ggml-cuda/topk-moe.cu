@@ -16,6 +16,9 @@ struct topk_moe_config {
     int   n_groups;
     int   n_group_used;
     float norm_bias;
+    float prune_thresh;
+    int   prune_min_k;
+    bool  prune_renorm;
 };
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
@@ -352,6 +355,49 @@ __global__ void topk_moe_cuda(const float *         logits,
         softmax_warp_inplace<experts_per_thread, true>(output_weights, n_expert_used, threadIdx.x);
     }
 
+    // p100-series: opt-in dynamic MoE expert pruning (GGML_CUDA_MOE_PRUNE_THRESH > 0).
+    // Drops tail experts (idx >= prune_min_k) whose share of selected weight < prune_thresh,
+    // emitting id = -1 (skipped by mmvq/mmq/mmid/lru) and optionally renormalizing kept weights.
+    if (config.prune_thresh > 0.0f) {
+        __syncwarp();
+        float orig_sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < experts_per_thread; i++) {
+            const int idx = i * warp_size + threadIdx.x;
+            if (idx < n_expert_used) {
+                orig_sum += output_weights[i];
+            }
+        }
+        orig_sum = warp_reduce_sum<warp_size>(orig_sum);
+        const float cutoff = config.prune_thresh * orig_sum;
+        float kept_sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < experts_per_thread; i++) {
+            const int idx = i * warp_size + threadIdx.x;
+            if (idx < n_expert_used) {
+                if (idx >= config.prune_min_k && output_weights[i] < cutoff) {
+                    output_weights[i] = 0.0f;
+                    ids[idx]          = -1;
+                } else {
+                    kept_sum += output_weights[i];
+                }
+            }
+        }
+        if (config.prune_renorm) {
+            kept_sum = warp_reduce_sum<warp_size>(kept_sum);
+            if (kept_sum > 0.0f) {
+                const float renorm = orig_sum / kept_sum;
+#pragma unroll
+                for (int i = 0; i < experts_per_thread; i++) {
+                    const int idx = i * warp_size + threadIdx.x;
+                    if (idx < n_expert_used) {
+                        output_weights[i] *= renorm;
+                    }
+                }
+            }
+        }
+    }
+
 #pragma unroll
     for (int i = 0; i < experts_per_thread; i++) {
         const int idx = i * warp_size + threadIdx.x;
@@ -493,6 +539,23 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
         clamp_val = ggml_get_op_params_f32(denom, 0);
     }
 
+    static const float prune_thresh = [] {
+        const char * e = getenv("GGML_CUDA_MOE_PRUNE_THRESH");
+        return e ? strtof(e, nullptr) : 0.0f;
+    }();
+    static const int prune_min_k = [] {
+        const char * e = getenv("GGML_CUDA_MOE_PRUNE_MIN_K");
+        return e ? atoi(e) : 2;
+    }();
+    static const bool prune_renorm = [] {
+        const char * e = getenv("GGML_CUDA_MOE_PRUNE_RENORM");
+        return !(e && atoi(e) == 0);
+    }();
+    static const int prune_max_rows = [] {
+        const char * e = getenv("GGML_CUDA_MOE_PRUNE_MAX_ROWS");
+        return e ? atoi(e) : 0;
+    }();
+
     topk_moe_config config;
     config.use_sigmoid       = args.sigmoid;
     config.use_sqrt_softplus = args.sqrt_softplus;
@@ -501,6 +564,9 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
     config.norm_bias         = norm_bias;
+    config.prune_thresh      = (prune_thresh > 0.0f && (prune_max_rows <= 0 || n_rows <= prune_max_rows)) ? prune_thresh : 0.0f;
+    config.prune_min_k       = prune_min_k;
+    config.prune_renorm      = prune_renorm;
 
 #define TOPK_MOE_LAUNCH(B, G) launch_topk_moe_cuda<B, G>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, \
                                                            clamp_val, scale_val, config)
