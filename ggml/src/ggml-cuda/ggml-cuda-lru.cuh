@@ -54,7 +54,10 @@ static __global__ void k_lru_decide(
     for (int i = lane; i < n_total; i += WARP_SIZE) {
         const int32_t e = ids[(i / n_used) * ids_stride + i % n_used];
         if (keep) keep[i] = 1;
-        if (e < 0 || e >= n_expert) continue;
+        if (e < 0 || e >= n_expert) {
+            slot_ids[i] = -1;
+            continue;
+        }
         const int32_t s = owner[e];
         slot_ids[i] = s;
         if (s >= 0) last_use[s] = t0;
