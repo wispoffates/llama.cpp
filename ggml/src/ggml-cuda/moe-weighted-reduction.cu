@@ -1,3 +1,4 @@
+#include <cstdint>
 #include "common-context.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "convert.cuh"
@@ -100,6 +101,61 @@ static __global__ void __launch_bounds__(1024) moe_weighted_reduction_f32_1tok(c
     }
 }
 
+template <typename T> struct alignas(16) moe_vec {
+    static constexpr int n = 16 / sizeof(T);
+    T v[n];
+};
+
+// 16-byte vector path (#36363, preserving p100-series ids + explicit rounding for bit-exactness with scalar path).
+template <bool has_scale, typename T>
+static __global__ void moe_weighted_reduction_vec(const T *       __restrict__ experts,
+                                                  const float *   __restrict__ expert_scale,
+                                                  const int32_t * __restrict__ ids,
+                                                  const float *   __restrict__ weights,
+                                                  T *             __restrict__ dst,
+                                                  const int64_t   n_embd,
+                                                  const int       n_expert_used) {
+    constexpr int V       = moe_vec<T>::n;
+    const int64_t token   = blockIdx.x;
+    const int64_t vec_col = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    if (vec_col * V >= n_embd) {
+        return;
+    }
+
+    const uint64_t   first_row   = (uint64_t) token * n_expert_used;
+    const float      first_scale = !has_scale ? 1.0f : ids == nullptr ? expert_scale[first_row] :
+                                   ids[first_row] < 0 ? 1.0f : expert_scale[ids[first_row]];
+    const float      first_w     = weights[first_row];
+
+    const moe_vec<T> e0 = ((const moe_vec<T> *) (experts + first_row * n_embd))[vec_col];
+    float sum[V];
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+        const float x = ggml_cuda_cast<float>(e0.v[j]);
+        sum[j] = __fmul_rn(has_scale ? __fmul_rn(x, first_scale) : x, first_w);
+    }
+
+    for (int expert = 1; expert < n_expert_used; ++expert) {
+        const uint64_t   row   = first_row + expert;
+        const float      scale = !has_scale ? 1.0f : ids == nullptr ? expert_scale[row] :
+                                 ids[row] < 0 ? 1.0f : expert_scale[ids[row]];
+        const float      w     = weights[row];
+        const moe_vec<T> e     = ((const moe_vec<T> *) (experts + row * n_embd))[vec_col];
+#pragma unroll
+        for (int j = 0; j < V; ++j) {
+            const float x = ggml_cuda_cast<float>(e.v[j]);
+            sum[j] = __fadd_rn(sum[j], __fmul_rn(has_scale ? __fmul_rn(x, scale) : x, w));
+        }
+    }
+
+    moe_vec<T> out;
+#pragma unroll
+    for (int j = 0; j < V; ++j) {
+        out.v[j] = ggml_cuda_cast<T>(sum[j]);
+    }
+    ((moe_vec<T> *) (dst + token * n_embd))[vec_col] = out;
+}
+
 template <typename T>
 static void launch_moe_weighted_reduction(const T *     experts,
                                           const float * expert_scale,
@@ -125,6 +181,20 @@ static void launch_moe_weighted_reduction(const T *     experts,
             }
             return;
         }
+    }
+    constexpr int V = moe_vec<T>::n;
+    if (n_tokens >= 32 && n_embd % V == 0 && (uintptr_t) experts % 16 == 0 && (uintptr_t) dst % 16 == 0) {
+        const int64_t nv      = n_embd / V;
+        const int     threads = n_tokens < 256 ? 64 : 256;
+        const dim3    blocks(n_tokens, (nv + threads - 1) / threads, 1);
+        if (expert_scale != nullptr) {
+            moe_weighted_reduction_vec<true, T>
+                <<<blocks, threads, 0, stream>>>(experts, expert_scale, ids, weights, dst, n_embd, n_expert_used);
+        } else {
+            moe_weighted_reduction_vec<false, T>
+                <<<blocks, threads, 0, stream>>>(experts, nullptr, ids, weights, dst, n_embd, n_expert_used);
+        }
+        return;
     }
     constexpr int threads = 256;
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
