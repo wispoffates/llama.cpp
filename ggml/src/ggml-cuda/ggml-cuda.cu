@@ -3484,7 +3484,7 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 // and the deferred expert GLU's
 // (the other CUDA dependencies stay as they were: none under the meta backend)
 static void ggml_backend_cuda_graph_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
-    if (!ggml_cuda_fusion_disabled()) {
+    if (!ggml_cuda_fusion_disabled(0)) {
         ggml_cuda_hc_fold_alloc_deps(cgraph, params);
         ggml_cuda_mmvq_h1s_glu_alloc_deps(cgraph, params);
     }
