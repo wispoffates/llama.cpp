@@ -39,6 +39,8 @@ int main(int argc, char ** argv) {
         params.cache_type_v = GGML_TYPE_F32;
     }
     params.cache_type_k_idx = GGML_TYPE_COUNT;
+    params.cache_type_k_swa = GGML_TYPE_COUNT;
+    params.cache_type_v_swa = GGML_TYPE_COUNT;
 
     llama_backend_init();
     llama_numa_init(params.numa);

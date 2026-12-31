@@ -488,6 +488,8 @@ llama_memory_i * llama_model_hy_v4_flash::create_memory(const llama_memory_param
             params.type_k,
             params.type_v,
             params.type_k_idx,
+            params.type_k_swa,
+            params.type_v_swa,
             !cparams.flash_attn,
             cparams.offload_kqv,
             params.swa_full,

@@ -256,7 +256,8 @@ llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params & 
 
     if (arch == LLM_ARCH_GLM_LOOP) {
         return new llama_kv_cache_dsa_iswa(
-                *this, params.no_alloc, params.type_k, params.type_v, params.type_k_idx, !cparams.flash_attn,
+                *this, params.no_alloc, params.type_k, params.type_v, params.type_k_idx,
+                params.type_k_swa, params.type_v_swa, !cparams.flash_attn,
                 cparams.offload_kqv, params.swa_full, cparams.kv_unified,
                 cparams.n_ctx_seq, cparams.n_seq_max, cparams.n_ubatch,
                 filter_mla, filter_lid, nullptr,

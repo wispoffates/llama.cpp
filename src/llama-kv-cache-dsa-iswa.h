@@ -18,6 +18,8 @@ public:
                     ggml_type   type_k,
                     ggml_type   type_v,
                     ggml_type   type_k_idx,
+                    ggml_type   type_k_swa,
+                    ggml_type   type_v_swa,
                          bool   v_trans,
                          bool   offload,
                          bool   swa_full,
