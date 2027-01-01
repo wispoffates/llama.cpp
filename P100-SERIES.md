@@ -14,12 +14,9 @@ Numbers for every step of the stack (speed, accuracy, serving, Flash-Next): [doc
 - **Decode matvecs for sm_60**: staged / cached activations, fp16 matvecs for Q4_0 / Q8_0 / Q4_K / Q5_K / Q6_K (one column and the
   2..8-column speculative-verify widths), short-K and long-K 16-bit matvecs, a fused Pascal tile GEMM for 9..80-column verify batches
   and MoE prefill (Q2_0 / IQ2 / IQ1_M / K-quants), gate/up/GLU fusion.
-- **Two-GPU tensor split**: one host thread per device, an in-kernel P2P AllReduce (LL protocol for decode-size reductions) that
-  also computes the following RMS norm, tied-output splitting.
-- **MoE expert cache for models larger than VRAM**: experts in pinned host RAM with an LRU cache per GPU (lich-77's base), prefill
-  through the cache pools, exclusive cache, copy-engine assembly, profile-warm start, per-layer slot budgets (`LLAMA_MOE_LRU_SLOTS`).
-- **Qwen 3.8 Flash-Next (qwen4exp) on Pascal**: sparse (gathered) flash attention in the tile kernel for QSA layers, reduced-vocab
-  MTP draft heads (d2t), topk-moe for pruned expert counts.
+- **Two-GPU tensor split**: one host thread per device, an in-kernel P2P AllReduce (LL protocol for decode-size reductions, plus opt-in adaptive linear/`sqrt` INT8 wire `GGML_CUDA_AR_WIRE=3`) that also computes the following RMS norm, tied-output splitting.
+- **MoE expert cache for models larger than VRAM**: experts in pinned host RAM with an LRU cache per GPU (lich-77's base), prefill through the cache pools, exclusive cache, copy-engine assembly, profile-warm start, per-layer slot budgets (`LLAMA_MOE_LRU_SLOTS`), discard-mode VRAM lending (`LLAMA_MOE_LRU_LEND_DISCARD=1`), layer-by-layer multi-chunk prefill with double-buffered async HtoD DMA prefetch (`LLAMA_NC_LAYER_PREFILL=1`, `LLAMA_NC_LP_PREFETCH=1`), and opt-in dynamic MoE expert pruning (`GGML_CUDA_MOE_PRUNE_THRESH`).
+- **Pascal `HFMA2` attention & sparse models (Qwen 4 / NemoChonk-Nano / Flash-Next)**: native `__hfma2` `fattn-tile` & `lightning-indexer`, sparse (gathered) flash attention in the tile kernel for QSA layers, folded reduced-vocab MTP draft heads (`LLAMA_MTP_FOLD=1`), and `topk-moe` for pruned expert counts.
 - **Fixes**: NaN-safe flash-attention masking, recurrent-state clear with fill, several sm_60 bounds fixes.
 
 Most switches are environment variables (`GGML_CUDA_*`, `GGML_META_*`, `LLAMA_MOE_*`) documented in the commit that adds them.
