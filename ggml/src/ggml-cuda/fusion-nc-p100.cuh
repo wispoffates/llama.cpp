@@ -325,7 +325,8 @@ static bool ggml_cuda_nc_mmg_candidate(const ggml_tensor * node, const ggml_tens
         return false;
     }
     const ggml_tensor * w = node->src[0];
-    return (w->type == GGML_TYPE_Q3_K || w->type == GGML_TYPE_Q4_K) && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == src1->ne[0] &&
+    return (w->type == GGML_TYPE_Q3_K || w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K ||
+            w->type == GGML_TYPE_Q6_K || w->type == GGML_TYPE_Q8_0) && w->ne[2] == 1 && w->ne[3] == 1 && w->ne[0] == src1->ne[0] &&
            node->ne[0] == w->ne[1] && node->ne[1] == 1 && node->ne[2] == 1 && node->ne[3] == 1;
 }
 static constexpr int GGML_CUDA_NC_MMG_MAX = 8;
@@ -403,7 +404,7 @@ static int ggml_cuda_try_nc_mm_group(ggml_backend_cuda_context * cuda_ctx, const
         }
     }
     const uint32_t taken = ggml_cuda_gp100_mmvq_multi(*cuda_ctx, mm, dstp, n);
-    if (taken == 0) {
+    if (taken == 0 && extra == 0) {
         return 0;
     }
     for (int m = 0; m < n; ++m) {

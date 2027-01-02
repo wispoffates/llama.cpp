@@ -623,7 +623,7 @@ static __device__ __forceinline__ float gp100_s8_f(const uint32_t w, const int s
 template <int R, bool GLU, int GS = 4, bool DIRECT = false>
 static __device__ __forceinline__ void gp100_mmvq_q6_K_impl(
         const void * __restrict__ vW, const void * __restrict__ vG, const half * __restrict__ y, const float2 * __restrict__ ys, const float * __restrict__ s16,
-        float * __restrict__ dst, const int nrows, const int nsb, const int stride_row) {
+        float * __restrict__ dst, const int nrows, const int nsb, const int stride_row, const int bx0 = 0) {
 #if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
     static_assert(GS == 4 || GS == 2 || GS == 1, "GS must divide 4");
     constexpr int RT   = GLU ? 2*R : R; // with GLU: R rows of ffn_up, then the same R rows of ffn_gate
@@ -635,7 +635,7 @@ static __device__ __forceinline__ void gp100_mmvq_q6_K_impl(
     const int lane = threadIdx.x % WARP_SIZE;
     const int warp = threadIdx.x / WARP_SIZE;
     const int set  = (lane / 8) / GS;
-    const int rowb = (blockIdx.x * 4 + warp) * NSET * R; // first row of the warp
+    const int rowb = ((blockIdx.x - bx0) * 4 + warp) * NSET * R; // first row of the warp
     const int row0 = rowb + set * R;                     // first row of this lane's set
     const int g = (lane / 8) % GS;
     const int t = lane % 8;
@@ -1176,7 +1176,7 @@ struct gp100_multi_args {
     int          n;
 };
 
-template <int KR>
+template <int KR, bool Q56 = false>
 static __global__ void __launch_bounds__(128) gp100_mmvq_multi(
         const gp100_multi_args a, const half * __restrict__ y, const float2 * __restrict__ ys, const float * __restrict__ s16, const int nsb) {
     int m = 0;
@@ -1186,11 +1186,15 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_multi(
     const int bx0 = m > 0 ? a.bend[m - 1] : 0;
     if constexpr (KR > 0) {
         if (a.kq[m]) {
-            gp100_mmvq_kq_impl<GGML_TYPE_Q4_K, KR, false>(a.W[m], nullptr, y, ys, a.dst[m], a.nrows[m], nsb, a.stride_row[m], bx0);
+            gp100_mmvq_kq_impl<Q56 ? GGML_TYPE_Q5_K : GGML_TYPE_Q4_K, KR, false>(a.W[m], nullptr, y, ys, a.dst[m], a.nrows[m], nsb, a.stride_row[m], bx0);
             return;
         }
     }
-    gp100_mmvq_q3_K_impl<4, false>(a.W[m], nullptr, y, ys, s16, a.dst[m], a.nrows[m], nsb, a.stride_row[m], bx0);
+    if constexpr (Q56) {
+        gp100_mmvq_q6_K_impl<4, false>(a.W[m], nullptr, y, ys, s16, a.dst[m], a.nrows[m], nsb, a.stride_row[m], bx0);
+    } else {
+        gp100_mmvq_q3_K_impl<4, false>(a.W[m], nullptr, y, ys, s16, a.dst[m], a.nrows[m], nsb, a.stride_row[m], bx0);
+    }
 }
 
 // Blocks of 32 weights with one fp16 scale: Q8_0 (34 bytes) and IQ4_NL (18 bytes). For K % 256 == 0 a row
@@ -1830,32 +1834,37 @@ uint32_t ggml_cuda_gp100_mmvq_multi(ggml_backend_cuda_context & ctx, const ggml_
     gp100_multi_args a = {};
     uint32_t taken = 0;
     int kr = 0, nblocks = 0;
+    int family = 0; // 1 = {Q3_K, Q4_K}, 2 = {Q5_K, Q6_K}
     for (int m = 0; m < n && a.n < GP100_MULTI_MAX; m++) {
         const ggml_tensor * src0  = mm[m]->src[0];
         const int64_t       nrows = src0->ne[1];
         if (mm[m]->src[1] != src1 || src0->ne[0] != K || src1->ne[1] != 1 || gp100_rows_override(nrows, false) != 0) {
             continue;
         }
+        const int f = (src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_Q4_K) ? 1
+                    : (src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K) ? 2 : 0;
+        if (f == 0 || (family != 0 && family != f)) {
+            continue;
+        }
         int rpb;
-        if (src0->type == GGML_TYPE_Q3_K) {
+        if (src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_Q6_K) {
             rpb = 4 * 4;
-        } else if (src0->type == GGML_TYPE_Q4_K) {
+        } else {
             const int r = nrows < 2048 ? 2 : 8; // gp100_dispatch
             if (kr != 0 && kr != r) {
                 continue;
             }
             kr  = r;
             rpb = 4 * r;
-        } else {
-            continue;
         }
+        family = f;
         nblocks += (nrows + rpb - 1) / rpb;
         a.W[a.n]          = src0->data;
         a.dst[a.n]        = dst_data[m];
         a.nrows[a.n]      = nrows;
         a.stride_row[a.n] = src0->nb[1] / ggml_type_size(src0->type);
         a.bend[a.n]       = nblocks;
-        a.kq[a.n]         = src0->type == GGML_TYPE_Q4_K;
+        a.kq[a.n]         = (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K);
         a.n++;
         taken |= 1u << m;
     }
@@ -1870,10 +1879,18 @@ uint32_t ggml_cuda_gp100_mmvq_multi(ggml_backend_cuda_context & ctx, const ggml_
     const float2 * ys  = (const float2 *) (base + off_ys);
     const float  * s16 = (const float  *) (base + off_s16);
     const int      nsb = K / QK_K;
-    switch (kr) {
-        case 0:  gp100_mmvq_multi<0><<<nblocks, 128, 0, stream>>>(a, y, ys, s16, nsb); break;
-        case 2:  gp100_mmvq_multi<2><<<nblocks, 128, 0, stream>>>(a, y, ys, s16, nsb); break;
-        default: gp100_mmvq_multi<8><<<nblocks, 128, 0, stream>>>(a, y, ys, s16, nsb); break;
+    if (family == 2) {
+        switch (kr) {
+            case 0:  gp100_mmvq_multi<0, true><<<nblocks, 128, 0, stream>>>(a, y, ys, s16, nsb); break;
+            case 2:  gp100_mmvq_multi<2, true><<<nblocks, 128, 0, stream>>>(a, y, ys, s16, nsb); break;
+            default: gp100_mmvq_multi<8, true><<<nblocks, 128, 0, stream>>>(a, y, ys, s16, nsb); break;
+        }
+    } else {
+        switch (kr) {
+            case 0:  gp100_mmvq_multi<0, false><<<nblocks, 128, 0, stream>>>(a, y, ys, s16, nsb); break;
+            case 2:  gp100_mmvq_multi<2, false><<<nblocks, 128, 0, stream>>>(a, y, ys, s16, nsb); break;
+            default: gp100_mmvq_multi<8, false><<<nblocks, 128, 0, stream>>>(a, y, ys, s16, nsb); break;
+        }
     }
     return taken;
 }
